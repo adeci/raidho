@@ -1,0 +1,303 @@
+package ledger
+
+import (
+	"context"
+	"path/filepath"
+	"slices"
+	"testing"
+	"time"
+
+	"github.com/adeci/raidho/internal/store"
+	"github.com/adeci/raidho/internal/upstream"
+	"github.com/adeci/raidho/internal/usage"
+)
+
+var now = time.Date(2026, 11, 22, 10, 30, 30, 0, time.UTC)
+
+type fixture struct {
+	ledger           *Ledger
+	laptop, agent    int64
+	max1, max2, pro1 int64
+}
+
+func tokens(in, cr, cw, out int64) usage.Tokens {
+	return usage.Tokens{Input: &in, CacheRead: &cr, CacheWrite: &cw, Output: &out}
+}
+
+func newFixture(t *testing.T) *fixture {
+	t.Helper()
+	ctx := context.Background()
+	st, err := store.Open(ctx, filepath.Join(t.TempDir(), "router.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	f := &fixture{ledger: New(st.DB(), func() time.Time { return now })}
+	f.laptop, _ = st.InsertKey(ctx, store.Key{Name: "laptop", Hash: []byte("h1"), CreatedAt: now, Cap: 16, Allow: []string{"*"}})
+	f.agent, _ = st.InsertKey(ctx, store.Key{Name: "agent", Hash: []byte("h2"), CreatedAt: now, Cap: 16, Allow: []string{"*"}})
+	f.max1, _ = st.InsertAccount(ctx, store.Account{Kind: "claude", Alias: "max-1"}, now)
+	f.max2, _ = st.InsertAccount(ctx, store.Account{Kind: "claude", Alias: "max-2"}, now)
+	f.pro1, _ = st.InsertAccount(ctx, store.Account{Kind: "codex", Alias: "pro-1"}, now)
+
+	withReasoning := tokens(100, 1000, 50, 200)
+	withReasoning.Reasoning = new(int64(20))
+	rows := []Row{
+		{
+			RequestID: "req1", TS: now.Add(-30 * time.Second), KeyID: f.laptop, Session: "s1", Route: upstream.RouteMessages,
+			Upstream: "claude", AccountID: f.max1, Model: "claude-opus-5-5", Status: 200, Outcome: usage.Completed,
+			Sticky: "new", Tokens: withReasoning, CostMicros: new(int64(5000)), TTFT: new(int64(800)), Duration: 2 * time.Second,
+		},
+		{
+			RequestID: "req2", TS: now.Add(-5 * time.Minute), KeyID: f.laptop, Route: upstream.RouteMessages,
+			Upstream: "claude", AccountID: f.max2, Model: "claude-opus-5-5", Status: 429, Outcome: usage.Failed,
+			ErrorCode: "rate_limit_error", Sticky: "new",
+		},
+		{
+			RequestID: "req2", TS: now.Add(-5*time.Minute + time.Second), KeyID: f.laptop, Route: upstream.RouteMessages,
+			Upstream: "claude", AccountID: f.max1, Model: "claude-opus-5-5", Status: 200, Outcome: usage.Completed,
+			Sticky: "new", Tokens: tokens(10, 0, 0, 5),
+		},
+		{
+			RequestID: "req3", TS: now.Add(-2 * time.Hour), KeyID: f.agent, Route: upstream.RouteResponses,
+			Model: "gpt-6-sol", Status: 429, Outcome: Rejected, ErrorCode: "pool_saturated",
+		},
+		{
+			RequestID: "req4", TS: now.Add(-26 * time.Hour), KeyID: f.agent, Route: upstream.RouteChat,
+			Upstream: "local", Model: "local/qwen3", Status: 200, Outcome: usage.Completed,
+			Sticky: "new", Tokens: tokens(1000, 0, 0, 100), CostMicros: new(int64(0)),
+		},
+		{
+			RequestID: "req5", TS: now.Add(-50 * time.Minute), KeyID: f.agent, Route: upstream.RouteResponses,
+			Upstream: "codex", AccountID: f.pro1, Model: "gpt-6-sol", Status: 529, Outcome: usage.Failed,
+			ErrorCode: "overloaded_error", Sticky: "key",
+		},
+		{
+			RequestID: "old", TS: time.Date(2026, 10, 31, 12, 0, 0, 0, time.UTC), KeyID: f.laptop, Route: upstream.RouteChat,
+			Upstream: "local", Model: "local/qwen3", Status: 200, Outcome: usage.Completed, Tokens: tokens(7, 0, 0, 7), CostMicros: new(int64(0)),
+		},
+		{
+			RequestID: "req6", TS: now.Add(-3 * time.Minute), KeyID: f.laptop, Route: upstream.RouteMessages,
+			Upstream: "claude", AccountID: f.max1, Model: "claude-opus-5-5", Status: 200, Outcome: usage.Failed,
+			ErrorCode: "refusal", Sticky: "bound",
+		},
+	}
+	for _, r := range rows {
+		if err := f.ledger.Insert(ctx, r); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return f
+}
+
+func TestOverview(t *testing.T) {
+	f := newFixture(t)
+	o, err := f.ledger.Overview(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantToday := Totals{
+		Requests: 5, Attempts: 6, Sessions: 1, Input: 110, CacheRead: 1000, CacheWrite: 50,
+		Output: 205, Reasoning: 20, CostMicros: 5000, Unpriced: 1, Failed: 4,
+	}
+	if o.Today != wantToday {
+		t.Errorf("today = %+v\nwant    %+v", o.Today, wantToday)
+	}
+	if o.TodayEvents != (Events{Overloaded: 1, Quota: 1, Policy: 1, Saturated: 1}) {
+		t.Errorf("events = %+v", o.TodayEvents)
+	}
+	if o.Month.Requests != 6 || o.Month.Attempts != 7 || o.Month.Input != 1110 || o.Month.Output != 305 {
+		t.Errorf("month = %+v", o.Month)
+	}
+	if o.Last60s.Attempts != 1 || o.Last60s.Input != 100 {
+		t.Errorf("last 60 s = %+v", o.Last60s)
+	}
+
+	if len(o.Minutes) != 60 || !o.Minutes[0].T.Equal(time.Date(2026, 11, 22, 9, 31, 0, 0, time.UTC)) {
+		t.Fatalf("minutes start at %v", o.Minutes[0].T)
+	}
+	checkMinute := func(i int, attempts map[string]int64, failed int64, ev Events) {
+		t.Helper()
+		m := o.Minutes[i]
+		if !mapsEqual(m.Attempts, attempts) || m.Failed != failed || m.Events != ev {
+			t.Errorf("minute %d = %+v", i, m)
+		}
+	}
+	checkMinute(59, map[string]int64{"claude": 1}, 0, Events{})
+	checkMinute(54, map[string]int64{"claude": 2}, 1, Events{Quota: 1})
+	checkMinute(56, map[string]int64{"claude": 1}, 1, Events{Policy: 1})
+	checkMinute(9, map[string]int64{"codex": 1}, 1, Events{Overloaded: 1})
+	checkMinute(30, map[string]int64{}, 0, Events{})
+
+	if len(o.Quarters) != 48 || !o.Quarters[47].T.Equal(time.Date(2026, 11, 22, 10, 30, 0, 0, time.UTC)) {
+		t.Fatalf("last quarter starts at %v", o.Quarters[47].T)
+	}
+	if q := o.Quarters[47]; q.Attempts["claude"] != 1 || q.Tokens["claude"] != 1350 {
+		t.Errorf("quarter 47 = %+v", q)
+	}
+	if q := o.Quarters[46]; q.Attempts["claude"] != 3 || q.Tokens["claude"] != 15 {
+		t.Errorf("quarter 46 = %+v", q)
+	}
+	if q := o.Quarters[43]; q.Attempts["codex"] != 1 {
+		t.Errorf("quarter 43 = %+v", q)
+	}
+}
+
+func TestUsage(t *testing.T) {
+	ctx := context.Background()
+	f := newFixture(t)
+	today := Filter{Since: StartOfDay(now), Until: now.Add(time.Second)}
+	labels := func(gs []Group) []string {
+		var out []string
+		for _, g := range gs {
+			out = append(out, g.Label)
+		}
+		return out
+	}
+
+	byKey, total, err := f.ledger.Usage(ctx, today, "key")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(labels(byKey), []string{"laptop", "agent"}) || byKey[0].Requests != 3 || byKey[0].Attempts != 4 || byKey[1].Requests != 2 {
+		t.Errorf("by key = %+v", byKey)
+	}
+	if total.Attempts != 6 {
+		t.Errorf("total = %+v", total)
+	}
+
+	byAccount, _, _ := f.ledger.Usage(ctx, today, "account")
+	got := map[string]int64{}
+	for _, g := range byAccount {
+		got[g.Label] = g.Attempts
+	}
+	if !mapsEqual(got, map[string]int64{"max-1": 3, "max-2": 1, "pro-1": 1, "(router)": 1}) {
+		t.Errorf("by account = %v", got)
+	}
+
+	byDay, _, _ := f.ledger.Usage(ctx, Filter{Since: StartOfMonth(now)}, "day")
+	if !slices.Equal(labels(byDay), []string{"2026-11-21", "2026-11-22"}) || byDay[0].Input != 1000 {
+		t.Errorf("by day = %+v", byDay)
+	}
+
+	for _, tt := range []struct {
+		f    Filter
+		want int64
+	}{
+		{Filter{Since: StartOfDay(now), Key: "agent"}, 2},
+		{Filter{Since: StartOfDay(now), Account: "max-1"}, 3},
+		{Filter{Since: StartOfMonth(now), Account: "local"}, 1},
+		{Filter{Since: StartOfMonth(now), Model: "local/qwen3"}, 1},
+		{Filter{Since: StartOfMonth(now), RequestID: "req2"}, 2},
+	} {
+		if tot, err := f.ledger.totals(ctx, tt.f); err != nil || tot.Attempts != tt.want {
+			t.Errorf("filter %+v: %d attempts, %v; want %d", tt.f, tot.Attempts, err, tt.want)
+		}
+	}
+	if _, _, err := f.ledger.Usage(ctx, today, "weather"); err == nil {
+		t.Error("grouping by nonsense accepted")
+	}
+}
+
+func TestAttemptsPaging(t *testing.T) {
+	ctx := context.Background()
+	f := newFixture(t)
+	today := Filter{Since: StartOfDay(now)}
+	page, err := f.ledger.Attempts(ctx, today, 0, 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ids := func(list []Attempt) []int64 {
+		var out []int64
+		for _, a := range list {
+			out = append(out, a.ID)
+		}
+		return out
+	}
+	if !slices.Equal(ids(page), []int64{8, 6, 4}) {
+		t.Fatalf("first page = %v", ids(page))
+	}
+	rest, _ := f.ledger.Attempts(ctx, today, page[2].ID, 3)
+	if !slices.Equal(ids(rest), []int64{3, 2, 1}) {
+		t.Fatalf("second page = %v", ids(rest))
+	}
+	first := rest[2]
+	if first.Key != "laptop" || first.Account != "max-1" || *first.AccountID != f.max1 || *first.TTFT != 800 ||
+		first.Duration != 2000 || *first.Reasoning != 20 || *first.CostMicros != 5000 || first.Sticky != "new" {
+		t.Errorf("attempt 1 = %+v", first)
+	}
+	local, _ := f.ledger.Attempts(ctx, Filter{Since: StartOfMonth(now), Account: "local"}, 0, 10)
+	if len(local) != 1 || local[0].Account != "local" || local[0].AccountID != nil {
+		t.Errorf("static attempt = %+v", local)
+	}
+}
+
+func TestPerAccountAndPerKey(t *testing.T) {
+	ctx := context.Background()
+	f := newFixture(t)
+	members, err := f.ledger.MemberTotals(ctx, StartOfMonth(now))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[[2]any]int64{}
+	for _, m := range members {
+		got[[2]any{m.Upstream, m.AccountID}] = m.Attempts
+	}
+	want := map[[2]any]int64{{"claude", f.max1}: 3, {"claude", f.max2}: 1, {"codex", f.pro1}: 1, {"local", int64(0)}: 1}
+	if len(got) != len(want) {
+		t.Errorf("member totals = %v", got)
+	}
+	for k, v := range want {
+		if got[k] != v {
+			t.Errorf("member %v = %d, want %d", k, got[k], v)
+		}
+	}
+	keys, _ := f.ledger.KeyTotals(ctx, StartOfDay(now))
+	if keys[f.laptop].Requests != 3 || keys[f.agent].Requests != 2 {
+		t.Errorf("key totals = %+v", keys)
+	}
+	last, _ := f.ledger.KeysLastUsed(ctx)
+	if !last[f.laptop].Equal(now.Add(-30*time.Second)) || !last[f.agent].Equal(now.Add(-50*time.Minute)) {
+		t.Errorf("last used = %v", last)
+	}
+}
+
+func TestReprice(t *testing.T) {
+	ctx := context.Background()
+	f := newFixture(t)
+	f.ledger.Insert(ctx, Row{
+		RequestID: "req7", TS: now, Route: upstream.RouteChat, Upstream: "local",
+		Model: "local/mystery", Status: 200, Outcome: usage.Completed, Tokens: tokens(1, 0, 0, 1),
+	})
+	var asked []string
+	cost := func(upstreamName, model string, route upstream.Route, tier string, t usage.Tokens) *int64 {
+		asked = append(asked, upstreamName+" "+model)
+		if model == "claude-opus-5-5" && route == upstream.RouteMessages {
+			return new(usage.Val(t.Input)*7 + usage.Val(t.Output)*7)
+		}
+		return nil
+	}
+	n, err := f.ledger.Reprice(ctx, cost)
+	if err != nil || n != 1 {
+		t.Fatalf("repriced %d, %v", n, err)
+	}
+	tot, _ := f.ledger.totals(ctx, Filter{Since: StartOfDay(now)})
+	if tot.Unpriced != 1 || tot.CostMicros != 5000+105 {
+		t.Errorf("after reprice = %+v", tot)
+	}
+	slices.Sort(asked)
+	if !slices.Equal(asked, []string{"claude claude-opus-5-5", "local local/mystery"}) {
+		t.Errorf("asked for %v", asked)
+	}
+}
+
+func mapsEqual[K comparable](a, b map[K]int64) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k, v := range a {
+		if b[k] != v {
+			return false
+		}
+	}
+	return true
+}

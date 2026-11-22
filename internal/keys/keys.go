@@ -1,0 +1,186 @@
+package keys
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"regexp"
+	"sync"
+	"time"
+
+	"github.com/adeci/raidho/internal/store"
+)
+
+const (
+	prefix     = "raidho_"
+	defaultCap = 16
+)
+
+var validName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
+
+type Key struct {
+	ID        int64     `json:"id"`
+	Name      string    `json:"name"`
+	CreatedAt time.Time `json:"created_at"`
+	RevokedAt time.Time `json:"revoked_at,omitzero"`
+	Cap       int       `json:"inflight_cap"`
+	// Allow lists the models the key may use; see ParseAllow.
+	Allow    []string `json:"allow"`
+	InFlight int      `json:"in_flight"`
+}
+
+type Keys struct {
+	store *store.Store
+	now   func() time.Time
+
+	mu       sync.Mutex
+	byHash   map[[sha256.Size]byte]store.Key // active keys
+	inflight map[int64]int
+}
+
+func New(ctx context.Context, st *store.Store, now func() time.Time) (*Keys, error) {
+	k := &Keys{store: st, now: now, inflight: map[int64]int{}}
+	if err := k.load(ctx); err != nil {
+		return nil, err
+	}
+	return k, nil
+}
+
+func (k *Keys) load(ctx context.Context) error {
+	all, err := k.store.Keys(ctx)
+	if err != nil {
+		return err
+	}
+	byHash := map[[sha256.Size]byte]store.Key{}
+	for _, row := range all {
+		if row.RevokedAt.IsZero() && len(row.Hash) == sha256.Size {
+			byHash[[sha256.Size]byte(row.Hash)] = row
+		}
+	}
+	k.mu.Lock()
+	k.byHash = byHash
+	k.mu.Unlock()
+	return nil
+}
+
+func CheckName(name string) error {
+	if !validName.MatchString(name) {
+		return fmt.Errorf("key name %q: use 1-64 letters, digits, '.', '_' or '-'", name)
+	}
+	return nil
+}
+
+// Create returns the key's secret. Only its SHA-256 is stored, so the secret
+// cannot be shown again. A zero capacity means defaultCap.
+func (k *Keys) Create(ctx context.Context, name string, capacity int, allow []string) (string, Key, error) {
+	if err := CheckName(name); err != nil {
+		return "", Key{}, err
+	}
+	if capacity == 0 {
+		capacity = defaultCap
+	}
+	if capacity < 1 {
+		return "", Key{}, errors.New("in-flight cap must be at least 1")
+	}
+	allow, err := ParseAllow(allow)
+	if err != nil {
+		return "", Key{}, err
+	}
+	secret := prefix + hex.EncodeToString(randomBytes(32))
+	sum := sha256.Sum256([]byte(secret))
+	key := Key{Name: name, CreatedAt: k.now(), Cap: capacity, Allow: allow}
+	key.ID, err = k.store.InsertKey(ctx, store.Key{Name: name, Hash: sum[:], CreatedAt: key.CreatedAt, Cap: capacity, Allow: allow})
+	if err != nil {
+		return "", Key{}, err
+	}
+	if err := k.load(ctx); err != nil {
+		return "", Key{}, err
+	}
+	return secret, key, nil
+}
+
+func (k *Keys) Revoke(ctx context.Context, name string) error {
+	if err := k.store.RevokeKey(ctx, name, k.now()); err != nil {
+		return err
+	}
+	return k.load(ctx)
+}
+
+func (k *Keys) SetCap(ctx context.Context, name string, capacity int) error {
+	if capacity < 1 {
+		return errors.New("in-flight cap must be at least 1")
+	}
+	if err := k.store.SetKeyCap(ctx, name, capacity); err != nil {
+		return err
+	}
+	return k.load(ctx)
+}
+
+func (k *Keys) SetAllow(ctx context.Context, name string, allow []string) error {
+	allow, err := ParseAllow(allow)
+	if err != nil {
+		return err
+	}
+	if err := k.store.SetKeyAllow(ctx, name, allow); err != nil {
+		return err
+	}
+	return k.load(ctx)
+}
+
+// List includes revoked keys.
+func (k *Keys) List(ctx context.Context) ([]Key, error) {
+	rows, err := k.store.Keys(ctx)
+	if err != nil {
+		return nil, err
+	}
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	out := make([]Key, 0, len(rows))
+	for _, r := range rows {
+		out = append(out, Key{
+			ID: r.ID, Name: r.Name, CreatedAt: r.CreatedAt, RevokedAt: r.RevokedAt,
+			Cap: r.Cap, Allow: r.Allow, InFlight: k.inflight[r.ID],
+		})
+	}
+	return out, nil
+}
+
+func (k *Keys) lookup(secret string) (Key, bool) {
+	sum := sha256.Sum256([]byte(secret))
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	r, ok := k.byHash[sum]
+	if !ok {
+		return Key{}, false
+	}
+	return Key{ID: r.ID, Name: r.Name, CreatedAt: r.CreatedAt, Cap: r.Cap, Allow: r.Allow, InFlight: k.inflight[r.ID]}, true
+}
+
+// Call release when the request ends.
+func (k *Keys) Acquire(key Key) (release func(), ok bool) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	if k.inflight[key.ID] >= key.Cap {
+		return nil, false
+	}
+	k.inflight[key.ID]++
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			k.mu.Lock()
+			defer k.mu.Unlock()
+			if k.inflight[key.ID]--; k.inflight[key.ID] <= 0 {
+				delete(k.inflight, key.ID)
+			}
+		})
+	}, true
+}
+
+func randomBytes(n int) []byte {
+	b := make([]byte, n)
+	rand.Read(b) // crypto/rand.Read never fails
+	return b
+}

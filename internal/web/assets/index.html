@@ -1,0 +1,124 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>raidho</title>
+<link rel="icon" href="/assets/mark.svg" type="image/svg+xml">
+<script src="/assets/js/theme.js"></script>
+<link rel="stylesheet" href="/assets/app.css">
+<script type="module" src="/assets/js/viewer.js"></script>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <svg class="mark" viewBox="0 0 100 100" aria-hidden="true"><defs><clipPath id="mark-clip"><rect width="100" height="79.36"/></clipPath></defs><circle cx="50" cy="50" r="43" stroke-width="3.6"/><circle class="knock" cx="50" cy="7" r="5.2" stroke-width="3"/><circle class="knock" cx="87.24" cy="71.5" r="5.2" stroke-width="3"/><circle class="knock" cx="12.76" cy="71.5" r="5.2" stroke-width="3"/><g clip-path="url(#mark-clip)" stroke-width="8"><path d="M38.68 87.36V27.36L62.08 40.36L38.68 53.36"/><path d="M38.68 53.36L69.07 83.25"/></g></svg>
+    <a class="name" href="#overview">raidho</a><span class="host" id="host"></span>
+    <span class="conn" id="conn" role="status">connecting</span>
+    <span class="spacer"></span>
+    <button class="btn icon" type="button" data-theme-toggle aria-label="Switch theme"><svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="6.25"/><path d="M8 1.75a6.25 6.25 0 0 1 0 12.5z"/></svg></button>
+    <a class="btn" href="/admin">Admin</a>
+  </header>
+  <nav class="tabs" aria-label="Views">
+    <a href="#overview">Overview</a><a href="#usage">Usage</a><a href="#accounts">Accounts</a><a href="#models">Models</a><a href="#keys">Keys</a><a href="#requests">Requests</a>
+  </nav>
+
+  <main>
+    <div data-view="overview">
+      <section class="heads" aria-label="Today">
+        <div class="fig"><b id="f-inflight">—</b><span id="c-inflight">in flight</span></div>
+        <div class="fig"><b id="f-requests">—</b><span id="c-requests">requests today</span></div>
+        <div class="fig"><b id="f-tokens">—</b><span id="c-tokens">tokens today</span></div>
+        <div class="fig"><b class="cost" id="f-cost">—</b><span id="c-cost">API-equivalent today</span></div>
+      </section>
+
+      <div class="row">
+        <section>
+          <h2>Attempts per minute<em id="apm-max"></em></h2>
+          <div class="chart"><svg id="apm" viewBox="0 0 600 150" preserveAspectRatio="none" role="img" aria-label="Attempts per minute over the last hour"></svg></div>
+          <div class="strip" id="strip" aria-label="Events per minute"></div>
+          <div class="axis" aria-hidden="true"><span>−60 min</span><span>−45</span><span>−30</span><span>−15</span><span>now</span></div>
+          <div class="legend" id="apm-legend"></div>
+        </section>
+        <section>
+          <h2>Pool clock</h2>
+          <div class="clock" id="clock"></div>
+        </section>
+      </div>
+
+      <section class="wide">
+        <h2>Accounts</h2>
+        <div class="scroll" id="o-accounts"></div>
+      </section>
+
+      <section class="wide">
+        <h2>Live<em id="feed-em"></em></h2>
+        <div class="feed" role="table" aria-label="Attempts in flight, then the last finished">
+          <div class="h" role="row"><span>started</span><span>key</span><span>model</span><span class="x">account</span><span>state</span><span class="num x" title="time to first token">ttft</span><span class="num">duration</span><span class="num x" title="prompt tokens, incl. cache">in</span><span class="num x" title="share of the prompt read from cache">cache</span><span class="num" title="output tokens, incl. reasoning">out</span><span class="num">cost</span></div>
+          <div id="feed" role="rowgroup"></div>
+        </div>
+      </section>
+
+      <div class="row even">
+        <section>
+          <h2>Usage by key <small>today</small><em><a href="#usage?by=key&amp;since=today">more</a></em></h2>
+          <div class="scroll" id="o-keys"></div>
+        </section>
+        <section>
+          <h2>Models<input class="filter" id="o-models-filter" type="search" placeholder="filter" aria-label="Filter models by id" autocomplete="off" spellcheck="false"><em><a href="#models">all</a></em></h2>
+          <div class="provs" id="o-models"></div>
+        </section>
+      </div>
+    </div>
+
+    <div data-view="usage" hidden>
+      <div class="filters"><div class="controls"></div></div>
+      <section class="wide">
+        <h2 id="u-title">Usage</h2>
+        <div class="scroll" id="u-groups"></div>
+      </section>
+      <section class="wide">
+        <h2>Requests</h2>
+        <div class="scroll" id="u-rows"></div>
+        <div class="pager" id="u-pager"></div>
+      </section>
+    </div>
+
+    <div data-view="accounts" hidden>
+      <div class="filters"></div>
+      <section class="wide">
+        <h2>Accounts</h2>
+        <div class="scroll" id="a-table"></div>
+      </section>
+    </div>
+
+    <div data-view="models" hidden>
+      <div class="filters"></div>
+      <section class="wide">
+        <h2>Models <small>$ per 1M tokens</small></h2>
+        <div class="scroll" id="m-table"></div>
+      </section>
+    </div>
+
+    <div data-view="keys" hidden>
+      <div class="filters"></div>
+      <section class="wide">
+        <h2>Keys</h2>
+        <div class="scroll" id="k-table"></div>
+      </section>
+    </div>
+
+    <div data-view="requests" hidden>
+      <div class="filters"><div class="controls"></div></div>
+      <section class="wide">
+        <h2>Requests</h2>
+        <div class="scroll" id="r-rows"></div>
+        <div class="pager" id="r-pager"></div>
+      </section>
+    </div>
+  </main>
+
+  <footer id="footer"></footer>
+</div>
+</body>
+</html>

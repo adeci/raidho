@@ -1,0 +1,97 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>raidho admin</title>
+<link rel="icon" href="/assets/mark.svg" type="image/svg+xml">
+<script src="/assets/js/theme.js"></script>
+<link rel="stylesheet" href="/assets/app.css">
+<script type="module" src="/assets/js/admin.js"></script>
+</head>
+<body>
+<div class="wrap">
+  <div class="login" id="login" hidden>
+    <svg class="sigil" viewBox="0 0 100 100" aria-hidden="true"><defs><clipPath id="sigil-clip"><rect width="100" height="77.1"/></clipPath></defs><path class="ring" pathLength="1" d="M50 6a44 44 0 1 1 0 88a44 44 0 1 1 0 -88"/><circle class="node n1" cx="50" cy="6" r="3.6"/><circle class="node n2" cx="88.11" cy="72" r="3.6"/><circle class="node n3" cx="11.89" cy="72" r="3.6"/><g clip-path="url(#sigil-clip)"><path class="r1" pathLength="1" d="M39.92 82.1V27.1L62.42 39.6L39.92 52.1"/><path class="r2" pathLength="1" d="M39.92 52.1L66.8 79.53"/></g></svg>
+    <header>
+      <span class="name">raidho</span><span class="host">admin</span>
+      <span class="spacer"></span>
+      <button class="btn icon" type="button" data-theme-toggle aria-label="Switch theme"><svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="6.25"/><path d="M8 1.75a6.25 6.25 0 0 1 0 12.5z"/></svg></button>
+    </header>
+    <form id="login-form">
+      <label class="f" for="password">password</label>
+      <input id="password" name="password" type="password" autocomplete="current-password" required autofocus>
+      <button class="btn primary" type="submit">Log in</button>
+      <p class="status error" id="login-status" role="alert"></p>
+    </form>
+  </div>
+
+  <div id="admin" hidden>
+    <header>
+      <svg class="mark" viewBox="0 0 100 100" aria-hidden="true"><defs><clipPath id="mark-clip"><rect width="100" height="79.36"/></clipPath></defs><circle cx="50" cy="50" r="43" stroke-width="3.6"/><circle class="knock" cx="50" cy="7" r="5.2" stroke-width="3"/><circle class="knock" cx="87.24" cy="71.5" r="5.2" stroke-width="3"/><circle class="knock" cx="12.76" cy="71.5" r="5.2" stroke-width="3"/><g clip-path="url(#mark-clip)" stroke-width="8"><path d="M38.68 87.36V27.36L62.08 40.36L38.68 53.36"/><path d="M38.68 53.36L69.07 83.25"/></g></svg>
+      <a class="name" href="/">raidho</a><span class="host">admin</span>
+      <span class="conn" id="conn" role="status"></span>
+      <span class="spacer"></span>
+      <button class="btn icon" type="button" data-theme-toggle aria-label="Switch theme"><svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="6.25"/><path d="M8 1.75a6.25 6.25 0 0 1 0 12.5z"/></svg></button>
+      <a class="btn" href="/">Viewer</a>
+      <button class="btn" type="button" id="logout">Log out</button>
+    </header>
+    <nav class="tabs" aria-label="Sections">
+      <a href="#keys">Keys</a><a href="#accounts">Accounts</a><a href="#upstreams">Upstreams</a><a href="#catalog">Models and prices</a>
+    </nav>
+    <main>
+      <section class="wide" data-view="keys">
+        <h2>Keys</h2>
+        <div class="panel">
+          <form class="form" id="key-form">
+            <label class="f">name<input name="name" required maxlength="64" placeholder="e.g. laptop" autocomplete="off"></label>
+            <label class="f grow">models<input name="allow" placeholder="all" autocomplete="off" title="UPSTREAM or UPSTREAM/MODEL, comma-separated, * as a wildcard"></label>
+            <label class="f">in-flight cap<input name="cap" type="number" min="1" max="1024" value="16"></label>
+            <button class="btn primary" type="submit">Create key</button>
+          </form>
+          <div id="key-created"></div>
+          <p class="status" id="key-status" role="status"></p>
+        </div>
+        <div class="scroll" id="key-table"></div>
+      </section>
+
+      <section class="wide" data-view="accounts" hidden>
+        <h2>Accounts</h2>
+        <div class="panel">
+          <form class="form" id="enroll-form">
+            <div class="f">kind<span id="enroll-kind"></span></div>
+            <label class="f grow">alias<input name="alias" maxlength="64" placeholder="optional" autocomplete="off"></label>
+            <button class="btn primary" type="submit">Enroll</button>
+          </form>
+          <div id="enroll"></div>
+        </div>
+        <p class="status" id="account-status" role="status"></p>
+        <div class="scroll" id="account-table"></div>
+      </section>
+
+      <section class="wide" data-view="upstreams" hidden>
+        <h2>Upstreams</h2>
+        <div class="panel">
+          <h3 id="up-title">Add upstream</h3>
+          <form class="form" id="up-form"></form>
+          <p class="status" id="up-status" role="status"></p>
+        </div>
+        <div class="scroll" id="up-table"></div>
+      </section>
+
+      <section class="wide" data-view="catalog" hidden>
+        <h2>Models and prices</h2>
+        <div class="panel">
+          <div class="form">
+            <button class="btn primary" type="button" id="refresh-models">Refresh models</button>
+            <button class="btn primary" type="button" id="refresh-prices">Refresh prices</button>
+          </div>
+          <p class="status" id="catalog-status" role="status"></p>
+        </div>
+        <div class="scroll" id="catalog-table"></div>
+      </section>
+    </main>
+  </div>
+</div>
+</body>
+</html>

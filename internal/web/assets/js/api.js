@@ -1,0 +1,51 @@
+class APIError extends Error {
+  constructor(status, message) {
+    super(message);
+    this.status = status;
+  }
+}
+
+export const conn = { at: 0, error: "" };
+const listeners = new Set();
+export const onConn = fn => listeners.add(fn);
+function mark(error) {
+  if (!error) conn.at = Date.now();
+  conn.error = error;
+  for (const fn of listeners) fn(conn);
+}
+
+async function call(method, path, body) {
+  const init = { method, headers: { accept: "application/json" }, credentials: "same-origin" };
+  if (body !== undefined) {
+    init.headers["content-type"] = "application/json";
+    init.body = JSON.stringify(body);
+  }
+  let res;
+  try {
+    res = await fetch(path, init);
+  } catch {
+    mark("server unreachable");
+    throw new APIError(0, "server unreachable");
+  }
+  const text = await res.text();
+  let data = null;
+  try { data = text ? JSON.parse(text) : null; } catch { data = null; }
+  if (!res.ok) {
+    const msg = data?.error || `HTTP ${res.status}${res.statusText ? " " + res.statusText : ""}`;
+    throw new APIError(res.status, msg);
+  }
+  mark("");
+  return data;
+}
+
+export const get = path => call("GET", path);
+export const post = (path, body) => call("POST", path, body ?? {});
+export const put = (path, body) => call("PUT", path, body);
+export const del = path => call("DELETE", path);
+
+export function query(params) {
+  const q = new URLSearchParams();
+  for (const [k, v] of Object.entries(params)) if (v !== "" && v !== null && v !== undefined) q.set(k, v);
+  const s = q.toString();
+  return s ? "?" + s : "";
+}

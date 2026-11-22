@@ -1,0 +1,562 @@
+package web
+
+import (
+	"context"
+	"crypto/rand"
+	"fmt"
+	"net/http"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+	"unicode"
+
+	"github.com/adeci/raidho/internal/catalog"
+	"github.com/adeci/raidho/internal/keys"
+	"github.com/adeci/raidho/internal/pool"
+	"github.com/adeci/raidho/internal/prices"
+	"github.com/adeci/raidho/internal/store"
+	"github.com/adeci/raidho/internal/upstream"
+	"github.com/adeci/raidho/internal/upstream/static"
+)
+
+type AdminAccount struct {
+	Account
+	Label string `json:"label"` // e-mail
+}
+
+func (s *Server) adminAccounts(w http.ResponseWriter, r *http.Request) {
+	list, err := s.accountList(r)
+	if err != nil {
+		s.writeFailure(w, err)
+		return
+	}
+	out := make([]AdminAccount, 0, len(list))
+	for _, a := range list {
+		out = append(out, AdminAccount{Account: a, Label: a.Label})
+	}
+	writeJSON(w, http.StatusOK, AdminAccountsResponse{Now: s.Now(), Accounts: out})
+}
+
+type AdminAccountsResponse struct {
+	Now      time.Time      `json:"now"`
+	Accounts []AdminAccount `json:"accounts"`
+}
+
+type CreateKeyRequest struct {
+	Name string `json:"name"`
+	Cap  int    `json:"inflight_cap,omitempty"` // default 16
+	// Allow lists the models the key may use; empty allows every model.
+	Allow []string `json:"allow,omitempty"`
+}
+
+type CreateKeyResponse struct {
+	Key keys.Key `json:"key"`
+	// Secret is shown this once; only its SHA-256 is stored.
+	Secret string `json:"secret"`
+}
+
+func (s *Server) createKey(w http.ResponseWriter, r *http.Request) {
+	var req CreateKeyRequest
+	if !readJSON(w, r, &req) {
+		return
+	}
+	if err := keys.CheckName(req.Name); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if req.Cap < 0 {
+		writeError(w, http.StatusBadRequest, "inflight_cap must be at least 1")
+		return
+	}
+	if _, err := keys.ParseAllow(req.Allow); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	secret, key, err := s.Keys.Create(r.Context(), req.Name, req.Cap, req.Allow)
+	if err != nil {
+		s.writeFailure(w, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, CreateKeyResponse{Key: key, Secret: secret})
+}
+
+func (s *Server) revokeKey(w http.ResponseWriter, r *http.Request) {
+	if err := s.Keys.Revoke(r.Context(), r.PathValue("name")); err != nil {
+		s.writeFailure(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+type CapRequest struct {
+	Cap int `json:"inflight_cap"`
+}
+
+func (s *Server) capKey(w http.ResponseWriter, r *http.Request) {
+	var req CapRequest
+	if !readJSON(w, r, &req) {
+		return
+	}
+	if req.Cap < 1 {
+		writeError(w, http.StatusBadRequest, "inflight_cap must be at least 1")
+		return
+	}
+	if err := s.Keys.SetCap(r.Context(), r.PathValue("name"), req.Cap); err != nil {
+		s.writeFailure(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+type AllowRequest struct {
+	Allow []string `json:"allow"`
+}
+
+func (s *Server) allowKey(w http.ResponseWriter, r *http.Request) {
+	var req AllowRequest
+	if !readJSON(w, r, &req) {
+		return
+	}
+	if _, err := keys.ParseAllow(req.Allow); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if err := s.Keys.SetAllow(r.Context(), r.PathValue("name"), req.Allow); err != nil {
+		s.writeFailure(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// A claude login finishes with the pasted code#state, a codex or grok one by
+// waiting for device-code approval.
+
+const loginTTL = 30 * time.Minute
+
+type pendingLogin struct {
+	kind    string
+	alias   string // a new account
+	account int64  // a re-login
+	login   *upstream.Login
+	expires time.Time
+	busy    bool
+}
+
+type logins struct {
+	mu sync.Mutex
+	m  map[string]*pendingLogin
+}
+
+type StartLoginRequest struct {
+	Kind  string `json:"kind"`  // claude | codex | grok
+	Alias string `json:"alias"` // optional; default <kind>-<n>
+}
+
+type LoginResponse struct {
+	LoginID string `json:"login_id"`
+	Kind    string `json:"kind"`
+	// The authorize page (claude) or the device verification page (codex, grok).
+	URL       string    `json:"url"`
+	UserCode  string    `json:"user_code,omitempty"`
+	ExpiresAt time.Time `json:"expires_at"`
+}
+
+func (s *Server) startLogin(w http.ResponseWriter, r *http.Request) {
+	var req StartLoginRequest
+	if !readJSON(w, r, &req) {
+		return
+	}
+	if req.Alias == "" {
+		req.Alias = s.defaultAlias(req.Kind)
+	}
+	if err := checkAlias(req.Alias); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	s.beginLogin(w, r, &pendingLogin{kind: req.Kind, alias: req.Alias})
+}
+
+func (s *Server) relogin(w http.ResponseWriter, r *http.Request) {
+	id, ok := accountID(w, r)
+	if !ok {
+		return
+	}
+	k, err := s.Pool.AccountKey(id)
+	if err != nil {
+		s.writeFailure(w, err)
+		return
+	}
+	s.beginLogin(w, r, &pendingLogin{kind: k.Upstream, account: id})
+}
+
+func (s *Server) beginLogin(w http.ResponseWriter, r *http.Request, p *pendingLogin) {
+	kind, ok := s.Pool.OAuth(p.kind)
+	if !ok {
+		writeError(w, http.StatusBadRequest, fmt.Sprintf("kind %q: no such OAuth kind is registered", p.kind))
+		return
+	}
+	login, err := kind.LoginStart(r.Context())
+	if err != nil {
+		writeError(w, http.StatusBadGateway, "start login: "+err.Error())
+		return
+	}
+	now := s.Now()
+	p.login, p.expires = login, now.Add(loginTTL)
+	id := strings.ToLower(rand.Text())
+	s.logins.mu.Lock()
+	for k, old := range s.logins.m {
+		if !old.expires.After(now) {
+			delete(s.logins.m, k)
+		}
+	}
+	s.logins.m[id] = p
+	s.logins.mu.Unlock()
+	writeJSON(w, http.StatusCreated, LoginResponse{
+		LoginID: id, Kind: p.kind, URL: login.URL, UserCode: login.UserCode, ExpiresAt: p.expires,
+	})
+}
+
+type FinishLoginRequest struct {
+	Code string `json:"code"` // claude: the pasted code#state; codex, grok: empty
+}
+
+func (s *Server) finishLogin(w http.ResponseWriter, r *http.Request) {
+	var req FinishLoginRequest
+	if !readJSON(w, r, &req) {
+		return
+	}
+	id := r.PathValue("id")
+	s.logins.mu.Lock()
+	p := s.logins.m[id]
+	if p == nil || !p.expires.After(s.Now()) {
+		s.logins.mu.Unlock()
+		writeError(w, http.StatusNotFound, "no such login; start again")
+		return
+	}
+	if p.busy {
+		s.logins.mu.Unlock()
+		writeError(w, http.StatusConflict, "this login is already finishing")
+		return
+	}
+	p.busy = true
+	s.logins.mu.Unlock()
+	defer func() {
+		s.logins.mu.Lock()
+		p.busy = false
+		s.logins.mu.Unlock()
+	}()
+
+	kind, ok := s.Pool.OAuth(p.kind)
+	if !ok {
+		writeError(w, http.StatusBadRequest, fmt.Sprintf("kind %q: no such OAuth kind is registered", p.kind))
+		return
+	}
+	enrolled, err := kind.LoginFinish(r.Context(), p.login, strings.TrimSpace(req.Code))
+	if err != nil {
+		writeError(w, http.StatusBadGateway, "finish login: "+err.Error())
+		return
+	}
+	ctx := context.WithoutCancel(r.Context())
+	var k pool.Key
+	if p.account != 0 {
+		if err := s.Pool.Relogin(ctx, p.account, enrolled); err != nil {
+			s.writeFailure(w, err)
+			return
+		}
+		k = pool.Key{Upstream: p.kind, Account: p.account}
+	} else if k, err = s.Pool.AddAccount(ctx, p.kind, p.alias, enrolled); err != nil {
+		s.writeFailure(w, err)
+		return
+	}
+	s.logins.mu.Lock()
+	delete(s.logins.m, id)
+	s.logins.mu.Unlock()
+	if err := s.Pool.RefreshQuota(ctx, k); err != nil {
+		s.Log.Warn("quota after login", "account", k.Account, "err", err)
+	}
+	if p.account == 0 {
+		if err := s.Catalog.Refresh(ctx, p.kind); err != nil {
+			s.Log.Warn("models after enrollment", "kind", p.kind, "err", err)
+		}
+	}
+	s.respondAccount(w, r, k)
+}
+
+type AccountResponse struct {
+	Account AdminAccount `json:"account"`
+}
+
+func (s *Server) respondAccount(w http.ResponseWriter, r *http.Request, k pool.Key) {
+	list, err := s.accountList(r)
+	if err != nil {
+		s.writeFailure(w, err)
+		return
+	}
+	for _, a := range list {
+		if a.Key == k {
+			writeJSON(w, http.StatusOK, AccountResponse{Account: AdminAccount{Account: a, Label: a.Label}})
+			return
+		}
+	}
+	writeError(w, http.StatusNotFound, "account is gone")
+}
+
+func (s *Server) defaultAlias(kind string) string {
+	taken := map[string]bool{}
+	for _, v := range s.Pool.Views() {
+		taken[v.Alias] = true
+	}
+	for n := 1; ; n++ {
+		if alias := kind + "-" + strconv.Itoa(n); !taken[alias] {
+			return alias
+		}
+	}
+}
+
+func checkAlias(alias string) error {
+	if alias == "" || len(alias) > 64 || strings.ContainsFunc(alias, unicode.IsControl) {
+		return fmt.Errorf("alias %q: use 1-64 printable characters", alias)
+	}
+	return nil
+}
+
+func accountID(w http.ResponseWriter, r *http.Request) (int64, bool) {
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil || id < 1 {
+		writeError(w, http.StatusBadRequest, "account id: want a positive integer")
+		return 0, false
+	}
+	return id, true
+}
+
+type AliasRequest struct {
+	Alias string `json:"alias"`
+}
+
+func (s *Server) setAlias(w http.ResponseWriter, r *http.Request) {
+	id, ok := accountID(w, r)
+	if !ok {
+		return
+	}
+	var req AliasRequest
+	if !readJSON(w, r, &req) {
+		return
+	}
+	if err := checkAlias(req.Alias); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if err := s.Pool.SetAlias(r.Context(), id, req.Alias); err != nil {
+		s.writeFailure(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) enable(w http.ResponseWriter, r *http.Request) {
+	s.setStatus(w, r, s.Pool.Enable)
+}
+
+func (s *Server) disable(w http.ResponseWriter, r *http.Request) {
+	s.setStatus(w, r, s.Pool.Disable)
+}
+
+func (s *Server) setStatus(w http.ResponseWriter, r *http.Request, set func(pool.Key) error) {
+	id, ok := accountID(w, r)
+	if !ok {
+		return
+	}
+	k, err := s.Pool.AccountKey(id)
+	if err == nil {
+		err = set(k)
+	}
+	if err != nil {
+		s.writeFailure(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) refreshQuota(w http.ResponseWriter, r *http.Request) {
+	id, ok := accountID(w, r)
+	if !ok {
+		return
+	}
+	k, err := s.Pool.AccountKey(id)
+	if err != nil {
+		s.writeFailure(w, err)
+		return
+	}
+	if err := s.Pool.RefreshQuota(r.Context(), k); err != nil {
+		writeError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	s.respondAccount(w, r, k)
+}
+
+func (s *Server) removeAccount(w http.ResponseWriter, r *http.Request) {
+	id, ok := accountID(w, r)
+	if !ok {
+		return
+	}
+	if err := s.Pool.Remove(r.Context(), id); err != nil {
+		s.writeFailure(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// On edit, an empty APIKey keeps the stored key.
+type UpstreamRequest struct {
+	Name          string            `json:"name"`
+	BaseURL       string            `json:"base_url"`
+	Auth          string            `json:"auth"`
+	APIKey        string            `json:"api_key"`
+	Formats       []upstream.Format `json:"formats"`
+	PriceProvider string            `json:"price_provider"`
+}
+
+type UpstreamResponse struct {
+	Upstream    Upstream `json:"upstream"`
+	Models      int      `json:"models"`
+	ModelsError string   `json:"models_error,omitempty"`
+}
+
+func (s *Server) addUpstream(w http.ResponseWriter, r *http.Request) {
+	var req UpstreamRequest
+	if !readJSON(w, r, &req) {
+		return
+	}
+	cfg := static.Config{
+		Name: req.Name, BaseURL: req.BaseURL, Auth: req.Auth, APIKey: req.APIKey,
+		Formats: req.Formats, PriceProvider: req.PriceProvider,
+	}
+	if err := cfg.Validate(); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if _, taken := s.Pool.Upstream(cfg.Name); taken {
+		writeError(w, http.StatusConflict, fmt.Sprintf("upstream %q already exists", cfg.Name))
+		return
+	}
+	if err := s.Store.InsertStaticUpstream(r.Context(), storeUpstream(cfg), s.Now()); err != nil {
+		s.writeFailure(w, err)
+		return
+	}
+	s.putUpstream(w, r, cfg, http.StatusCreated)
+}
+
+// Health starts over, which is how a key rejected with 401/403 returns to
+// rotation.
+func (s *Server) editUpstream(w http.ResponseWriter, r *http.Request) {
+	var req UpstreamRequest
+	if !readJSON(w, r, &req) {
+		return
+	}
+	name := r.PathValue("name")
+	u, _ := s.Pool.Upstream(name)
+	old, ok := u.(*static.Static)
+	if !ok {
+		writeError(w, http.StatusNotFound, fmt.Sprintf("no static upstream %q", name))
+		return
+	}
+	cfg := static.Config{
+		Name: name, BaseURL: req.BaseURL, Auth: req.Auth, APIKey: req.APIKey,
+		Formats: req.Formats, PriceProvider: req.PriceProvider,
+	}
+	if cfg.APIKey == "" {
+		cfg.APIKey = old.Config().APIKey
+	}
+	if err := cfg.Validate(); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if err := s.Store.UpdateStaticUpstream(r.Context(), storeUpstream(cfg)); err != nil {
+		s.writeFailure(w, err)
+		return
+	}
+	s.putUpstream(w, r, cfg, http.StatusOK)
+}
+
+func (s *Server) putUpstream(w http.ResponseWriter, r *http.Request, cfg static.Config, status int) {
+	s.Pool.PutStatic(static.New(cfg, s.Env))
+	resp := UpstreamResponse{Upstream: upstreamInfo(cfg)}
+	ctx := context.WithoutCancel(r.Context())
+	if err := s.Catalog.Refresh(ctx, cfg.Name); err != nil {
+		resp.ModelsError = err.Error()
+	}
+	for _, st := range s.Catalog.Status() {
+		if st.Upstream == cfg.Name {
+			resp.Models = st.Models
+		}
+	}
+	writeJSON(w, status, resp)
+}
+
+func (s *Server) removeUpstream(w http.ResponseWriter, r *http.Request) {
+	name := r.PathValue("name")
+	if u, ok := s.Pool.Upstream(name); !ok || u.Kind() != upstream.KindStatic {
+		writeError(w, http.StatusNotFound, fmt.Sprintf("no static upstream %q", name))
+		return
+	}
+	if err := s.Store.DeleteStaticUpstream(r.Context(), name); err != nil {
+		s.writeFailure(w, err)
+		return
+	}
+	s.Pool.RemoveStatic(name)
+	s.Catalog.Forget(name)
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func storeUpstream(c static.Config) store.StaticUpstream {
+	formats := make([]string, len(c.Formats))
+	for i, f := range c.Formats {
+		formats[i] = string(f)
+	}
+	return store.StaticUpstream{
+		Name: c.Name, BaseURL: c.BaseURL, Auth: c.Auth, APIKey: c.APIKey,
+		Formats: formats, PriceProvider: c.PriceProvider,
+	}
+}
+
+type RefreshModelsResponse struct {
+	Catalog []catalog.Status `json:"catalog"`
+	Error   string           `json:"error,omitempty"`
+}
+
+func (s *Server) refreshModels(w http.ResponseWriter, r *http.Request) {
+	ctx := context.WithoutCancel(r.Context())
+	var resp RefreshModelsResponse
+	if err := s.Catalog.Refresh(ctx); err != nil {
+		resp.Error = err.Error()
+	}
+	resp.Catalog = s.Catalog.Status()
+	writeJSON(w, http.StatusOK, resp)
+}
+
+type RefreshPricesResponse struct {
+	Status   prices.Status `json:"status"`
+	Repriced int64         `json:"repriced"`
+	Error    string        `json:"error,omitempty"`
+}
+
+func (s *Server) refreshPrices(w http.ResponseWriter, r *http.Request) {
+	n, err := s.RefreshPrices(context.WithoutCancel(r.Context()))
+	resp := RefreshPricesResponse{Status: s.Prices.Status(), Repriced: n}
+	if err != nil {
+		resp.Error = err.Error()
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) RefreshPrices(ctx context.Context) (int64, error) {
+	if err := s.Prices.Refresh(ctx, s.Catalog.PriceKeys()); err != nil {
+		return 0, err
+	}
+	n, err := s.Ledger.Reprice(ctx, s.Proxy.Cost)
+	if err != nil {
+		s.Log.Error("reprice ledger", "err", err)
+	}
+	return n, err
+}

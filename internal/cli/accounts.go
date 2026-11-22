@@ -1,0 +1,314 @@
+package cli
+
+import (
+	"cmp"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"net/http"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/adeci/raidho/internal/upstream"
+	"github.com/adeci/raidho/internal/web"
+)
+
+const accountColumns = `
+Columns:
+  ID            the account id that the account commands take (static
+                upstreams have none: manage them with 'raidho upstreams')
+  ACCOUNT       alias of the account, or the static upstream's name
+  KIND          claude, codex or grok (subscription OAuth), static (base URL)
+  PLAN          subscription plan as the upstream reports it
+  STATE         healthy, cooling (time left), auth_error (run 'accounts
+                relogin ID') or disabled ('accounts enable ID')
+  LIVE          attempts in flight now
+  SESS          client sessions bound to the account (kept 24 h)
+  QUOTA LEFT    every quota window as the upstream names it (5h, 7d, ...):
+                the share left and, in parentheses, the time to its reset
+  CHECKED       age of the quota reading
+  MONTH ATT     upstream attempts this month
+  MONTH IN/OUT  this month's prompt / output tokens
+  MONTH COST    this month's API-equivalent cost (unpriced rows excluded)`
+
+var accountCmds = []*cmd{{
+	path:    "accounts",
+	summary: "pool accounts and static upstreams with state and quota",
+	help: `Lists every pool member: the claude, codex and grok subscription
+accounts and the static upstreams. Accounts appear by alias; their e-mails
+are shown only on the admin page.` + accountColumns,
+	run: func(c *call) error {
+		var a web.AccountsResponse
+		raw, err := c.api.call(c.ctx, "GET", "/api/accounts", nil, &a)
+		if err != nil || c.o.json {
+			c.maybeJSON(raw, err)
+			return err
+		}
+		accountsTable(a).write(c.out)
+		return nil
+	},
+}, {
+	path:    "accounts add",
+	args:    []string{"KIND"},
+	flags:   "[--alias NAME]",
+	summary: "enroll a claude, codex or grok subscription account",
+	help: `Starts a login for a new account of KIND, claude, codex or grok.
+
+claude: prints an authorize URL. Open it, log in with the subscription
+account, approve, and paste the code#state the page shows; the command
+reads it from stdin.
+
+codex, grok: prints a verification URL and a one-time code. Open the URL,
+log in (grok: the SuperGrok or X Premium+ account), enter the code; the
+command waits until the login is approved.
+
+The new account takes traffic right away. --alias names it on the dashboard
+(default <kind>-<n>).`,
+	admin: true,
+	setup: func(fs *flag.FlagSet, o *opts) {
+		fs.StringVar(&o.alias, "alias", "", "dashboard `NAME` of the new account (default <kind>-<n>)")
+	},
+	run: func(c *call) error {
+		var l web.LoginResponse
+		if _, err := c.api.call(c.ctx, "POST", "/api/admin/logins", web.StartLoginRequest{Kind: c.args[0], Alias: c.o.alias}, &l); err != nil {
+			return err
+		}
+		return c.login(l)
+	},
+}, {
+	path:    "accounts alias",
+	args:    []string{"ID", "NAME"},
+	summary: "rename an account on the dashboard",
+	help:    "Sets the alias the dashboard, the ledger and the live feed show for the account. ID is the account id or its current alias.",
+	admin:   true,
+	run: func(c *call) error {
+		return c.accountAction("alias", web.AliasRequest{Alias: c.args[1]}, "renamed to "+c.args[1])
+	},
+}, {
+	path:    "accounts enable",
+	args:    []string{"ID"},
+	summary: "put a disabled or auth_error account back in rotation",
+	help:    "Clears disabled and auth_error. A cooling deadline stays. ID is the account id or alias.",
+	admin:   true,
+	run:     func(c *call) error { return c.accountAction("enable", nil, "enabled") },
+}, {
+	path:    "accounts disable",
+	args:    []string{"ID"},
+	summary: "stop routing new requests to an account",
+	help:    "The account keeps its login and finishes the requests it is serving. ID is the account id or alias.",
+	admin:   true,
+	run:     func(c *call) error { return c.accountAction("disable", nil, "disabled") },
+}, {
+	path:    "accounts relogin",
+	args:    []string{"ID"},
+	summary: "log an account in again (after auth_error or a restore)",
+	help:    "Runs the same login as 'accounts add' for an existing account and replaces its credentials. It clears auth_error; disabled and any cooldown stay. ID is the account id or alias.",
+	admin:   true,
+	run: func(c *call) error {
+		id, err := c.accountID(c.args[0])
+		if err != nil {
+			return err
+		}
+		var l web.LoginResponse
+		if _, err := c.api.call(c.ctx, "POST", fmt.Sprintf("/api/admin/accounts/%d/relogin", id), struct{}{}, &l); err != nil {
+			return err
+		}
+		return c.login(l)
+	},
+}, {
+	path:    "accounts remove",
+	args:    []string{"ID"},
+	summary: "delete an account's credentials (its history stays)",
+	help:    "Removes the account from the pool and wipes its credentials. Ledger rows keep naming it. ID is the account id or alias.",
+	admin:   true,
+	run: func(c *call) error {
+		id, err := c.accountID(c.args[0])
+		if err != nil {
+			return err
+		}
+		raw, err := c.api.call(c.ctx, "DELETE", fmt.Sprintf("/api/admin/accounts/%d", id), nil, nil)
+		return c.done(raw, err, "removed account "+c.args[0])
+	},
+}, {
+	path:    "accounts refresh",
+	args:    []string{"ID"},
+	summary: "read an account's quota from the upstream's usage endpoint now",
+	help:    "Calls the upstream's usage endpoint for the account and prints the account with its fresh quota windows. ID is the account id or alias." + accountColumns,
+	admin:   true,
+	run: func(c *call) error {
+		id, err := c.accountID(c.args[0])
+		if err != nil {
+			return err
+		}
+		var res web.AccountResponse
+		raw, err := c.api.call(c.ctx, "POST", fmt.Sprintf("/api/admin/accounts/%d/refresh-quota", id), struct{}{}, &res)
+		if err != nil || c.o.json {
+			c.maybeJSON(raw, err)
+			return err
+		}
+		accountsTable(web.AccountsResponse{Now: c.now(), Accounts: []web.Account{res.Account.Account}}).write(c.out)
+		return nil
+	},
+}}
+
+func (c *call) maybeJSON(raw []byte, err error) {
+	if err == nil && c.o.json {
+		c.printJSON(raw)
+	}
+}
+
+func (c *call) done(raw []byte, err error, msg string) error {
+	if err != nil {
+		return err
+	}
+	if c.o.json {
+		if len(raw) == 0 {
+			raw = []byte(`{}`)
+		}
+		c.printJSON(raw)
+		return nil
+	}
+	fmt.Fprintln(c.out, msg)
+	return nil
+}
+
+func (c *call) accountAction(action string, body any, msg string) error {
+	id, err := c.accountID(c.args[0])
+	if err != nil {
+		return err
+	}
+	if body == nil {
+		body = struct{}{}
+	}
+	raw, err := c.api.call(c.ctx, "POST", fmt.Sprintf("/api/admin/accounts/%d/%s", id, action), body, nil)
+	return c.done(raw, err, fmt.Sprintf("account %s: %s", c.args[0], msg))
+}
+
+// accountID takes an account id or alias.
+func (c *call) accountID(arg string) (int64, error) {
+	if id, err := strconv.ParseInt(arg, 10, 64); err == nil && id > 0 {
+		return id, nil
+	}
+	var a web.AccountsResponse
+	if _, err := c.api.call(c.ctx, "GET", "/api/accounts", nil, &a); err != nil {
+		return 0, err
+	}
+	for _, acct := range a.Accounts {
+		if acct.Alias == arg && acct.Key.Account > 0 {
+			return acct.Key.Account, nil
+		}
+	}
+	return 0, fmt.Errorf("no account with id or alias %q (static upstreams are managed with 'raidho upstreams')", arg)
+}
+
+// login finishes a login the server started: claude pastes back a code,
+// codex and grok approve a device code.
+func (c *call) login(l web.LoginResponse) error {
+	var res web.AccountResponse
+	var raw []byte
+	var err error
+	path := "/api/admin/logins/" + l.LoginID
+	if l.UserCode != "" {
+		fmt.Fprintf(c.errw, "Open %s\nand enter the code %s\nWaiting for the approval (expires %s)...\n", l.URL, l.UserCode, l.ExpiresAt.Local().Format("15:04"))
+		raw, err = c.waitDevice(path, l.ExpiresAt, &res)
+	} else {
+		fmt.Fprintf(c.errw, "Open %s\nlog in, approve, and paste the code#state the page shows: ", l.URL)
+		code, rerr := c.in.ReadString('\n')
+		if code = strings.TrimSpace(code); code == "" {
+			if rerr == nil || errors.Is(rerr, io.EOF) {
+				rerr = errors.New("no code#state on stdin")
+			}
+			return rerr
+		}
+		raw, err = c.api.call(c.ctx, "POST", path, web.FinishLoginRequest{Code: code}, &res)
+	}
+	if err != nil || c.o.json {
+		c.maybeJSON(raw, err)
+		return err
+	}
+	a := res.Account
+	fmt.Fprintf(c.out, "enrolled %s %s (id %d, %s, plan %s)\n", a.Kind, a.Alias, a.Key.Account, cmp.Or(a.Label, "no label"), cmp.Or(a.Plan, "unknown"))
+	return nil
+}
+
+var retryDelay = 2 * time.Second
+
+// Proxies may cut a long login request short. Such cuts, seen as no answer,
+// 409 still finishing or 504, are retried until the login expires.
+func (c *call) waitDevice(path string, expires time.Time, out any) ([]byte, error) {
+	for {
+		raw, err := c.api.call(c.ctx, "POST", path, web.FinishLoginRequest{}, out)
+		ae, isAPI := errors.AsType[*apiError](err)
+		retry := err != nil && c.ctx.Err() == nil && time.Now().Before(expires) &&
+			(!isAPI || slices.Contains([]int{http.StatusConflict, http.StatusGatewayTimeout}, ae.status))
+		if !retry {
+			return raw, err
+		}
+		select {
+		case <-c.ctx.Done():
+			return nil, c.ctx.Err()
+		case <-time.After(retryDelay):
+		}
+	}
+}
+
+func accountsTable(a web.AccountsResponse) *table {
+	t := (&table{}).nums("ID").text("ACCOUNT", "KIND", "PLAN", "STATE").nums("LIVE", "SESS").text("QUOTA LEFT", "CHECKED").
+		nums("MONTH ATT", "MONTH IN/OUT", "MONTH COST")
+	for _, v := range a.Accounts {
+		id := "-"
+		if v.Key.Account > 0 {
+			id = strconv.FormatInt(v.Key.Account, 10)
+		}
+		state := string(v.State)
+		if v.CoolingUntil.After(a.Now) {
+			state += " " + span(v.CoolingUntil.Sub(a.Now))
+		}
+		for _, mc := range v.ModelCooldowns {
+			state += fmt.Sprintf(", %s cooling %s", mc.Model, span(mc.Until.Sub(a.Now)))
+		}
+		checked := "-"
+		if v.Quota != nil {
+			checked = ago(v.Quota.ObservedAt, a.Now)
+		}
+		t.add(id, v.Alias, string(v.Kind), cmp.Or(v.Plan, "-"), state, strconv.Itoa(v.InFlight), strconv.Itoa(v.Sessions),
+			quotaText(v.Quota, a.Now), checked, count(v.Month.Attempts),
+			tokens(prompt(v.Month))+"/"+tokens(v.Month.Output), costText(v.Month.CostMicros, v.Month.Unpriced))
+	}
+	return t
+}
+
+// quotaText lists the windows as "5h 62% (2h 05m), 7d 35% (2d 13h)".
+func quotaText(q *upstream.Quota, now time.Time) string {
+	if q == nil || len(q.Windows) == 0 {
+		return "-"
+	}
+	parts := make([]string, 0, len(q.Windows))
+	for _, w := range q.Windows {
+		p := w.Name + " " + pct(max(0, 1-w.Used))
+		if !w.ResetsAt.IsZero() {
+			p += " (" + span(w.ResetsAt.Sub(now)) + ")"
+		}
+		parts = append(parts, p)
+	}
+	return strings.Join(parts, ", ")
+}
+
+func costText(micros, unpriced int64) string {
+	s := money(micros, unpriced)
+	if unpriced > 0 {
+		s += fmt.Sprintf(" +%d unpriced", unpriced)
+	}
+	return s
+}
+
+// money shows "-" rather than $0 when every row with tokens lacks a price.
+func money(micros, unpriced int64) string {
+	if micros == 0 && unpriced > 0 {
+		return "-"
+	}
+	return dollars(float64(micros) / 1e6)
+}

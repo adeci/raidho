@@ -1,0 +1,363 @@
+package web
+
+import (
+	"cmp"
+	"errors"
+	"fmt"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/adeci/raidho/internal/catalog"
+	"github.com/adeci/raidho/internal/keys"
+	"github.com/adeci/raidho/internal/ledger"
+	"github.com/adeci/raidho/internal/pool"
+	"github.com/adeci/raidho/internal/prices"
+	"github.com/adeci/raidho/internal/upstream"
+	"github.com/adeci/raidho/internal/upstream/static"
+)
+
+// The viewer API needs no login, so accounts appear by alias, never by e-mail.
+
+type OverviewResponse struct {
+	Now          time.Time `json:"now"`
+	Hostname     string    `json:"hostname"`
+	InFlight     int       `json:"in_flight"`
+	PeakInFlight int       `json:"peak_in_flight"` // today
+	PeakAt       time.Time `json:"peak_at,omitzero"`
+	ledger.Overview
+	Accounts AccountCounts    `json:"accounts"`
+	Prices   prices.Status    `json:"prices"`
+	Catalog  []catalog.Status `json:"catalog"`
+}
+
+type AccountCounts struct {
+	Total     int `json:"total"`
+	Healthy   int `json:"healthy"`
+	Cooling   int `json:"cooling"`
+	AuthError int `json:"auth_error"`
+	Disabled  int `json:"disabled"`
+}
+
+func (s *Server) overview(w http.ResponseWriter, r *http.Request) {
+	o, err := s.Ledger.Overview(r.Context())
+	if err != nil {
+		s.writeFailure(w, err)
+		return
+	}
+	var counts AccountCounts
+	for _, v := range s.Pool.Views() {
+		counts.Total++
+		switch v.State {
+		case pool.Healthy:
+			counts.Healthy++
+		case pool.Cooling:
+			counts.Cooling++
+		case pool.AuthError:
+			counts.AuthError++
+		case pool.Disabled:
+			counts.Disabled++
+		}
+	}
+	peak, peakAt := s.Live.Peak()
+	writeJSON(w, http.StatusOK, OverviewResponse{
+		Now: s.Now(), Hostname: s.Hostname, InFlight: s.Live.InFlight(), PeakInFlight: peak, PeakAt: peakAt,
+		Overview: o, Accounts: counts, Prices: s.Prices.Status(), Catalog: s.Catalog.Status(),
+	})
+}
+
+type Account struct {
+	pool.View
+	// Static upstreams only: bearer, x-api-key or none.
+	Auth  string        `json:"auth,omitempty"`
+	Month ledger.Totals `json:"month"`
+}
+
+type AccountsResponse struct {
+	Now      time.Time `json:"now"`
+	Accounts []Account `json:"accounts"`
+}
+
+func (s *Server) accounts(w http.ResponseWriter, r *http.Request) {
+	list, err := s.accountList(r)
+	if err != nil {
+		s.writeFailure(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, AccountsResponse{Now: s.Now(), Accounts: list})
+}
+
+func (s *Server) accountList(r *http.Request) ([]Account, error) {
+	totals, err := s.Ledger.MemberTotals(r.Context(), ledger.StartOfMonth(s.Now()))
+	if err != nil {
+		return nil, err
+	}
+	month := map[pool.Key]ledger.Totals{}
+	for _, t := range totals {
+		month[pool.Key{Upstream: t.Upstream, Account: t.AccountID}] = t.Totals
+	}
+	out := []Account{}
+	for _, v := range s.Pool.Views() {
+		a := Account{View: v, Month: month[v.Key]}
+		u, _ := s.Pool.Upstream(v.Upstream)
+		if st, ok := u.(*static.Static); ok {
+			a.Auth = st.Config().Auth
+		}
+		out = append(out, a)
+	}
+	return out, nil
+}
+
+type Model struct {
+	catalog.Entry
+	Upstream string        `json:"upstream"`
+	Kind     upstream.Kind `json:"kind"`
+	Today    ledger.Totals `json:"today"`
+}
+
+type ModelsResponse struct {
+	Now       time.Time        `json:"now"`
+	Models    []Model          `json:"models"`
+	Upstreams []catalog.Status `json:"upstreams"`
+}
+
+func (s *Server) models(w http.ResponseWriter, r *http.Request) {
+	now := s.Now()
+	groups, _, err := s.Ledger.Usage(r.Context(), ledger.Filter{Since: ledger.StartOfDay(now)}, "model")
+	if err != nil {
+		s.writeFailure(w, err)
+		return
+	}
+	today := map[string]ledger.Totals{}
+	for _, g := range groups {
+		t := today[prices.Normalize(g.Label)]
+		addTotals(&t, g.Totals)
+		today[prices.Normalize(g.Label)] = t
+	}
+	out := []Model{}
+	for _, e := range s.Catalog.Entries() {
+		out = append(out, Model{Entry: e, Upstream: e.Upstream, Kind: e.Kind, Today: today[prices.Normalize(e.ID)]})
+	}
+	writeJSON(w, http.StatusOK, ModelsResponse{Now: now, Models: out, Upstreams: s.Catalog.Status()})
+}
+
+func addTotals(t *ledger.Totals, o ledger.Totals) {
+	t.Requests += o.Requests
+	t.Attempts += o.Attempts
+	t.Sessions += o.Sessions
+	t.Input += o.Input
+	t.CacheRead += o.CacheRead
+	t.CacheWrite += o.CacheWrite
+	t.CacheWriteLong += o.CacheWriteLong
+	t.Output += o.Output
+	t.Reasoning += o.Reasoning
+	t.CostMicros += o.CostMicros
+	t.Unpriced += o.Unpriced
+	t.Failed += o.Failed
+}
+
+type UsageResponse struct {
+	Now    time.Time      `json:"now"`
+	Since  time.Time      `json:"since"`
+	Until  time.Time      `json:"until"`
+	By     string         `json:"by"`
+	Groups []ledger.Group `json:"groups"`
+	Total  ledger.Totals  `json:"total"`
+}
+
+func (s *Server) usage(w http.ResponseWriter, r *http.Request) {
+	f, err := s.filter(r, "24h")
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	by := r.URL.Query().Get("by")
+	if by == "" {
+		by = "key"
+	}
+	if by != "key" && by != "model" && by != "account" && by != "day" {
+		writeError(w, http.StatusBadRequest, "by: want key, model, account or day")
+		return
+	}
+	groups, total, err := s.Ledger.Usage(r.Context(), f, by)
+	if err != nil {
+		s.writeFailure(w, err)
+		return
+	}
+	if groups == nil {
+		groups = []ledger.Group{}
+	}
+	writeJSON(w, http.StatusOK, UsageResponse{Now: s.Now(), Since: f.Since, Until: f.Until, By: by, Groups: groups, Total: total})
+}
+
+type RequestsResponse struct {
+	Now      time.Time        `json:"now"`
+	Attempts []ledger.Attempt `json:"attempts"`
+	// NextBefore continues the list as ?before=; 0 at the end.
+	NextBefore int64 `json:"next_before"`
+}
+
+func (s *Server) requests(w http.ResponseWriter, r *http.Request) {
+	f, err := s.filter(r, "1h")
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	q := r.URL.Query()
+	limit := 50
+	if v := q.Get("limit"); v != "" {
+		if limit, err = strconv.Atoi(v); err != nil || limit < 1 || limit > 1000 {
+			writeError(w, http.StatusBadRequest, "limit: want 1 to 1000")
+			return
+		}
+	}
+	var before int64
+	if v := q.Get("before"); v != "" {
+		if before, err = strconv.ParseInt(v, 10, 64); err != nil {
+			writeError(w, http.StatusBadRequest, "before: want an attempt id")
+			return
+		}
+	}
+	list, err := s.Ledger.Attempts(r.Context(), f, before, limit)
+	if err != nil {
+		s.writeFailure(w, err)
+		return
+	}
+	resp := RequestsResponse{Now: s.Now(), Attempts: list}
+	if len(list) == limit {
+		resp.NextBefore = list[len(list)-1].ID
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+// since is a duration (90m, 24h, 7d), "today", "month" or an RFC 3339 time;
+// from and to are RFC 3339.
+func (s *Server) filter(r *http.Request, defaultSince string) (ledger.Filter, error) {
+	q := r.URL.Query()
+	now := s.Now()
+	f := ledger.Filter{
+		Key: q.Get("key"), Model: q.Get("model"), Account: q.Get("account"), RequestID: q.Get("request"),
+	}
+	var err error
+	switch {
+	case q.Get("from") != "":
+		if f.Since, err = time.Parse(time.RFC3339, q.Get("from")); err != nil {
+			return f, errors.New("from: want an RFC 3339 time")
+		}
+	default:
+		if f.Since, err = parseSince(cmp.Or(q.Get("since"), defaultSince), now); err != nil {
+			return f, err
+		}
+	}
+	f.Until = now.Add(time.Second)
+	if v := q.Get("to"); v != "" {
+		if f.Until, err = time.Parse(time.RFC3339, v); err != nil {
+			return f, errors.New("to: want an RFC 3339 time")
+		}
+	}
+	return f, nil
+}
+
+func parseSince(v string, now time.Time) (time.Time, error) {
+	switch v {
+	case "today":
+		return ledger.StartOfDay(now), nil
+	case "month":
+		return ledger.StartOfMonth(now), nil
+	}
+	if days, ok := strings.CutSuffix(v, "d"); ok {
+		if n, err := strconv.Atoi(days); err == nil && n > 0 {
+			return now.AddDate(0, 0, -n), nil
+		}
+	}
+	if d, err := time.ParseDuration(v); err == nil && d > 0 {
+		return now.Add(-d), nil
+	}
+	if t, err := time.Parse(time.RFC3339, v); err == nil {
+		return t, nil
+	}
+	return time.Time{}, fmt.Errorf("since %q: want a duration like 1h or 7d, today, month, or an RFC 3339 time", v)
+}
+
+type KeyInfo struct {
+	keys.Key
+	LastUsedAt time.Time     `json:"last_used_at,omitzero"`
+	Today      ledger.Totals `json:"today"`
+	Month      ledger.Totals `json:"month"`
+}
+
+type KeysResponse struct {
+	Now  time.Time `json:"now"`
+	Keys []KeyInfo `json:"keys"`
+}
+
+func (s *Server) keyList(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	now := s.Now()
+	list, err := s.Keys.List(ctx)
+	if err != nil {
+		s.writeFailure(w, err)
+		return
+	}
+	lastUsed, err := s.Ledger.KeysLastUsed(ctx)
+	if err != nil {
+		s.writeFailure(w, err)
+		return
+	}
+	today, err := s.Ledger.KeyTotals(ctx, ledger.StartOfDay(now))
+	if err != nil {
+		s.writeFailure(w, err)
+		return
+	}
+	month, err := s.Ledger.KeyTotals(ctx, ledger.StartOfMonth(now))
+	if err != nil {
+		s.writeFailure(w, err)
+		return
+	}
+	out := []KeyInfo{}
+	for _, k := range list {
+		out = append(out, KeyInfo{Key: k, LastUsedAt: lastUsed[k.ID], Today: today[k.ID], Month: month[k.ID]})
+	}
+	writeJSON(w, http.StatusOK, KeysResponse{Now: now, Keys: out})
+}
+
+// Never carries the API key.
+type Upstream struct {
+	Name          string            `json:"name"`
+	BaseURL       string            `json:"base_url"`
+	Auth          string            `json:"auth"`
+	HasKey        bool              `json:"has_key"`
+	Formats       []upstream.Format `json:"formats"`
+	PriceProvider string            `json:"price_provider"`
+}
+
+type UpstreamsResponse struct {
+	Upstreams []Upstream `json:"upstreams"`
+}
+
+func (s *Server) upstreamList(w http.ResponseWriter, r *http.Request) {
+	out := []Upstream{}
+	for _, u := range s.Pool.Upstreams() {
+		if st, ok := u.(*static.Static); ok {
+			out = append(out, upstreamInfo(st.Config()))
+		}
+	}
+	writeJSON(w, http.StatusOK, UpstreamsResponse{Upstreams: out})
+}
+
+func upstreamInfo(c static.Config) Upstream {
+	return Upstream{
+		Name: c.Name, BaseURL: c.BaseURL, Auth: c.Auth, HasKey: c.APIKey != "",
+		Formats: c.Formats, PriceProvider: c.PriceProvider,
+	}
+}
+
+type PricesResponse struct {
+	Status prices.Status           `json:"status"`
+	Prices map[string]prices.Price `json:"prices"`
+}
+
+func (s *Server) priceTable(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, PricesResponse{Status: s.Prices.Status(), Prices: s.Prices.Table()})
+}

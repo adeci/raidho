@@ -1,0 +1,155 @@
+package ledger
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+	"time"
+
+	"github.com/adeci/raidho/internal/upstream"
+	"github.com/adeci/raidho/internal/usage"
+)
+
+// Rejected is the outcome when the router answers a request itself.
+const Rejected = "rejected"
+
+// Row is one upstream attempt or one router rejection.
+type Row struct {
+	RequestID  string
+	TS         time.Time // when the attempt started
+	KeyID      int64
+	Session    string
+	Route      upstream.Route
+	Upstream   string // empty for a rejection before an upstream was known
+	AccountID  int64  // 0 for a static upstream or a rejection
+	Model      string // as the client named it
+	Status     int    // 0 when no response arrived
+	Outcome    string
+	ErrorCode  string
+	Tier       string
+	Duration   time.Duration
+	TTFT       *int64 // milliseconds to the first output; nil when none was seen
+	Sticky     string
+	Tokens     usage.Tokens
+	CostMicros *int64 // micro-USD; nil until a price is known, then Reprice fills it
+}
+
+type Ledger struct {
+	db  *sql.DB
+	now func() time.Time
+}
+
+func New(db *sql.DB, now func() time.Time) *Ledger {
+	return &Ledger{db: db, now: now}
+}
+
+func (l *Ledger) Insert(ctx context.Context, r Row) error {
+	t := r.Tokens
+	_, err := l.db.ExecContext(ctx, `
+		INSERT INTO attempts (request_id, ts, key_id, session, route, upstream, account_id, model,
+			status, outcome, error_code, tier, duration_ms, ttft_ms, sticky,
+			input, cache_read, cache_write, cache_write_long, output, reasoning, cost_micros)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		r.RequestID, r.TS.UnixMilli(), nullID(r.KeyID), r.Session, string(r.Route), r.Upstream,
+		nullID(r.AccountID), r.Model, r.Status, r.Outcome, nullText(r.ErrorCode), nullText(r.Tier),
+		r.Duration.Milliseconds(), r.TTFT, nullText(r.Sticky),
+		t.Input, t.CacheRead, t.CacheWrite, t.CacheWriteLong, t.Output, t.Reasoning, r.CostMicros)
+	if err != nil {
+		return fmt.Errorf("insert attempt: %w", err)
+	}
+	return nil
+}
+
+func nullID(id int64) any {
+	if id == 0 {
+		return nil
+	}
+	return id
+}
+
+func nullText(s string) any {
+	if s == "" {
+		return nil
+	}
+	return s
+}
+
+// CostFunc returns nil while no price is known.
+type CostFunc func(upstreamName, model string, route upstream.Route, tier string, t usage.Tokens) *int64
+
+// Reprice prices rows that were written before their model had a price.
+func (l *Ledger) Reprice(ctx context.Context, cost CostFunc) (int64, error) {
+	pairs, err := l.unpricedModels(ctx)
+	if err != nil {
+		return 0, err
+	}
+	var total int64
+	for _, p := range pairs {
+		n, err := l.repriceModel(ctx, p[0], p[1], cost)
+		if err != nil {
+			return total, err
+		}
+		total += n
+	}
+	return total, nil
+}
+
+func (l *Ledger) unpricedModels(ctx context.Context) ([][2]string, error) {
+	rows, err := l.db.QueryContext(ctx, `SELECT DISTINCT upstream, model FROM attempts a WHERE `+unpricedCond)
+	if err != nil {
+		return nil, fmt.Errorf("list unpriced models: %w", err)
+	}
+	defer rows.Close()
+	var out [][2]string
+	for rows.Next() {
+		var p [2]string
+		if err := rows.Scan(&p[0], &p[1]); err != nil {
+			return nil, fmt.Errorf("list unpriced models: %w", err)
+		}
+		out = append(out, p)
+	}
+	return out, rows.Err()
+}
+
+func (l *Ledger) repriceModel(ctx context.Context, upstreamName, model string, cost CostFunc) (int64, error) {
+	rows, err := l.db.QueryContext(ctx, `
+		SELECT id, route, COALESCE(tier, ''), input, cache_read, cache_write, cache_write_long, output, reasoning
+		FROM attempts a WHERE upstream = ? AND model = ? AND `+unpricedCond, upstreamName, model)
+	if err != nil {
+		return 0, fmt.Errorf("reprice %s %s: %w", upstreamName, model, err)
+	}
+	type update struct {
+		id   int64
+		cost int64
+	}
+	var updates []update
+	for rows.Next() {
+		var id int64
+		var route, tier string
+		var t usage.Tokens
+		if err := rows.Scan(&id, &route, &tier, &t.Input, &t.CacheRead, &t.CacheWrite, &t.CacheWriteLong, &t.Output, &t.Reasoning); err != nil {
+			rows.Close()
+			return 0, fmt.Errorf("reprice %s %s: %w", upstreamName, model, err)
+		}
+		c := cost(upstreamName, model, upstream.Route(route), tier, t)
+		if c == nil {
+			break // still no price for this model
+		}
+		updates = append(updates, update{id, *c})
+	}
+	rows.Close()
+	if len(updates) == 0 {
+		return 0, rows.Err()
+	}
+	tx, err := l.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+	for _, u := range updates {
+		if _, err := tx.ExecContext(ctx, `UPDATE attempts SET cost_micros = ? WHERE id = ?`, u.cost, u.id); err != nil {
+			return 0, fmt.Errorf("reprice %s %s: %w", upstreamName, model, err)
+		}
+	}
+	return int64(len(updates)), tx.Commit()
+}

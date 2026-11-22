@@ -1,0 +1,76 @@
+import { $, h, fill, copy } from "./dom.js";
+import { get, post } from "./api.js";
+import { int, stamp, ago } from "./fmt.js";
+import { allowText, costCell, keyCell, emptyRow } from "./tables.js";
+
+const path = name => `/api/admin/keys/${encodeURIComponent(name)}`;
+// No rules, or "all", allow every model.
+const rules = v => (v.trim().toLowerCase() === "all" ? [] : v.split(","));
+
+// While its form is open the view skips redraws, so typing is never lost.
+export function editable(value, attrs, onSave) {
+  const cell = h("span");
+  const show = () => fill(cell, value, " ", h("button.btn.small", { type: "button", onclick: edit }, "edit"));
+  function edit() {
+    const input = h("input", { ...attrs, value });
+    fill(cell, h("form", { class: "form inline", onsubmit: async e => {
+      e.preventDefault();
+      const old = value;
+      value = input.value.trim();
+      show();
+      if ((await onSave(value)) === null) {
+        value = old;
+        show();
+      }
+    } }, input, h("button.btn.small.primary", { type: "submit" }, "save"), h("button.btn.small", { type: "button", onclick: show }, "cancel")));
+    input.focus();
+  }
+  show();
+  return cell;
+}
+
+function created(res) {
+  const button = h("button.btn.small", { type: "button", onclick: () => copy(res.secret, button) }, "copy");
+  return h("div.panel",
+    h("h3", res.key.name, " ", h("small", allowText(res.key.allow))),
+    h("div.secret", h("code", res.secret), button, h("button.btn.small", { type: "button", onclick: e => e.target.closest(".panel").remove() }, "done")),
+    h("p.note.warn", "Copy it now; it won't be shown again."));
+}
+
+let wired = false;
+
+export const keysView = {
+  async load({ act }) {
+    const el = $("#key-status");
+    if (!wired) {
+      wired = true;
+      $("#key-form").addEventListener("submit", async e => {
+        e.preventDefault();
+        const f = e.target;
+        const res = await act(el, () => post("/api/admin/keys", { name: f.name.value.trim(), allow: rules(f.allow.value), inflight_cap: Number(f.cap.value) || 0 }));
+        if (res) {
+          fill($("#key-created"), created(res));
+          f.name.value = "";
+          f.allow.value = "";
+        }
+      });
+    }
+    if ($("#key-table form")) return null;
+    const res = await get("/api/keys");
+    fill($("#key-table"), h("table",
+      h("thead", h("tr", h("th", "key"), h("th", "models"), h("th", "in-flight cap"), h("th.n", "live"), h("th", "created"),
+        h("th", "last used"), h("th.n", "req today"), h("th.n", "today"), h("th.n", "month"), h("th"))),
+      h("tbody", res.keys.length ? res.keys.map(k => h("tr", { class: k.revoked_at ? "gone" : null },
+        keyCell(k),
+        h("td.m", k.revoked_at ? allowText(k.allow) : editable(allowText(k.allow), { placeholder: "all", "aria-label": `models of ${k.name}` },
+          v => act(el, () => post(path(k.name) + "/allow", { allow: rules(v) }), `Models of ${k.name} set.`))),
+        h("td.m", k.revoked_at ? int(k.inflight_cap) : editable(String(k.inflight_cap), { type: "number", min: 1, max: 1024, "aria-label": `in-flight cap of ${k.name}` },
+          v => act(el, () => post(path(k.name) + "/cap", { inflight_cap: Number(v) }), `Cap set to ${v}.`))),
+        h("td.n", int(k.in_flight)), h("td.m.dim", stamp(k.created_at)), h("td.m.dim", ago(k.last_used_at)),
+        h("td.n", int(k.today.requests)), costCell(k.today), costCell(k.month),
+        h("td", h("div.actions", k.revoked_at ? null : h("button.btn.small.danger", { type: "button", onclick: () => {
+          if (confirm(`Revoke ${k.name}?`)) act(el, () => post(path(k.name) + "/revoke"), `Revoked ${k.name}.`);
+        } }, "revoke"))))) : emptyRow(10, "No keys."))));
+    return res;
+  },
+};

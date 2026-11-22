@@ -1,0 +1,226 @@
+# raidho
+
+A private LLM router for one operator's tailnet. It pools subscription accounts, API keys and local model servers behind one endpoint, gives each machine, project or agent its own client key, and shows who used which model, how many tokens, and what it would cost.
+
+## Principles
+
+1. **Swap credentials, never impersonate.** Clients keep their own request shape. The router replaces the client key with an upstream credential and otherwise forwards what the client sent. The identity constants it presents itself (OAuth client ids, Codex `client_version`) live in one file.
+2. **No protocol translation.** Each client calls a model in that model's native format.
+3. **Observe, don't rewrite.** Usage is read from the response as it streams past. Body changes are limited to the per-upstream rules below.
+4. **Live data over static sheets.** Model lists come from the upstreams, prices from models.dev.
+5. **Small parts.** One Go binary, small packages, one SQLite file.
+
+Non-goals: format translation, scheduling local models, public internet exposure, billing other people, plugin surfaces.
+
+## Shape
+
+```
+cmd/raidho            serve and hash-password; every other command goes to internal/cli
+internal/cli          the CLI, a client of the JSON API
+internal/store        SQLite (ncruces/go-sqlite3), migrations by PRAGMA user_version
+internal/keys         client keys
+internal/pool         accounts, health, cooldowns, session and key affinity
+internal/upstream     claude, codex, grok, static; identity constants in ids.go
+internal/proxy        route → account → forward → stream tap
+internal/usage        token parsers per wire format
+internal/catalog      live model lists
+internal/prices       models.dev table, cost per attempt
+internal/ledger       attempt rows, queries for the dashboard and CLI
+internal/live         in-memory feed of in-flight and recent attempts
+internal/metrics      Prometheus counters for /metrics
+internal/web          viewer, admin, JSON API, embedded assets
+nix/                  package, NixOS module, VM test
+clients/pi            the extension that makes raidho a provider in pi and omp
+```
+
+## Access
+
+- **Listener:** `127.0.0.1:<port>` behind a TLS reverse proxy on a private network, e.g. nginx on a tailnet as `raidho.example.com`.
+- **Host and origin:** with a hostname configured, requests for any other `Host` except `localhost` and `127.0.0.1` get 421; without one, the reverse proxy is trusted to route by name. Every route goes through `http.CrossOriginProtection`: cross-origin browser requests other than GET, HEAD and OPTIONS get 403. No CORS headers.
+- **Client keys** (`/v1/*`, `/messages*`): `raidho_` + 32 bytes from the OS CSPRNG, hex. Only the SHA-256 is stored; the key is shown once. Accepted from `Authorization: Bearer` or `x-api-key`, either one. Each key has a name, created/revoked times, a cap on its requests in flight (default 16) and the models it may use.
+- **Key models:** a comma-separated list of `UPSTREAM` or `UPSTREAM/MODEL` rules, `MODEL` being the id the upstream lists and `*` matching any run of characters in either part: `claude`, `claude/claude-opus-*`, `unlid/glm-*`, `*/gpt-5*-mini`. `*` alone, the default, allows every model. A model outside the rules gets what an unknown model gets, 404 `model_not_found`, and the ledger records `model_not_allowed`: on a 403, or on another code, harnesses retry, fall back to another provider or report a failed login. `GET /v1/models` lists only what the key allows, so a harness that discovers its models from the router sees exactly its key's.
+- **Viewer** (`/`, `/api/*` GET): no login. Shows accounts by alias, never their e-mail.
+- **Admin** (`/admin`, `/api/admin/*`): a password login page. The password's argon2id hash comes from the environment; a login sets an HttpOnly, Secure, SameSite=Strict session cookie for 12 h; failed logins are throttled. The CLI uses a separate admin token (hash from the environment) as a Bearer.
+
+## Client routes
+
+| Route | Served by |
+|---|---|
+| `POST /v1/messages`, `/v1/messages/count_tokens`, `/messages*` | claude accounts; static upstreams listing `messages` |
+| `POST /v1/responses` | codex and grok accounts; static upstreams listing `responses` |
+| `POST /v1/chat/completions` | static upstreams listing `chat` |
+| `GET /v1/models` | the models the key allows, each an OpenAI model object and an Anthropic one at once: `{id, object:"model", type:"model", created, created_at, display_name, owned_by, context_window, max_output_tokens, formats, price, reasoning, input}`. `owned_by` is the upstream, an undated model is dated the epoch, and each upstream's models come newest first. `price` is `{input, output, cache_read, cache_write}` in USD per million tokens at the base rate, `null` when no source prices the model and all zero when it costs nothing. `reasoning` (a boolean) and `input` (`["text"]` or `["text","image"]`) are left out when no source states them. Models an upstream hides from its own picker are not listed. Anthropic-style requests (`anthropic-version` or `x-api-key`) list only models that serve `messages` |
+
+Model ids are unprefixed for claude, codex and grok (`claude-opus-5-5`, `gpt-6-sol`, `grok-4.7`) and `<upstream>/<id>` for static upstreams. An unknown id triggers one catalog refresh of the upstreams that serve that route (single-flight, at most once a minute), then 404.
+
+## Upstreams
+
+| Kind | Credential | Enrollment |
+|---|---|---|
+| `claude` | Claude subscription OAuth | PKCE paste-back: admin opens the authorize URL, pastes `code#state` |
+| `codex` | ChatGPT OAuth | device code |
+| `grok` | xAI OAuth (SuperGrok or X Premium+) | device code |
+| `static` | base URL; auth `bearer`, `x-api-key` or `none`; formats (any of messages, responses, chat); price provider (a models.dev provider id, `free` for a server that costs nothing, or none: the prices the upstream lists itself) | form |
+
+Each kind implements `Models`, `Admit` (the gate below), `Prepare` (inject the credential), `Classify` (response → outcome) and `Quota` (windows from response headers). OAuth kinds add `LoginStart`, `LoginFinish`, `Refresh` and `FetchQuota` (the usage endpoint).
+
+**Forwarding.**
+- Request headers: everything the client sent except credentials, hop-by-hop headers, `accept-encoding`, `cookie`, `forwarded`, `x-forwarded-*` and `x-real-ip`. Path and query unchanged, except that `/messages*` goes upstream as `/v1/messages*` and codex takes Responses at `<base>/codex/responses`.
+- claude: body untouched. `oauth-2025-04-20` appended to `anthropic-beta` only if absent; `anthropic-version: 2023-06-01` only if absent.
+- codex: body gets `store:false`. `Authorization` and `ChatGPT-Account-Id` injected. The client's `originator` and `User-Agent` pass through.
+- grok: body untouched. `Authorization` injected; api.x.ai takes the token from any client. The client's `User-Agent` passes through.
+- static: `model` becomes the id as the upstream lists it, without `<upstream>/`; streamed Chat gets `stream_options.include_usage:true` when absent.
+- Response: status, body and every upstream header except hop-by-hop and `set-cookie`, including `anthropic-ratelimit-unified-*`, `retry-after`, `x-should-retry`. The router adds `X-Raidho-Request-Id`.
+- Errors the router makes itself use the route's native error envelope, with the message prefixed `raidho: `.
+
+**Claude gate.** A request reaches a claude account only when `User-Agent` starts with `claude-cli/`, `x-app` starts with `cli`, and `system` has a block starting with `x-anthropic-billing-header:` or a Claude Code / Agent SDK identity line. `count_tokens` checks headers only. `anthropic-beta` is not checked. Others get 403 before any account is touched. The rule is a table test over requests recorded from the current Claude Code release: main turn, subagent, compaction, title, WebFetch, count_tokens.
+
+**Credentials.**
+- Refresh on use within 5 min of expiry, single-flight per account. The rotated refresh token is committed (`synchronous=FULL`) before the new access token is used. The refresh grant sends no `scope`.
+- Only a final OAuth error from the token endpoint sets `auth_error`: Claude's and Grok's `invalid_grant` (other OAuth errors count as drift), and for Codex the errors the Codex CLI treats as final. Network errors, 429 and 5xx change nothing; the request fails over.
+- Grok's token endpoint is the one auth.x.ai's discovery document names, taken only on an https x.ai host.
+- One process only. A restored `router.db` needs every OAuth account logged in again. No credential import.
+
+## Routing
+
+**Account choice:** (1) the session's bound account (`x-claude-code-session-id`, `metadata.user_id.session_id`, `prompt_cache_key`, `session-id`); (2) the account this client key used last on this upstream; (3) least in-flight. Each step requires the account healthy, not cooling for the model, and not already tried in this request. Bindings live 24 h in memory.
+
+**Failures:**
+
+| Upstream result | Account | This request |
+|---|---|---|
+| 401 / 403 (Grok: 401, 400 "Incorrect API key") | OAuth: one forced refresh and one retry on the same account (not a failover); still rejected → `auth_error`. Static: `auth_error` until the upstream is edited or the router restarts | fail over |
+| 429, rejected shared window (Claude 5h/7d; Codex `usage_limit_reached`, `usage_not_included`; Grok out of credits, at its spending limit or without a subscription, as 403 or 429) | cooling until the reset: Claude `anthropic-ratelimit-unified-reset`, else the window's reset, else `retry-after`, else 30 min; Codex the later of `error.resets_at` and `retry-after`, else 30 min; Grok the later of `retry-after` and 30 min, which the next quota poll ends or extends to the window's reset | fail over |
+| 429, only a model-scoped window rejected; Codex unsupported model; Grok 404 for a model the account lacks | cool (account, model); unsupported model for 1 h | fail over |
+| 429 with `retry-after`, no rejected window | cooling for that long | fail over |
+| 429 without rate-limit headers, `x-should-retry: false`, 400/404/413/422, policy refusals, any other Grok 403 | none | return the upstream response |
+| 529, 503, overload before the body | none | fail over |
+| network error, other 5xx | none | fail over |
+
+- Each account is tried at most once per request. When all tried accounts fail, the last upstream response is returned, or 502 when none answered.
+- When every eligible account is cooling: 429, `Retry-After` in integer seconds until the earliest reset. With no eligible account at all: 503.
+- Streams are not held. A stream that ends with a capacity error before any output unbinds the session from that account and avoids the account for 2 min, so the client's own retry lands elsewhere.
+- Rate limits and quota readings move an account only between healthy and cooling and never touch disabled, `auth_error` or deleted accounts. They never shorten a cooldown, except that a poll showing headroom ends one. Enable clears disabled and `auth_error` and keeps a cooling deadline.
+
+**Quota:** read from response headers on live traffic and shown with its age. The usage endpoint is called at enrollment and re-login, on admin refresh, and at most every 10 min for an account that is cooling (to readmit early), that has a window which reset since the reading, or that served requests since a reading no response replaced. Windows show as the upstream names them; only shared windows drive cooling. Grok answers carry rate limits but no quota, so Grok windows come from the billing endpoint alone. Its weekly credits `7d` and monthly included quota `month` are shared; while an on-demand cap has room, spent credits draw on it, and `on_demand` is the shared window instead. Each product's share of the credits is a note. The Grok plan name is `subscription_tier_display` from the same host's `/v1/settings`, read with the quota.
+
+## Models and prices
+
+- **Models:** each upstream's own list (Claude `GET /v1/models`; Codex `GET <base>/codex/models?client_version=…`; Grok `GET <base>/v1/models`, leaving out image and video models, which have no price per output text token; static `GET <base>/v1/models`), unioned across accounts. Refreshed at boot, hourly, on a miss, and from admin, so a model an upstream drops leaves within the hour. Per-account entitlement is learned as model cooldowns. A failed refresh keeps the last list.
+  - Limits, release dates, reasoning and image input come from the upstream where its list states them (Claude `capabilities`; Codex `supported_reasoning_levels` and `input_modalities`; Grok's image price and `reasoning_effort`), else from models.dev.
+  - Codex models whose `visibility` is not `list` are hidden: routed, because the Codex CLI calls some itself, but left out of `/v1/models`.
+  - A static row is read tolerantly, from the row or from an object in it (unlid keeps a model's facts in `unlid`): `context_window`, `max_input_tokens`, `context_length` or `max_model_len`; `max_output_tokens`, `max_tokens` or `max_output`; `supports_reasoning`; and a `pricing` object with `input_usd_per_m`, `output_usd_per_m` and `cached_input_usd_per_m`. Its `created` or `created_at` values are release dates only when they span more than a day: many servers put one constant or the time of the request there.
+- **Prices:** `https://models.dev/api.json`, fetched at boot, every 6 h and whenever the catalog's price keys change (an enrolled account, a new or edited upstream, a refresh that finds new models), with `If-None-Match`; only catalog models are kept. A failed fetch keeps the last table and shows on the dashboard. Lookup: claude → `anthropic/<id>`, codex → `openai/<id>`, grok → `xai/<id>`, static → `<price provider>/<id>`; ids lower-cased with a trailing `[...]` suffix dropped. A model the provider lacks, and every model of an upstream without one, has the price its upstream lists (Grok's `*_token_price` fields, a static row's `pricing`).
+- **Cost** is computed when an attempt's row is written and stored in micro-USD. Rows without a price store NULL and are repriced when one appears.
+  - A context tier applies to the whole request when `input + cache_read + cache_write + cache_write_long` exceeds its size.
+  - Long-TTL cache writes cost 2× input (Anthropic 1 h) or 2.5× input (OpenAI 12 h) at the applicable tier.
+  - `service_tier` / `speed` select a mode price when models.dev lists one.
+  - A `free` upstream costs $0. A model no source prices is unpriced, never free: it shows "—", its rows store NULL and the count of unpriced rows is shown with every total.
+  - Subscription traffic is the API-equivalent cost, not what was billed.
+
+## Ledger
+
+One row per upstream attempt, plus one per request the router refuses after the key check (key cap, bad or oversized body, unknown model, model outside the key's rules, gate 403, pool saturated, no account, no upstream answered):
+
+```
+id, request_id, ts, key_id, session, route, upstream, account_id, model,
+status, outcome (completed|failed|incomplete|truncated|client_closed|upstream_error|rejected),
+error_code, tier, duration_ms, ttft_ms, sticky (bound|key|new),
+input, cache_read, cache_write, cache_write_long, output, reasoning, cost_micros
+```
+
+- `input` is billed at the base rate and excludes cache reads and writes. `output` includes reasoning; `reasoning` is a subset, never priced separately. NULL when not reported.
+- Anthropic: `message_start` usage overlaid by every field of the last `message_delta` usage; never summed. 5 m vs 1 h writes from `usage.cache_creation`.
+- Responses: the terminal response's usage (`response.completed`, `.incomplete` or `.failed`); `input = input_tokens − cached_tokens − cache_write_tokens`. 30 m vs 12 h writes from `cache_write_tokens_details`.
+- Chat: the final usage object; `input = prompt_tokens − cached_tokens`.
+- `count_tokens` records no tokens.
+- Request counts use `COUNT(DISTINCT request_id)`. Rows are kept 730 days by default (`--retention-days`).
+
+## Dashboard
+
+Plain HTML, CSS and a little JS embedded in the binary; fonts vendored (IBM Plex Sans, IBM Plex Mono). Dark ink-indigo palette by default and a light counterpart behind a header toggle, brass rules, verdigris/amber/rust states, element glyph per upstream kind (fire claude, water codex, aether grok, air API key, earth local). The mark is the rune ᚱ centered in a ring with three small circles on it; the login page draws it in. Numbers in mono, tables first, no decoration that carries no data.
+
+- **Overview:** headline numbers (in flight, requests today, tokens today, API-equivalent $ today), each with one secondary figure, updated from the live stream between polls; attempts per minute for 60 min by upstream with failures marked, and an outcome strip (overloaded, quota, policy, saturated); pool clock; accounts; live feed; usage by key; models by upstream.
+- **Pool clock:** a 24 h dial with now at the top. Left half: traffic per 15 min over the last 12 h, stacked by upstream, scaled to the busiest bucket with the scale printed. Right half: a ring per subscription account that is healthy or cooling, as long as the share left in its tightest shared window, whatever the upstream calls it, amber under 25% or while cooling, with a diamond where any of its windows resets within 12 h; past six such accounts the dial keeps the six with the least left and states the least the others have. Beside it, a table no taller than the dial, scrolling past that, lists every account, least headroom first (failed logins first, disabled last), a row per window as the upstream names it with its share left and the time to its reset. Here and in Accounts, a window whose reset time has passed reads as reset, full, until the quota is read again.
+- **Accounts:** alias, kind, plan, state with cooling countdown, in-flight, bound sessions, each quota window with % left and reset, quota age, month attempts / tokens / cost.
+- **Live feed:** a list of 5 to 15 compact rows, scrolling past that, under a header that stays in place: the attempts in flight, oldest first, above the last 80 finished, latest first, pushed over SSE (`/api/live`: a snapshot, then `start`, `output` at an attempt's first output token, and `end`): start time, key, model, account, state (waiting, streaming, then the outcome or error code), time to first token, duration, prompt tokens with the share read from cache, output tokens, cost. Never request or response content.
+- **Models (overview):** a row per upstream with its model count, formats and newest model, opening to its models, newest first, with context, price per million tokens (a dash without a known price, free when all its rates are zero) and today's requests and cost. Models the upstream serves but keeps out of its own list come last, dimmed and tagged hidden, and count for neither the number nor the newest. Closed until opened, and what is open stays open across reloads; a filter opens the upstreams whose model ids match and shows only those models. Past a set height the list scrolls.
+- **Models (tab):** every model under its upstream, which is headed with its formats: id, the display name where it says more than the id, release date, limits, prices and today's use. A long id is cut so that the prices stay on the page, and the name column goes below 1200 px.
+- **Usage:** filter by time, key, model, account; group by any of them or by day; per-request detail.
+- **Admin:** keys (create, revoke, models, in-flight cap), accounts (enroll, alias, enable, disable, re-login, remove, refresh quota), static upstreams (add, edit, remove), refresh models and prices.
+
+Between its 5 s polls, which stay the source of truth, the overview applies live feed events to the headline numbers and the current minute. Usage and Requests take a quick or absolute time range kept in the URL hash, and every list tab has a row search that `/` focuses.
+
+## CLI
+
+The same binary: `raidho <noun> <verb> [flags]`, talking to the server's JSON API at `--url`, else `RAIDHO_URL`, else `http://127.0.0.1:8484`. Admin commands send `RAIDHO_ADMIN_TOKEN` as a Bearer. Every command takes `--json`; human output is aligned tables. `--help` on every level explains what each command shows. Exit status: 0; 1 when the server or the network reports an error; 2 for a bad command line or a missing admin token.
+
+```
+raidho serve [--listen A] [--hostname H] [--state-dir D] [--retention-days N]
+raidho hash-password                read a password on stdin, print its argon2id hash
+raidho status                       pool summary, like the overview
+raidho usage [--since 24h] [--by key|model|account|day] [--key K] [--model M] [--account A]
+raidho requests [--since 1h] [--key K] [--model M] [--account A] [--limit 50] [--before ID]
+raidho live [--last 10]             tail the live feed
+raidho models [refresh]
+raidho accounts [add claude|codex|grok [--alias NAME] | alias ID NAME | enable|disable|relogin|remove|refresh ID]
+raidho keys [create NAME [--cap N] [--allow RULES] | revoke NAME | cap NAME N | allow NAME RULES]
+raidho upstreams [add NAME --url U [--auth bearer|x-api-key|none] [--formats chat,responses,messages] [--price-provider P] | remove NAME]
+raidho prices [refresh]
+```
+
+## Clients
+
+| Harness | Claude pool | Codex pool | Grok pool | static |
+|---|---|---|---|---|
+| Claude Code | `ANTHROPIC_BASE_URL=https://raidho.example.com`, `ANTHROPIC_AUTH_TOKEN=<key>`; run from a `CLAUDE_CONFIG_DIR` that never ran `/login`. `CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY=1` fills `/model` from `/v1/models` at each start, keeping ids that contain `claude` | — | — | Messages upstreams |
+| codex | — | `model_providers.raidho` with `base_url=https://raidho.example.com/v1`, `env_key`, `wire_api="responses"`; its model list stays its own | untested | Responses upstreams |
+| pi, omp | the `raidho` provider of `clients/pi/raidho.ts` | the same | the same | the same |
+| opencode | — | `@ai-sdk/openai` without `max_output_tokens` | untested | any format |
+| Chat-only SDKs | — | — | — | Chat upstreams |
+
+**pi and omp.** `clients/pi/raidho.ts` is one extension for both. Linked into `~/.pi/agent/extensions/` or `~/.omp/agent/extensions/`, it registers the provider `raidho` with the models the key may use, read from `/v1/models`, each in one format: Messages for the Claude pool, else Chat Completions, else Responses. It takes the router's URL from `~/.config/raidho/url` and the key from `~/.config/raidho/key`, or from `RAIDHO_URL` and `RAIDHO_KEY`.
+
+- omp keeps the list for a day; `omp models refresh` reloads it. pi reloads it when it starts interactively or opens `/model`. For pi's starts without the network the extension keeps the last list in `~/.cache/raidho/models.json`; when that file is missing or over an hour old it fetches the list before the host goes on, and a router that does not answer is asked again an hour later.
+- The Claude pool takes Claude Code requests only. omp sends them for every Messages model an extension registers, pi when the key looks like an Anthropic subscription token, so the extension configures the placeholder key `sk-ant-oat01-raidho` and sends the real one in `x-api-key`. The same two settings give a hand-written `models.json` or `models.yml` provider those requests.
+- A static upstream that serves Messages alone is left out: it would get Claude Code requests too.
+- The extension passes on what `/v1/models` states: limits, price, reasoning and image input. A host shows a model it does not know as free and without thinking or images otherwise, and omp guesses its limits from similarly named models. For a model the host knows, its own catalog still decides how thinking levels are sent.
+- omp sends `reasoning.effort` to Grok 4.3 to 4.19 and the 4.20 multi-agent model only, as api.x.ai answers it with 400 on others; the extension marks the other Grok models so that omp leaves it out through raidho too.
+
+**Claude Code** calls models the user did not pick: Haiku for some built-in subagents, Sonnet 5 to review actions in auto mode, and an older model when the chosen one refuses. Give its key the `claude` upstream rather than single models.
+
+## Operations
+
+`raidho serve` takes its settings from flags; each flag defaults to its environment variable.
+
+| Flag | Environment | Default |
+|---|---|---|
+| `--listen` | `RAIDHO_LISTEN` | `127.0.0.1:8484` |
+| `--hostname` | `RAIDHO_HOSTNAME` | none: any `Host` |
+| `--state-dir` | `RAIDHO_STATE_DIR` | `$XDG_STATE_HOME/raidho`, else `~/.local/state/raidho` |
+| `--retention-days` | `RAIDHO_RETENTION_DAYS` | 730 |
+| | `RAIDHO_ADMIN_PASSWORD_HASH` | none: no password login |
+| | `RAIDHO_ADMIN_TOKEN_HASH` | none: no admin token |
+| | `RAIDHO_CLAUDE_API_URL`, `RAIDHO_CLAUDE_AUTH_URL`, `RAIDHO_CODEX_API_URL`, `RAIDHO_CODEX_AUTH_URL`, `RAIDHO_GROK_API_URL` (also replaces the billing host), `RAIDHO_GROK_AUTH_URL`, `RAIDHO_MODELS_DEV_URL` | the real services; tests point them at mocks |
+
+- **NixOS module** `services.raidho`: `enable`, `package`, `listen` (default `127.0.0.1:8484`), `hostname` (default null), `retentionDays` (default 730) and `environmentFile` for the admin password hash and token hash. The service runs as a DynamicUser with `StateDirectory` (0700) and systemd hardening; the CLI goes on the system path.
+- **Backup:** copy `router.db` with `sqlite3 .backup` while it runs.
+- **Health:** `/healthz`; `/metrics` in Prometheus text: accounts by upstream and state, attempts in flight, attempts by upstream and outcome, tokens by upstream and class, cost by upstream, OAuth refresh failures by error, and drift counters (401/403 surviving a refresh, Claude 429 without unified headers, "Third-party apps" 400s, org-disabled 401/403s, gate rejections of `claude-cli/` agents, Claude and Grok refresh errors other than `invalid_grant`, completed streams without usage, catalog and price fetch failures).
+- **Limits:** 64 MiB request body, 10 s connect timeout, no stream timeout, upstream canceled when the client disconnects. Logs never contain bodies, keys or tokens.
+- **Tests:** unit tests per package against recorded requests and responses; a NixOS VM test against mock upstreams.
+
+## Later
+
+- Prompt capture: per key, off by default, admin-only, its own SQLite file with retention.
+- Secret scrubbing: Gitleaks rules; detect and alert, optionally block; never rewrite.
+- Codex's own model catalog at a `model_catalog_url`, so its model picker follows the key.
+
+## References
+
+Reviewed commits, to diff against:
+- `ghuntley/underclass` d7a0ccf and `brittonr/underclass` af8ca95 (`src/claude.rs`, `codex.rs`, `proxy.rs`, `pool.rs`, `tokens.rs`, `usage.rs`; issues).
+- `router-for-me/CLIProxyAPI` 6960763 (`internal/auth/{claude,codex}`, `internal/runtime/executor/helps/claude_ratelimit.go`, `claude_client_detection.go`).
+- `KarpelesLab/teamclaude` 135af0f.
+- `openai/codex` (`codex-rs/login`, `model-provider-info`, `codex-api/src/rate_limits.rs`, `codex-api/src/endpoint/models.rs`).
+- `can1357/oh-my-pi` v18.20.3 (`packages/catalog/src/compat/rules/auth/xai-oauth.kdl`, `rules/providers/xai-oauth.kdl`, `packages/ai/src/registry/oauth/xai-oauth.ts`, `packages/ai/src/usage/xai-oauth.ts`), `NousResearch/hermes-agent` d37574775 (`hermes_cli/auth.py`, xAI OAuth recovery tests), `earendil-works/pi` d91ac96a (`packages/ai/src/auth/oauth/xai.ts`); api.x.ai, its billing proxy and auth.x.ai's userinfo as a SuperGrok token saw them on 2026-11-23.
+- Anthropic: Claude Code gateway protocol and changelog, legal-and-compliance page, Usage Policy.

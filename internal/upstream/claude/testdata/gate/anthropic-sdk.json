@@ -1,0 +1,20 @@
+{
+ "source": "Constructed: a plain Anthropic Python SDK request, the generic client the gate keeps off subscription accounts",
+ "method": "POST",
+ "path": "/v1/messages",
+ "header": {
+  "Accept": ["application/json"],
+  "Anthropic-Version": ["2023-06-01"],
+  "Content-Type": ["application/json"],
+  "User-Agent": ["Anthropic/Python 0.75.0"],
+  "X-Stainless-Lang": ["python"],
+  "X-Stainless-Package-Version": ["0.75.0"],
+  "X-Stainless-Runtime": ["CPython"]
+ },
+ "body": {
+  "model": "claude-opus-5-5",
+  "max_tokens": 1024,
+  "system": "You are a helpful assistant.",
+  "messages": [{"role": "user", "content": "Summarize this article."}]
+ }
+}

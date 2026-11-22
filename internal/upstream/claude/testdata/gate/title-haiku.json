@@ -1,0 +1,107 @@
+{
+ "source": "Claude Code 2.1.325, recorded 2026-11-22 against a local recorder (ANTHROPIC_BASE_URL, ANTHROPIC_AUTH_TOKEN); texts trimmed to 160 characters, tool schemas dropped; stream-json generate_session_title with ANTHROPIC_DEFAULT_HAIKU_MODEL=claude-haiku-5-5",
+ "method": "POST",
+ "path": "/v1/messages?beta=true",
+ "header": {
+  "Accept": [
+   "application/json"
+  ],
+  "Content-Type": [
+   "application/json"
+  ],
+  "User-Agent": [
+   "claude-cli/2.1.325 (external, sdk-cli)"
+  ],
+  "X-Claude-Code-Session-Id": [
+   "1f7baaca-0377-49f1-8a91-73003b2c6895"
+  ],
+  "X-Stainless-Arch": [
+   "x64"
+  ],
+  "X-Stainless-Lang": [
+   "js"
+  ],
+  "X-Stainless-OS": [
+   "Linux"
+  ],
+  "X-Stainless-Package-Version": [
+   "0.128.0"
+  ],
+  "X-Stainless-Retry-Count": [
+   "0"
+  ],
+  "X-Stainless-Runtime": [
+   "node"
+  ],
+  "X-Stainless-Runtime-Version": [
+   "v26.12.1"
+  ],
+  "X-Stainless-Timeout": [
+   "600"
+  ],
+  "anthropic-beta": [
+   "interleaved-thinking-2025-05-14,context-management-2025-06-27,per-turn-control-2026-07-01,mid-conversation-tool-changes-2026-07-01,thinking-token-count-2026-05-13,effort-2025-11-24,structured-outputs-2025-12-15"
+  ],
+  "anthropic-dangerous-direct-browser-access": [
+   "true"
+  ],
+  "anthropic-version": [
+   "2023-06-01"
+  ],
+  "x-app": [
+   "cli"
+  ]
+ },
+ "body": {
+  "model": "claude-haiku-5-5",
+  "messages": [
+   {
+    "role": "user",
+    "content": [
+     {
+      "type": "text",
+      "text": "<session>\nFix the flaky login test in CI\n</session>\n\nWrite the title in the predominant language of the session — a stray word or code token in another language…"
+     }
+    ]
+   }
+  ],
+  "system": [
+   {
+    "type": "text",
+    "text": "x-anthropic-billing-header: cc_version=2.1.325.6bf; cc_entrypoint=sdk-cli;"
+   },
+   {
+    "type": "text",
+    "text": "You are a Claude agent, built on Anthropic's Claude Agent SDK."
+   },
+   {
+    "type": "text",
+    "text": "You are naming a coding session so the user can pick it out of a long list of sessions. The title is a name for what the session is about, not a sentence descri…"
+   }
+  ],
+  "tools": [],
+  "metadata": {
+   "user_id": "{\"device_id\":\"51a8d1ea1710c735925f77f63d4bef5474efb08a27ce73a27f096dea3f22a0fa\",\"account_uuid\":\"\",\"session_id\":\"1f7baaca-0377-49f1-8a91-73003b2c6895\"}"
+  },
+  "max_tokens": 128000,
+  "output_config": {
+   "effort": "medium",
+   "format": {
+    "type": "json_schema",
+    "schema": {
+     "type": "object",
+     "properties": {
+      "title": {
+       "type": "string"
+      }
+     },
+     "required": [
+      "title"
+     ],
+     "additionalProperties": false
+    }
+   }
+  },
+  "stream": true
+ }
+}
