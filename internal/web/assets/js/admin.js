@@ -14,7 +14,7 @@ const view = () => {
 };
 
 function status(el, message, ok) {
-  el.className = "status " + (ok ? "ok" : "error");
+  el.className = message ? "status " + (ok ? "ok" : "error") : "status";
   el.textContent = message;
 }
 
@@ -22,7 +22,8 @@ function status(el, message, ok) {
 async function act(el, fn, done) {
   try {
     const res = (await fn()) ?? true;
-    status(el, typeof done === "function" ? done(res) : done || "", true);
+    const ok = !(res && typeof res === "object" && (res.error || res.models_error));
+    status(el, typeof done === "function" ? done(res) : done || "", ok);
     await refresh();
     return res;
   } catch (e) {
@@ -32,23 +33,39 @@ async function act(el, fn, done) {
   }
 }
 
-const ctx = { status, act };
+const ctx = { status, act, refresh, onUnauthorized: () => showLogin("Session expired.") };
 
 let timer = 0;
+let gen = 0;
+let ctrl = null;
 async function refresh() {
   clearTimeout(timer);
+  timer = 0;
+  ctrl?.abort();
+  const ac = (ctrl = new AbortController());
+  const id = ++gen;
   const name = view();
   try {
-    const res = await VIEWS[name].load(ctx);
+    const res = await VIEWS[name].load(ctx, ac.signal);
+    if (id !== gen) return;
     if (res?.now) setServerNow(res.now);
   } catch (e) {
+    if (id !== gen || e?.name === "AbortError") return;
     if (e.status === 401) return showLogin("Session expired.");
   }
-  if (!document.hidden && !$("#admin").hidden) timer = setTimeout(refresh, EVERY[name]);
+  if (id === gen && !document.hidden && !$("#admin").hidden && name === view()) {
+    clearTimeout(timer);
+    timer = setTimeout(refresh, EVERY[name]);
+  }
 }
 
 function showLogin(message) {
   clearTimeout(timer);
+  timer = 0;
+  ctrl?.abort();
+  ctrl = null;
+  gen++;
+  accountsView.cancel();
   $("#admin").hidden = true;
   $("#login").hidden = false;
   fill($("#login-status"), message);
@@ -90,8 +107,15 @@ onConn(() => {
   el.title = conn.error || "";
 });
 window.addEventListener("hashchange", () => { showView(view()); refresh(); });
-document.addEventListener("visibilitychange", () => { if (!document.hidden && !$("#admin").hidden) refresh(); });
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) {
+    clearTimeout(timer);
+    timer = 0;
+  } else if (!$("#admin").hidden) {
+    refresh();
+  }
+});
 // A quota window that resets redraws the view: from then on it reads as reset.
-setInterval(() => { if (tick() && !$("#admin").hidden) refresh(); }, 1000);
+setInterval(() => { if (tick() && !document.hidden && !$("#admin").hidden) refresh(); }, 1000);
 
 get("/api/admin/session").then(showAdmin, e => showLogin(e.status === 401 ? "" : e.message));

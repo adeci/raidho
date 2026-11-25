@@ -36,6 +36,7 @@ export class Search {
       }
       const head = table.closest("section").querySelector("h2");
       let count = head.querySelector(".count");
+      if (table.tFoot) table.tFoot.hidden = words.length > 0;
       if (!words.length || !rows.length) {
         count?.remove();
         continue;

@@ -6,31 +6,61 @@ import { editable } from "./admin-keys.js";
 
 const path = id => `/api/admin/accounts/${id}`;
 const NAMES = { claude: "Claude", codex: "ChatGPT", grok: "Grok" };
-const sleep = t => new Promise(r => setTimeout(r, t));
+
+function sleep(t, signal) {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) return reject(new DOMException("aborted", "AbortError"));
+    const onAbort = () => { clearTimeout(id); reject(new DOMException("aborted", "AbortError")); };
+    const id = setTimeout(() => { signal?.removeEventListener("abort", onAbort); resolve(); }, t);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
 
 // The server holds the request open until the admin approves. Proxies may cut
 // it short, so ask again until the login is approved, refused or expired.
-async function finishDevice(l, isOpen) {
+async function finishDevice(l, signal) {
   for (;;) {
     try {
-      return await post(`/api/admin/logins/${l.login_id}`, { code: "" });
+      return await post(`/api/admin/logins/${l.login_id}`, { code: "" }, { signal });
     } catch (e) {
-      if (![0, 409, 504].includes(e.status) || ms(l.expires_at) < now() || !isOpen()) throw e;
-      await sleep(2000);
+      if (e?.name === "AbortError" || signal?.aborted) throw e;
+      if (![0, 409, 504].includes(e.status) || ms(l.expires_at) < now()) throw e;
+      await sleep(2000, signal);
     }
   }
 }
 
-function loginPanel(l, done) {
+let cancelPanel = null;
+
+function loginPanel(l, done, onUnauthorized) {
+  cancelPanel?.();
   const panel = $("#enroll");
-  const close = () => fill(panel);
-  const isOpen = () => panel.contains(box);
+  const ac = new AbortController();
+  const close = () => {
+    ac.abort();
+    if (cancelPanel === close) cancelPanel = null;
+    fill(panel);
+  };
+  cancelPanel = close;
   const msg = h("p.status", { role: "status" });
   const copyBtn = h("button.btn", { type: "button", onclick: () => copy(l.url, copyBtn) }, "Copy link");
   const links = h("div.form", h("a.btn.primary", { href: l.url, target: "_blank", rel: "noopener noreferrer" }, "Open login page"), copyBtn);
   const title = h("h3", "Log in to ", NAMES[l.kind] || l.kind);
-  const finished = res => { close(); done(res.account); };
-  const failed = e => { msg.className = "status error"; msg.textContent = e.message; };
+  const finished = res => {
+    if (ac.signal.aborted) return;
+    close();
+    done(res.account);
+  };
+  const failed = e => {
+    if (e?.name === "AbortError" || ac.signal.aborted) return;
+    if (e?.status === 401) {
+      close();
+      onUnauthorized();
+      return;
+    }
+    msg.className = "status error";
+    msg.textContent = e.message;
+  };
   let box;
   if (l.user_code) {
     box = h("div.panel", title, links,
@@ -39,7 +69,7 @@ function loginPanel(l, done) {
       h("p.dim", h("span.run", "waiting"), `, expires ${stamp(l.expires_at)}`),
       msg, h("button.btn", { type: "button", onclick: close }, "Cancel"));
     fill(panel, box);
-    finishDevice(l, isOpen).then(finished, failed);
+    finishDevice(l, ac.signal).then(finished, failed);
     return;
   }
   const code = h("input", { name: "code", required: true, autocomplete: "off", spellcheck: "false" });
@@ -49,7 +79,7 @@ function loginPanel(l, done) {
       e.preventDefault();
       msg.className = "status";
       msg.textContent = "finishing…";
-      post(`/api/admin/logins/${l.login_id}`, { code: code.value.trim() }).then(finished, failed);
+      post(`/api/admin/logins/${l.login_id}`, { code: code.value.trim() }, { signal: ac.signal }).then(finished, failed);
     } }, h("label.f.grow", "code", code), h("button.btn.primary", { type: "submit" }, "Finish"), h("button.btn", { type: "button", onclick: close }, "Cancel")),
     msg);
   fill(panel, box);
@@ -60,9 +90,10 @@ let wired = false;
 let kind = "claude";
 
 export const accountsView = {
-  async load({ act, status }) {
+  cancel() { cancelPanel?.(); },
+  async load({ act, status, refresh, onUnauthorized }, signal) {
     const el = $("#account-status");
-    const enrolled = a => { status(el, `Added ${a.alias}.`, true); accountsView.load({ act, status }); };
+    const enrolled = (a, verb) => { status(el, `${verb} ${a.alias}.`, true); refresh(); };
     if (!wired) {
       wired = true;
       $("#enroll-kind").replaceWith(seg("kind", [["claude", "Claude"], ["codex", "ChatGPT"], ["grok", "Grok"]], kind, v => { kind = v; }));
@@ -72,12 +103,13 @@ export const accountsView = {
         const l = await act(el, () => post("/api/admin/logins", { kind, alias: f.alias.value.trim() }));
         if (l) {
           f.alias.value = "";
-          loginPanel(l, enrolled);
+          loginPanel(l, a => enrolled(a, "Added"), onUnauthorized);
         }
       });
     }
     if ($("#account-table form")) return null;
-    const res = await get("/api/admin/accounts");
+    const res = await get("/api/admin/accounts", { signal });
+    if (signal?.aborted) return null;
     const accounts = res.accounts.filter(a => a.kind !== "static");
     fill($("#account-table"), h("table",
       h("thead", h("tr", h("th", "account"), h("th", "login"), h("th", "state"), h("th", "quota"), h("th.n", "checked"), h("th", "added"), h("th"))),
@@ -93,7 +125,7 @@ export const accountsView = {
             : h("button.btn.small", { type: "button", onclick: () => act(el, () => post(path(a.account_id) + "/disable"), `Disabled ${a.alias}.`) }, "disable"),
           h("button.btn.small", { type: "button", onclick: async () => {
             const l = await act(el, () => post(path(a.account_id) + "/relogin"));
-            if (l) loginPanel(l, enrolled);
+            if (l) loginPanel(l, updated => enrolled(updated, "Updated"), onUnauthorized);
           } }, "re-login"),
           h("button.btn.small", { type: "button", onclick: () => act(el, () => post(path(a.account_id) + "/refresh-quota"), "Quota refreshed.") }, "refresh quota"),
           h("button.btn.small.danger", { type: "button", onclick: () => {

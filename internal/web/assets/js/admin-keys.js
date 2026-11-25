@@ -40,7 +40,7 @@ function created(res) {
 let wired = false;
 
 export const keysView = {
-  async load({ act }) {
+  async load({ act }, signal) {
     const el = $("#key-status");
     if (!wired) {
       wired = true;
@@ -56,7 +56,8 @@ export const keysView = {
       });
     }
     if ($("#key-table form")) return null;
-    const res = await get("/api/keys");
+    const res = await get("/api/keys", { signal });
+    if (signal?.aborted) return null;
     fill($("#key-table"), h("table",
       h("thead", h("tr", h("th", "key"), h("th", "models"), h("th", "in-flight cap"), h("th.n", "live"), h("th", "created"),
         h("th", "last used"), h("th.n", "req today"), h("th.n", "today"), h("th.n", "month"), h("th"))),

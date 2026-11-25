@@ -14,8 +14,9 @@ function mark(error) {
   for (const fn of listeners) fn(conn);
 }
 
-async function call(method, path, body) {
+async function call(method, path, body, opts) {
   const init = { method, headers: { accept: "application/json" }, credentials: "same-origin" };
+  if (opts?.signal) init.signal = opts.signal;
   if (body !== undefined) {
     init.headers["content-type"] = "application/json";
     init.body = JSON.stringify(body);
@@ -23,7 +24,8 @@ async function call(method, path, body) {
   let res;
   try {
     res = await fetch(path, init);
-  } catch {
+  } catch (err) {
+    if (err?.name === "AbortError") throw err;
     mark("server unreachable");
     throw new APIError(0, "server unreachable");
   }
@@ -38,10 +40,10 @@ async function call(method, path, body) {
   return data;
 }
 
-export const get = path => call("GET", path);
-export const post = (path, body) => call("POST", path, body ?? {});
-export const put = (path, body) => call("PUT", path, body);
-export const del = path => call("DELETE", path);
+export const get = (path, opts) => call("GET", path, undefined, opts);
+export const post = (path, body, opts) => call("POST", path, body ?? {}, opts);
+export const put = (path, body, opts) => call("PUT", path, body, opts);
+export const del = (path, opts) => call("DELETE", path, undefined, opts);
 
 export function query(params) {
   const q = new URLSearchParams();

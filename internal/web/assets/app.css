@@ -271,8 +271,8 @@ tr.group:first-child th { padding-top: 8px; }
 .feed .r.on + .r:not(.on) { box-shadow: inset 0 1px var(--rule); }
 .feed .h > span, .feed .r > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .feed .num { text-align: right; }
-.feed .run::before { content: ""; display: inline-block; width: 7px; height: 7px; border-radius: 50%; background: var(--warn); margin-right: 6px; animation: pulse 1s infinite; }
-.feed .run.out::before { background: var(--ok); }
+.run::before { content: ""; display: inline-block; width: 7px; height: 7px; border-radius: 50%; background: var(--warn); margin-right: 6px; animation: pulse 1s infinite; }
+.run.out::before { background: var(--ok); }
 .feed .empty { font-family: var(--sans); }
 
 .provs { max-height: 384px; overflow-x: hidden; overflow-y: auto; scrollbar-width: thin; scrollbar-color: var(--scrollbar) transparent; }

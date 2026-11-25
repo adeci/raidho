@@ -47,17 +47,23 @@ const detail = a => [
 ].filter(Boolean).join("\n");
 
 // Feed shows the attempts in flight, oldest first, above the finished ones,
-// latest first. onEvent gets the snapshot, then each start and end with the
-// entry it replaces, if any.
+// latest first. onInFlight receives the live count of in-flight attempts on
+// each snapshot, start and end event.
 export class Feed {
-  constructor(body, em, onEvent) {
+  constructor(body, em, onInFlight) {
     this.body = body;
     this.em = em;
-    this.onEvent = onEvent;
+    this.onInFlight = onInFlight;
     this.rows = new Map();
     this.retry = 1000;
     this.state = "connecting";
     this.connect();
+  }
+
+  inFlight() {
+    let n = 0;
+    for (const row of this.rows.values()) if (row.entry.in_flight) n++;
+    return n;
   }
 
   connect() {
@@ -72,14 +78,15 @@ export class Feed {
       // Both lists come oldest first.
       for (const a of [...snap.in_flight, ...snap.recent]) this.put(a, false);
       this.status();
-      this.onEvent("snapshot", snap);
+      this.onInFlight?.(this.inFlight());
     });
     for (const type of ["start", "output", "end"]) {
       es.addEventListener(type, e => {
         const a = JSON.parse(e.data);
-        const prev = this.rows.get(a.id)?.entry;
+        const before = this.inFlight();
         this.put(a, true);
-        if (type !== "output") this.onEvent(type, a, prev);
+        const after = this.inFlight();
+        if (type !== "output" || after !== before) this.onInFlight?.(after);
       });
     }
     es.addEventListener("error", () => {

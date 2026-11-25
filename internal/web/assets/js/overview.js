@@ -1,5 +1,5 @@
 import { $, h, fill, element } from "./dom.js";
-import { int, tok, money, pct, hm, ms, now } from "./fmt.js";
+import { int, tok, money, pct, hm, now } from "./fmt.js";
 import { accountsTable, keyUsageTable, prompt, elOf } from "./tables.js";
 import { palette, drawMinutes, legend } from "./chart.js";
 import { drawClock } from "./clock.js";
@@ -7,84 +7,6 @@ import { Providers } from "./providers.js";
 
 const unpriced = n => (n ? h("span.warn", `, ${int(n)} unpriced`) : null);
 const sub = (...kids) => h("span.sub", ...kids);
-const MINUTE = 60e3;
-// As the ledger counts them.
-const FAILED = new Set(["failed", "truncated", "upstream_error", "rejected"]);
-const TOKENS = ["input", "cache_read", "cache_write", "cache_write_long", "output", "reasoning"];
-
-// Between polls, live events move the headline and the current minute. Each
-// poll becomes the base and drops the events that happened before it.
-let base = null;
-let pending = []; // {at, inflight, a}: a start, or the end of attempt a, at server time at
-const firstEnd = new Map(); // request id → when its first attempt ended; Infinity until then
-
-function note(a) {
-  if (!(firstEnd.get(a.request_id) < Infinity)) firstEnd.set(a.request_id, a.in_flight ? Infinity : ms(a.ts) + a.duration_ms);
-}
-
-export function live(type, x, prev) {
-  if (type === "snapshot") {
-    [...x.recent, ...x.in_flight].forEach(note);
-    // Ends missed while disconnected: whatever is not in flight now has ended.
-    const running = new Set(x.in_flight.map(a => a.request_id));
-    for (const [id, at] of firstEnd) if (at === Infinity && !running.has(id)) firstEnd.set(id, ms(x.now));
-    return;
-  }
-  note(x);
-  if (!base) return;
-  if (type === "start" && !prev) pending.push({ at: ms(x.ts), inflight: 1 });
-  if (type === "end" && (!prev || prev.in_flight)) pending.push({ at: ms(x.ts) + x.duration_ms, inflight: x.upstream ? -1 : 0, a: x });
-  schedule();
-}
-
-function add(t, a) {
-  t.attempts++;
-  for (const k of TOKENS) t[k] += a[k] || 0;
-  if (a.cost_micros != null) t.cost_micros += a.cost_micros;
-  else if (a.input != null || a.output != null) t.unpriced++;
-  if (FAILED.has(a.outcome)) t.failed++;
-}
-
-// shift copies the poll's minutes, rolled on so the last one holds now.
-function shift(minutes) {
-  const t0 = ms(minutes[0].t), n = minutes.length;
-  const skip = Math.max(0, Math.floor((now() - t0) / MINUTE) - n + 1);
-  return Array.from({ length: n }, (_, i) => {
-    const m = minutes[i + skip];
-    return m ? { ...m, attempts: { ...m.attempts } } : { t: t0 + (i + skip) * MINUTE, attempts: {}, rejected: 0, failed: 0, events: {} };
-  });
-}
-
-function tally(minutes, a) {
-  const m = minutes[Math.floor((ms(a.ts) - ms(minutes[0].t)) / MINUTE)];
-  if (!m) return;
-  if (a.upstream) m.attempts[a.upstream] = (m.attempts[a.upstream] || 0) + 1;
-  else m.rejected++;
-  if (FAILED.has(a.outcome)) m.failed++;
-}
-
-// current is the last poll with the pending events applied.
-function current() {
-  const { o, t } = base;
-  const today = { ...o.today }, month = { ...o.month }, minutes = shift(o.minutes);
-  let inflight = o.in_flight;
-  for (const p of pending) {
-    if (p.at <= t) continue;
-    inflight += p.inflight;
-    if (!p.a) continue;
-    add(today, p.a);
-    add(month, p.a);
-    tally(minutes, p.a);
-  }
-  for (const at of firstEnd.values()) {
-    if (at <= t) continue;
-    today.requests++;
-    month.requests++;
-  }
-  inflight = Math.max(0, inflight);
-  const peak = inflight > o.peak_in_flight ? { peak_in_flight: inflight, peak_at: now() } : {};
-  return { ...o, ...peak, in_flight: inflight, today, month, minutes };
-}
 
 const still = matchMedia("(prefers-reduced-motion: reduce)");
 
@@ -106,6 +28,16 @@ function ease(el, to, format) {
   el.frame = requestAnimationFrame(step);
 }
 
+let lastPeak = null;
+
+export function setInFlight(n) {
+  fill($("#f-inflight"), int(n));
+  if (lastPeak && n > lastPeak.peak) {
+    lastPeak = { peak: n, at: now() };
+    fill($("#c-inflight"), "in flight", sub("peak ", h("b", int(lastPeak.peak)), ` at ${hm(lastPeak.at)}`));
+  }
+}
+
 function upstreams(accounts, o) {
   const seen = new Map();
   for (const a of accounts) if (!seen.has(a.upstream)) seen.set(a.upstream, element(a.kind, a.auth));
@@ -125,30 +57,14 @@ function headline(o) {
   fill($("#c-cost"), "API-equivalent today", sub(h("b", money(o.month.cost_micros, o.month.unpriced)), " this month", unpriced(t.unpriced)));
 }
 
-function draw() {
-  const o = current();
+export function renderOverview(o, accounts) {
+  lastPeak = { peak: o.peak_in_flight, at: o.peak_at };
   headline(o);
-  const ups = upstreams(base.accounts, o);
+  const ups = upstreams(accounts, o);
   const colors = palette(ups);
   const max = drawMinutes($("#apm"), $("#strip"), o.minutes, colors);
   fill($("#apm-max"), "max ", h("b", int(max)), " / min");
   legend($("#apm-legend"), ups, o.minutes);
-  return colors;
-}
-
-let frame = 0;
-function schedule() {
-  frame ||= requestAnimationFrame(() => {
-    frame = 0;
-    draw();
-  });
-}
-
-export function renderOverview(o, accounts) {
-  base = { o, accounts, t: ms(o.now) };
-  pending = pending.filter(p => p.at > base.t);
-  for (const [id, at] of firstEnd) if (at < base.t - 60 * MINUTE) firstEnd.delete(id);
-  const colors = draw();
   drawClock($("#clock"), { quarters: o.quarters, colors, accounts: accounts.filter(a => a.kind !== "static") });
   fill($("#o-accounts"), accountsTable(accounts));
 }

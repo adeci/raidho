@@ -20,7 +20,7 @@ function upstreamForm(u, act) {
   syncKey();
   fill($("#up-title"), u ? `Edit ${u.name}` : "Add upstream");
   fill(f,
-    h("label.f", "name", h("input", { name: "name", required: true, value: u?.name || "", readonly: !!u, maxlength: 40, placeholder: "e.g. deepinfra", autocomplete: "off" })),
+    h("label.f", "name", h("input", { name: "name", required: true, value: u?.name || "", readonly: !!u, maxlength: 64, placeholder: "e.g. deepinfra", autocomplete: "off" })),
     h("label.f.grow", "base URL", h("input", { name: "base_url", type: "url", required: true, value: u?.base_url || "", placeholder: "https://api.example.com" })),
     h("div.f", "auth", seg("auth", ["bearer", "x-api-key", "none"].map(a => [a, a]), auth, v => { auth = v; syncKey(); })),
     keyField,
@@ -48,13 +48,14 @@ function upstreamForm(u, act) {
 let wired = false;
 
 export const upstreamsView = {
-  async load({ act }) {
+  async load({ act }, signal) {
     if (!wired) {
       wired = true;
       upstreamForm(null, act);
     }
     const el = $("#up-status");
-    const res = await get("/api/upstreams");
+    const res = await get("/api/upstreams", { signal });
+    if (signal?.aborted) return null;
     fill($("#up-table"), h("table",
       h("thead", h("tr", h("th", "upstream"), h("th", "base URL"), h("th", "auth"), h("th", "key"), h("th", "formats"), h("th", "price provider"), h("th"))),
       h("tbody", res.upstreams.length ? res.upstreams.map(u => h("tr",
@@ -73,7 +74,7 @@ export const upstreamsView = {
 let catalogWired = false;
 
 export const catalogView = {
-  async load({ act }) {
+  async load({ act }, signal) {
     const el = $("#catalog-status");
     if (!catalogWired) {
       catalogWired = true;
@@ -82,7 +83,8 @@ export const catalogView = {
       $("#refresh-prices").addEventListener("click", () => act(el, () => post("/api/admin/prices/refresh"),
         r => (r.error ? `Price fetch failed: ${r.error}` : `${plural(r.status.models, "model")} priced, ${plural(r.repriced, "row")} repriced.`)));
     }
-    const [models, prices, ups] = await Promise.all([get("/api/models"), get("/api/prices"), get("/api/upstreams")]);
+    const [models, prices, ups] = await Promise.all([get("/api/models", { signal }), get("/api/prices", { signal }), get("/api/upstreams", { signal })]);
+    if (signal?.aborted) return null;
     const auth = new Map(ups.upstreams.map(u => [u.name, u.auth]));
     const p = prices.status;
     fill($("#catalog-table"), h("table",

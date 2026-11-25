@@ -45,22 +45,45 @@ class Pager {
     this.stack = [];
     this.before = 0;
     this.hash = "";
+    this.ctrl = null;
+    this.gen = 0;
   }
 
-  async load() {
+  async page(nextBefore, nextStack) {
+    this.ctrl?.abort();
+    const ac = (this.ctrl = new AbortController());
+    try {
+      await this.load(ac.signal, { before: nextBefore, stack: nextStack });
+      $("#error")?.remove();
+    } catch (e) {
+      if (e?.name === "AbortError") return;
+      const el = $("#error") || $("main").insertAdjacentElement("afterbegin", h("p.error", { id: "error", role: "alert" }));
+      fill(el, `Could not load ${this.view}: ${e.message}`);
+    }
+  }
+
+  async load(signal, target) {
     if (this.hash !== location.hash) {
       this.hash = location.hash;
       this.stack = [];
       this.before = 0;
     }
-    const res = await get("/api/requests" + query({ ...filterQuery(this.view), limit: PAGE, before: this.before || "" }));
+    const id = ++this.gen;
+    const before = target ? target.before : this.before;
+    const stack = target ? target.stack : this.stack;
+    const res = await get("/api/requests" + query({ ...filterQuery(this.view), limit: PAGE, before: before || "" }), { signal });
+    if (signal?.aborted || id !== this.gen) return;
+    this.before = before;
+    this.stack = stack;
     fill(this.target, requestsTable(res.attempts));
     this.search.apply();
     const older = res.next_before;
+    const curBefore = this.before;
+    const curStack = [...this.stack];
     fill(this.el,
-      h("button.btn.small", { type: "button", disabled: !this.stack.length, onclick: () => { this.before = this.stack.pop(); this.load(); } }, "newer"),
-      h("button.btn.small", { type: "button", disabled: !older, onclick: () => { this.stack.push(this.before); this.before = older; this.load(); } }, "older"),
-      h("span", this.stack.length ? `page ${this.stack.length + 1}` : "newest first"));
+      h("button.btn.small", { type: "button", disabled: !curStack.length, onclick: () => this.page(curStack[curStack.length - 1], curStack.slice(0, -1)) }, "newer"),
+      h("button.btn.small", { type: "button", disabled: !older, onclick: () => this.page(older, [...curStack, curBefore]) }, "older"),
+      h("span", curStack.length ? `page ${curStack.length + 1}` : "newest first"));
   }
 }
 
@@ -95,10 +118,11 @@ export class UsageView extends Filtered {
     super("usage", "u", search, refresh);
   }
 
-  async load(lists) {
+  async load(lists, signal) {
     const by = params().get("by") || "key";
     this.filters(lists, by);
-    const u = await get("/api/usage" + query({ ...filterQuery("usage"), by }));
+    const u = await get("/api/usage" + query({ ...filterQuery("usage"), by }), { signal });
+    if (signal?.aborted) return;
     fill($("#u-title"), `Usage by ${by}`, h("small", `${stamp(u.since)} to ${stamp(u.until)}`));
     fill($("#u-groups"), usageTable(u.groups, u.total, by, by === "day" ? null : g => {
       const p = params();
@@ -106,7 +130,7 @@ export class UsageView extends Filtered {
       p.set("by", GROUPS.find(x => x !== by && !p.get(x)) || "day");
       location.hash = `#usage?${p}`;
     }));
-    await this.pager.load();
+    await this.pager.load(signal);
   }
 }
 
@@ -115,8 +139,8 @@ export class RequestsView extends Filtered {
     super("requests", "r", search, refresh);
   }
 
-  async load(lists) {
+  async load(lists, signal) {
     this.filters(lists, null);
-    await this.pager.load();
+    await this.pager.load(signal);
   }
 }
