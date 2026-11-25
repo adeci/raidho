@@ -48,7 +48,7 @@ export function span(d) {
   const m = Math.floor(s / 60);
   if (m < 60) return `${m}m ${String(s % 60).padStart(2, "0")}s`;
   const hrs = Math.floor(m / 60);
-  if (hrs < 48) return `${hrs}h ${String(m % 60).padStart(2, "0")}m`;
+  if (hrs < 24) return `${hrs}h ${String(m % 60).padStart(2, "0")}m`;
   return `${Math.floor(hrs / 24)}d ${hrs % 24}h`;
 }
 
@@ -65,7 +65,8 @@ export function dur(d) {
 const two = n => String(n).padStart(2, "0");
 export const hm = t => { const d = new Date(ms(t)); return `${two(d.getHours())}:${two(d.getMinutes())}`; };
 export const hms = t => { const d = new Date(ms(t)); return `${hm(d)}:${two(d.getSeconds())}`; };
-const day = t => { const d = new Date(ms(t)); return `${d.getFullYear()}-${two(d.getMonth() + 1)}-${two(d.getDate())}`; };
+export const day = t => { const d = new Date(ms(t)); return `${d.getFullYear()}-${two(d.getMonth() + 1)}-${two(d.getDate())}`; };
+export const shortDate = t => new Date(ms(t)).toLocaleDateString("en-US", { month: "short", day: "numeric" });
 export const stamp = t => (t ? `${day(t)} ${hm(t)}` : "—");
 
 export function when(t) {

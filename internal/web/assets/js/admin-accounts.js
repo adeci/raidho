@@ -63,9 +63,10 @@ function loginPanel(l, done, onUnauthorized) {
   };
   let box;
   if (l.user_code) {
+    const copyCode = h("button.btn", { type: "button", onclick: () => copy(l.user_code, copyCode) }, "Copy code");
     box = h("div.panel", title, links,
       h("p", "Enter this code there:"),
-      h("div.secret", h("code.big", l.user_code)),
+      h("div.secret", h("code.big", l.user_code), copyCode),
       h("p.dim", h("span.run", "waiting"), `, expires ${stamp(l.expires_at)}`),
       msg, h("button.btn", { type: "button", onclick: close }, "Cancel"));
     fill(panel, box);

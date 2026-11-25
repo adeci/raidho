@@ -59,7 +59,7 @@ export const upstreamsView = {
     fill($("#up-table"), h("table",
       h("thead", h("tr", h("th", "upstream"), h("th", "base URL"), h("th", "auth"), h("th", "key"), h("th", "formats"), h("th", "price provider"), h("th"))),
       h("tbody", res.upstreams.length ? res.upstreams.map(u => h("tr",
-        h("td.m", glyph(element("static", u.auth)), u.name), h("td.m.dim", u.base_url), h("td", u.auth),
+        h("td.m", glyph(element("static", u.auth)), u.name), h("td.m.dim.url-col", { title: u.base_url }, u.base_url), h("td", u.auth),
         h("td.dim", u.auth === "none" ? "—" : u.has_key ? "stored" : h("span.warn", "missing")),
         h("td.dim", u.formats.join(", ")), h("td.dim", u.price_provider || "own list"),
         h("td", h("div.actions",

@@ -1,7 +1,7 @@
 import { $, h, fill, copy } from "./dom.js";
 import { get, post } from "./api.js";
 import { int, stamp, ago } from "./fmt.js";
-import { allowText, costCell, keyCell, emptyRow } from "./tables.js";
+import { allowText, costCell, keyCell, sortKeys, emptyRow } from "./tables.js";
 
 const path = name => `/api/admin/keys/${encodeURIComponent(name)}`;
 // No rules, or "all", allow every model.
@@ -10,9 +10,17 @@ const rules = v => (v.trim().toLowerCase() === "all" ? [] : v.split(","));
 // While its form is open the view skips redraws, so typing is never lost.
 export function editable(value, attrs, onSave) {
   const cell = h("span");
-  const show = () => fill(cell, value, " ", h("button.btn.small", { type: "button", onclick: edit }, "edit"));
+  const show = refocus => {
+    const btn = h("button.btn.small", { type: "button", onclick: edit }, "edit");
+    fill(cell, h("span.val", { title: value }, value), " ", btn);
+    if (refocus) btn.focus();
+  };
   function edit() {
-    const input = h("input", { ...attrs, value });
+    const input = h("input", { ...attrs, value, onkeydown: e => {
+      if (e.key !== "Escape") return;
+      e.preventDefault();
+      show(true);
+    } });
     fill(cell, h("form", { class: "form inline", onsubmit: async e => {
       e.preventDefault();
       const old = value;
@@ -22,7 +30,7 @@ export function editable(value, attrs, onSave) {
         value = old;
         show();
       }
-    } }, input, h("button.btn.small.primary", { type: "submit" }, "save"), h("button.btn.small", { type: "button", onclick: show }, "cancel")));
+    } }, input, h("button.btn.small.primary", { type: "submit" }, "save"), h("button.btn.small", { type: "button", onclick: () => show(true) }, "cancel")));
     input.focus();
   }
   show();
@@ -58,20 +66,26 @@ export const keysView = {
     if ($("#key-table form")) return null;
     const res = await get("/api/keys", { signal });
     if (signal?.aborted) return null;
+    const keys = sortKeys(res.keys);
     fill($("#key-table"), h("table",
       h("thead", h("tr", h("th", "key"), h("th", "models"), h("th", "in-flight cap"), h("th.n", "live"), h("th", "created"),
         h("th", "last used"), h("th.n", "req today"), h("th.n", "today"), h("th.n", "month"), h("th"))),
-      h("tbody", res.keys.length ? res.keys.map(k => h("tr", { class: k.revoked_at ? "gone" : null },
-        keyCell(k),
-        h("td.m", k.revoked_at ? allowText(k.allow) : editable(allowText(k.allow), { placeholder: "all", "aria-label": `models of ${k.name}` },
-          v => act(el, () => post(path(k.name) + "/allow", { allow: rules(v) }), `Models of ${k.name} set.`))),
-        h("td.m", k.revoked_at ? int(k.inflight_cap) : editable(String(k.inflight_cap), { type: "number", min: 1, max: 1024, "aria-label": `in-flight cap of ${k.name}` },
-          v => act(el, () => post(path(k.name) + "/cap", { inflight_cap: Number(v) }), `Cap set to ${v}.`))),
-        h("td.n", int(k.in_flight)), h("td.m.dim", stamp(k.created_at)), h("td.m.dim", ago(k.last_used_at)),
-        h("td.n", int(k.today.requests)), costCell(k.today), costCell(k.month),
-        h("td", h("div.actions", k.revoked_at ? null : h("button.btn.small.danger", { type: "button", onclick: () => {
-          if (confirm(`Revoke ${k.name}?`)) act(el, () => post(path(k.name) + "/revoke"), `Revoked ${k.name}.`);
-        } }, "revoke"))))) : emptyRow(10, "No keys."))));
+      h("tbody", keys.length ? keys.map(k => {
+        const allow = allowText(k.allow);
+        return h("tr", { class: k.revoked_at ? "gone" : null },
+          keyCell(k),
+          k.revoked_at
+            ? h("td.m.allow-col", { title: allow }, allow)
+            : h("td.m.allow-edit", editable(allow, { placeholder: "all", "aria-label": `models of ${k.name}` },
+              v => act(el, () => post(path(k.name) + "/allow", { allow: rules(v) }), `Models of ${k.name} set.`))),
+          h("td.m", k.revoked_at ? int(k.inflight_cap) : editable(String(k.inflight_cap), { type: "number", min: 1, max: 1024, "aria-label": `in-flight cap of ${k.name}` },
+            v => act(el, () => post(path(k.name) + "/cap", { inflight_cap: Number(v) }), `Cap set to ${v}.`))),
+          h("td.n", int(k.in_flight)), h("td.m.dim", stamp(k.created_at)), h("td.m.dim", ago(k.last_used_at)),
+          h("td.n", int(k.today.requests)), costCell(k.today), costCell(k.month),
+          h("td", h("div.actions", k.revoked_at ? null : h("button.btn.small.danger", { type: "button", onclick: () => {
+            if (confirm(`Revoke ${k.name}?`)) act(el, () => post(path(k.name) + "/revoke"), `Revoked ${k.name}.`);
+          } }, "revoke"))));
+      }) : emptyRow(10, "No keys."))));
     return res;
   },
 };

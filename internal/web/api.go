@@ -41,7 +41,12 @@ type AccountCounts struct {
 }
 
 func (s *Server) overview(w http.ResponseWriter, r *http.Request) {
-	o, err := s.Ledger.Overview(r.Context())
+	span := cmp.Or(r.URL.Query().Get("span"), "1h")
+	if !ledger.ValidActivitySpan(span) {
+		writeError(w, http.StatusBadRequest, "span: want 1h, 6h, 24h, 7d or 30d")
+		return
+	}
+	o, err := s.Ledger.OverviewSpan(r.Context(), span)
 	if err != nil {
 		s.writeFailure(w, r, err)
 		return

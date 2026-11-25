@@ -1,5 +1,5 @@
 import { s, h, fill } from "./dom.js";
-import { hm } from "./fmt.js";
+import { hm, ms, day, shortDate } from "./fmt.js";
 
 // Colors are CSS variables, so a theme switch restyles without a redraw.
 const SHADES = {
@@ -32,44 +32,85 @@ const EVENTS = [
   ["saturated", "var(--info)", "every account cooling"],
 ];
 
-// stack lists a minute's bar segments: attempts per upstream, then rejections.
-const stack = (m, colors) => [...colors].map(([name, color]) => [name, color, m.attempts[name] || 0])
-  .concat([[...REJECTED, m.rejected]]).filter(p => p[2] > 0);
+const UNIT_LABEL = { "1h": "min", "6h": "10m", "24h": "30m", "7d": "3h", "30d": "day" };
 
-// minutes are oldest first. drawMinutes returns the busiest minute's count.
-export function drawMinutes(svg, strip, minutes, colors) {
+function unitFor(span, bucketMS) {
+  if (UNIT_LABEL[span]) return UNIT_LABEL[span];
+  if (bucketMS >= 86400e3) return "day";
+  if (bucketMS >= 3600e3) return `${Math.round(bucketMS / 3600e3)}h`;
+  if (bucketMS > 60e3) return `${Math.round(bucketMS / 60e3)}m`;
+  return "min";
+}
+
+function bucketLabel(t, bucketMS) {
+  if (bucketMS >= 86400e3) return day(t);
+  if (bucketMS >= 3600e3) return `${shortDate(t)} ${hm(t)}`;
+  if (bucketMS > 60e3) return `${hm(t)}–${hm(ms(t) + bucketMS)}`;
+  return hm(t);
+}
+
+function axisTicks(span, buckets) {
+  switch (span) {
+    case "1h": return ["−60m", "−45m", "−30m", "−15m", "now"];
+    case "6h": return ["−6h", "−4h", "−2h", "now"];
+    case "24h": return ["−24h", "−18h", "−12h", "−6h", "now"];
+    case "7d": {
+      const n = buckets.length;
+      if (n < 4) return ["−7d", "now"];
+      return [0, Math.floor(n / 4), Math.floor(n / 2), Math.floor((3 * n) / 4)]
+        .map(i => shortDate(buckets[i].t)).concat("now");
+    }
+    case "30d": return ["−30d", "−20d", "−10d", "today"];
+    default: return ["−60m", "−45m", "−30m", "−15m", "now"];
+  }
+}
+
+// stack lists a bucket's bar segments: attempts per upstream, then rejections.
+const stack = (m, colors) => [...colors].map(([name, color]) => [name, color, m.attempts?.[name] || 0])
+  .concat([[...REJECTED, m.rejected || 0]]).filter(p => p[2] > 0);
+
+// buckets are oldest first. drawActivity returns { peak, unit }.
+export function drawActivity(svg, strip, axisEl, activity, colors) {
   const W = 600, H = 150, top = 8;
-  const max = Math.max(1, ...minutes.map(m => stack(m, colors).reduce((n, p) => n + p[2], 0)));
-  const bw = W / minutes.length;
+  const span = activity.span || "1h";
+  const bucketMS = activity.bucket_ms || 60e3;
+  const buckets = activity.buckets || [];
+  const peak = Math.max(0, ...buckets.map(m => stack(m, colors).reduce((n, p) => n + p[2], 0)));
+  const scale = Math.max(1, peak);
+  const bw = W / Math.max(1, buckets.length);
   const kids = [0.5, 1].map(f => s("line", { x1: 0, x2: W, y1: H - (H - top) * f, y2: H - (H - top) * f, style: { stroke: "var(--grid)" }, "vector-effect": "non-scaling-stroke" }));
-  minutes.forEach((m, i) => {
+  buckets.forEach((m, i) => {
     const parts = stack(m, colors);
-    const g = s("g", null, s("title", null, `${hm(m.t)} · ${parts.length ? parts.map(p => `${p[0]} ${p[2]}`).join(" · ") : "no attempts"}${m.failed ? ` · ${m.failed} failed` : ""}`));
+    const when = bucketLabel(m.t, bucketMS);
+    const g = s("g", null, s("title", null, `${when} · ${parts.length ? parts.map(p => `${p[0]} ${p[2]}`).join(" · ") : "no attempts"}${m.failed ? ` · ${m.failed} failed` : ""}`));
     let y = H;
     for (const [, color, n] of parts) {
-      const bh = (n / max) * (H - top);
-      g.append(s("rect", { x: i * bw + 1, y: y - bh, width: bw - 2, height: bh, style: { fill: color }, opacity: 0.85 }));
+      const bh = (n / scale) * (H - top);
+      g.append(s("rect", { x: i * bw + 1, y: y - bh, width: Math.max(1, bw - 2), height: bh, style: { fill: color }, opacity: 0.85 }));
       y -= bh;
     }
-    if (m.failed) g.append(s("rect", { x: i * bw + 1, y: Math.max(0, y - 5), width: bw - 2, height: 3, style: { fill: FAILED } }));
+    if (m.failed) g.append(s("rect", { x: i * bw + 1, y: Math.max(0, y - 5), width: Math.max(1, bw - 2), height: 3, style: { fill: FAILED } }));
     kids.push(g);
   });
+  svg.setAttribute("aria-label", `Activity over the last ${span}`);
   fill(svg, kids);
-  fill(strip, minutes.map(m => {
-    const lead = EVENTS.reduce((best, [k]) => (m.events[k] > (best ? m.events[best] : 0) ? k : best), "");
-    const desc = EVENTS.filter(([k]) => m.events[k]).map(([k]) => `${k} ${m.events[k]}`);
-    return h("i", { class: lead || null, title: `${hm(m.t)} · ${desc.length ? desc.join(" · ") : "no events"}` });
+  fill(strip, buckets.map(m => {
+    const ev = m.events || {};
+    const lead = EVENTS.reduce((best, [k]) => (ev[k] > (best ? ev[best] : 0) ? k : best), "");
+    const desc = EVENTS.filter(([k]) => ev[k]).map(([k]) => `${k} ${ev[k]}`);
+    return h("i", { class: lead || null, title: `${bucketLabel(m.t, bucketMS)} · ${desc.length ? desc.join(" · ") : "no events"}` });
   }));
-  return max;
+  fill(axisEl, axisTicks(span, buckets).map(t => h("span", t)));
+  return { peak, unit: unitFor(span, bucketMS) };
 }
 
 const KINDS = [["claude", "claude"], ["codex", "codex"], ["grok", "grok"], ["api", "API"], ["local", "local"]];
 
-export function legend(el, ups, minutes) {
+export function legend(el, ups, buckets) {
   const present = new Set(ups.map(u => u.el));
   fill(el,
     KINDS.filter(([k]) => present.has(k)).map(([k, label]) => h("span", h("i", { style: { background: `var(--${k})` } }), label)),
-    minutes.some(m => m.rejected) ? h("span", h("i", { style: { background: REJECTED[1] } }), REJECTED[0]) : null,
-    h("span", h("i", { style: { background: FAILED, height: "3px" } }), "failed"),
-    EVENTS.map(([k, color, title]) => h("span", { title }, h("i", { style: { background: color } }), k)));
+    buckets.some(m => m.rejected) ? h("span", h("i", { style: { background: REJECTED[1] } }), REJECTED[0]) : null,
+    buckets.some(m => m.failed) ? h("span", h("i", { style: { background: FAILED, height: "3px", verticalAlign: "2px" } }), "failed") : null,
+    EVENTS.filter(([k]) => buckets.some(m => m.events?.[k])).map(([k, color, title]) => h("span", { title }, h("i", { style: { background: color } }), k)));
 }

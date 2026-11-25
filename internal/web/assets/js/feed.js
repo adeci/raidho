@@ -34,7 +34,7 @@ function cells(a) {
     h("span.num.x", counted ? tok(prompt(a)) : ""),
     h("span.num.dim.x", counted && prompt(a) ? cacheShare(a) : ""),
     h("span.num", counted ? tok(a.output) : ""),
-    h("span.num.cost", { title: cost === "—" ? "no price" : null }, done ? cost : ""),
+    h("span.num", { class: cost === "—" ? "dim" : "cost", title: cost === "—" ? "no price" : null }, done ? cost : ""),
   ];
 }
 

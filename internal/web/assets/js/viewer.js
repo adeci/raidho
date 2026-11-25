@@ -1,8 +1,8 @@
 import { $, h, fill, tick, showView, element } from "./dom.js";
-import { get, conn, onConn } from "./api.js";
+import { get, query, conn, onConn } from "./api.js";
 import { setServerNow, ago, span } from "./fmt.js";
-import { renderOverview, renderSide, setInFlight } from "./overview.js";
-import { accountsTable, modelsTable, keysTable, learn, elOf } from "./tables.js";
+import { activitySpan, initActivitySpan, renderOverview, renderSide, setInFlight } from "./overview.js";
+import { accountsTable, modelsTable, keysTable, keyLabels, learn, elOf } from "./tables.js";
 import { Feed } from "./feed.js";
 import { UsageView, RequestsView } from "./usage.js";
 import { Search } from "./search.js";
@@ -26,11 +26,20 @@ async function fetchList(name, maxAge, signal) {
 }
 
 const byValue = (a, b) => a.value.localeCompare(b.value);
-const lists = () => ({
-  key: data.keys.map(k => ({ value: k.name })).sort(byValue),
-  model: [...new Map(data.models.map(m => [m.id, { value: m.id, el: elOf(m.upstream) }])).values()].sort(byValue),
-  account: data.accounts.map(a => ({ value: a.alias, el: element(a.kind, a.auth) })).sort(byValue),
-});
+const lists = () => {
+  const labels = keyLabels(data.keys);
+  const key = [...data.keys]
+    .sort((a, b) => !!a.revoked_at - !!b.revoked_at || (labels.get(a.id) || a.name).localeCompare(labels.get(b.id) || b.name))
+    .map(k => {
+      const value = labels.get(k.id) || k.name;
+      return k.revoked_at ? { value, text: `${value} (revoked)` } : { value };
+    });
+  return {
+    key,
+    model: [...new Map(data.models.map(m => [m.id, { value: m.id, el: elOf(m.upstream) }])).values()].sort(byValue),
+    account: data.accounts.map(a => ({ value: a.alias, el: element(a.kind, a.auth) })).sort(byValue),
+  };
+};
 const allLists = signal => Promise.all([fetchList("accounts", 60e3, signal), fetchList("models", 60e3, signal), fetchList("keys", 60e3, signal)]);
 
 const searches = {};
@@ -40,7 +49,7 @@ const requests = new RequestsView(searches.requests, refresh);
 
 const LOAD = {
   async overview(signal) {
-    const [o, accounts] = await Promise.all([get("/api/overview", { signal }), fetchList("accounts", 0, signal)]);
+    const [o, accounts] = await Promise.all([get("/api/overview" + query({ span: activitySpan() }), { signal }), fetchList("accounts", 0, signal)]);
     if (signal?.aborted) return;
     setServerNow(o.now);
     fill($("#host"), o.hostname || location.host);
@@ -127,6 +136,7 @@ function connState() {
 
 fill($("#host"), location.host);
 onConn(connState);
+initActivitySpan(() => refresh());
 feed = new Feed($("#feed"), $("#feed-em"), setInFlight);
 document.addEventListener("keydown", e => {
   const search = searches[view()];

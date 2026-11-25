@@ -130,7 +130,7 @@ export class Combo {
 
   filter() {
     const q = this.input.value.trim().toLowerCase();
-    const hits = this.options.filter(o => o.value.toLowerCase().includes(q));
+    const hits = this.options.filter(o => (o.text ?? o.value).toLowerCase().includes(q));
     const items = [{ value: "", text: "all" }, ...hits];
     this.list.show(items, this.value, q ? Math.min(1, hits.length) : items.findIndex(o => o.value === this.value));
   }

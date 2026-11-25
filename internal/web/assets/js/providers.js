@@ -1,6 +1,6 @@
 import { h, fill, glyph } from "./dom.js";
 import { int } from "./fmt.js";
-import { elOf, formatsOf, listed, upstreamModels } from "./tables.js";
+import { elOf, formatsOf, listed, shortModelId, upstreamModels } from "./tables.js";
 
 const KEY = "raidho-models-open";
 
@@ -60,8 +60,8 @@ export class Providers {
         h("span.n.count", int(own.length)),
         h("span.dim", { title: formats }, formats),
         h("span.m", { class: newest ? null : "dim", title: newest ? `${newest.id}, released ${newest.created_at.slice(0, 10)}` : "no release dates" },
-          newest ? newest.id : "—")),
-      upstreamModels(models));
+          newest ? shortModelId(newest) : "—")),
+      h("div.prov-list", upstreamModels(models)));
     d.models = models;
     d.own = own.length;
     return d;

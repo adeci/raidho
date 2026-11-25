@@ -105,10 +105,12 @@ class Filtered {
     const view = this.view, p = params();
     const buttons = () => [...this.controls.querySelectorAll("button")];
     const focused = buttons().indexOf(document.activeElement);
+    const hasFilter = !!(p.get("key") || p.get("model") || p.get("account"));
     fill(this.controls,
       h("div.f", "time", h("span.when", rangePicker(range(view), r => setParams(view, { since: r.since, from: r.from, to: r.to })), this.reload)),
       group ? h("div.f", "group by", seg("group by", GROUPS.map(g => [g, g]), group, g => setParams(view, { by: g }))) : null,
-      ["key", "model", "account"].map(k => h("div.f", k, new Combo(k, lists[k], p.get(k) || "", v => setParams(view, { [k]: v })).el)));
+      ["key", "model", "account"].map(k => h("div.f", k, new Combo(k, lists[k], p.get(k) || "", v => setParams(view, { [k]: v })).el)),
+      hasFilter ? h("button.btn", { type: "button", title: "Clear key, model and account filters", onclick: () => setParams(view, { key: "", model: "", account: "" }) }, "clear") : null);
     buttons()[focused]?.focus();
   }
 }

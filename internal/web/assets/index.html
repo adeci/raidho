@@ -34,10 +34,10 @@
 
       <div class="row">
         <section>
-          <h2>Attempts per minute<em id="apm-max"></em></h2>
-          <div class="chart"><svg id="apm" viewBox="0 0 600 150" preserveAspectRatio="none" role="img" aria-label="Attempts per minute over the last hour"></svg></div>
-          <div class="strip" id="strip" aria-label="Events per minute"></div>
-          <div class="axis" aria-hidden="true"><span>−60 min</span><span>−45</span><span>−30</span><span>−15</span><span>now</span></div>
+          <h2>Activity<span class="seg compact" id="act-span" role="group" aria-label="Activity timeframe"></span><em id="apm-max"></em></h2>
+          <div class="chart"><svg id="apm" viewBox="0 0 600 150" preserveAspectRatio="none" role="img" aria-label="Activity over the selected timeframe"></svg></div>
+          <div class="strip" id="strip" aria-label="Events over the selected timeframe"></div>
+          <div class="axis" id="apm-axis" aria-hidden="true"></div>
           <div class="legend" id="apm-legend"></div>
         </section>
         <section>

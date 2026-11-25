@@ -138,10 +138,29 @@ type Overview struct {
 	TodayEvents Events `json:"today_events"`
 	Month       Totals `json:"month"`
 	Last60s     Totals `json:"last_60s"`
-	// Minutes cover the last hour and Quarters the last 12 hours in
-	// 15-minute buckets, oldest first.
-	Minutes  []Minute  `json:"minutes"`
+	// Activity covers the requested timeframe (default 1h) in uniform buckets,
+	// oldest first. Minutes aliases Activity.Buckets when Span is "1h" and is
+	// omitted for other spans. Quarters cover the last 12 hours in 15-minute
+	// buckets, oldest first.
+	Activity Activity  `json:"activity"`
+	Minutes  []Minute  `json:"minutes,omitempty"`
 	Quarters []Quarter `json:"quarters"`
+}
+
+// Activity is a time-bucketed activity series for the overview chart.
+type Activity struct {
+	Span     string   `json:"span"`
+	BucketMS int64    `json:"bucket_ms"`
+	Buckets  []Minute `json:"buckets"`
+}
+
+// ValidActivitySpan reports whether span is a supported OverviewSpan timeframe.
+func ValidActivitySpan(span string) bool {
+	switch span {
+	case "1h", "6h", "24h", "7d", "30d":
+		return true
+	}
+	return false
 }
 
 // Minute.Attempts is by upstream. Router rejections count only in Rejected,
@@ -160,6 +179,16 @@ type Quarter struct {
 }
 
 func (l *Ledger) Overview(ctx context.Context) (Overview, error) {
+	return l.OverviewSpan(ctx, "1h")
+}
+
+func (l *Ledger) OverviewSpan(ctx context.Context, span string) (Overview, error) {
+	if span == "" {
+		span = "1h"
+	}
+	if !ValidActivitySpan(span) {
+		return Overview{}, fmt.Errorf("activity span %q: want 1h, 6h, 24h, 7d or 30d", span)
+	}
 	now := l.now()
 	day, month := StartOfDay(now), StartOfMonth(now)
 	var o Overview
@@ -175,8 +204,11 @@ func (l *Ledger) Overview(ctx context.Context) (Overview, error) {
 	if o.Last60s, err = l.totals(ctx, Filter{Since: now.Add(-time.Minute)}); err != nil {
 		return o, err
 	}
-	if o.Minutes, err = l.minutes(ctx, now); err != nil {
+	if o.Activity, err = l.activity(ctx, now, span); err != nil {
 		return o, err
+	}
+	if span == "1h" {
+		o.Minutes = o.Activity.Buckets
 	}
 	if o.Quarters, err = l.quarters(ctx, now); err != nil {
 		return o, err
@@ -184,19 +216,51 @@ func (l *Ledger) Overview(ctx context.Context) (Overview, error) {
 	return o, nil
 }
 
-func (l *Ledger) minutes(ctx context.Context, now time.Time) ([]Minute, error) {
-	end := now.Truncate(time.Minute).Add(time.Minute)
-	start := end.Add(-60 * time.Minute)
-	out := make([]Minute, 60)
+func (l *Ledger) activity(ctx context.Context, now time.Time, span string) (Activity, error) {
+	var (
+		buckets  []Minute
+		bucketMS int64
+		err      error
+	)
+	switch span {
+	case "1h":
+		bucketMS = time.Minute.Milliseconds()
+		buckets, err = l.fixedBuckets(ctx, now, time.Minute, 60)
+	case "6h":
+		bucketMS = (10 * time.Minute).Milliseconds()
+		buckets, err = l.fixedBuckets(ctx, now, 10*time.Minute, 36)
+	case "24h":
+		bucketMS = (30 * time.Minute).Milliseconds()
+		buckets, err = l.fixedBuckets(ctx, now, 30*time.Minute, 48)
+	case "7d":
+		bucketMS = (3 * time.Hour).Milliseconds()
+		buckets, err = l.fixedBuckets(ctx, now, 3*time.Hour, 56)
+	case "30d":
+		bucketMS = (24 * time.Hour).Milliseconds()
+		buckets, err = l.dayBuckets(ctx, now)
+	default:
+		return Activity{}, fmt.Errorf("activity span %q: want 1h, 6h, 24h, 7d or 30d", span)
+	}
+	if err != nil {
+		return Activity{}, err
+	}
+	return Activity{Span: span, BucketMS: bucketMS, Buckets: buckets}, nil
+}
+
+func (l *Ledger) fixedBuckets(ctx context.Context, now time.Time, bucket time.Duration, count int) ([]Minute, error) {
+	end := now.Truncate(bucket).Add(bucket)
+	start := end.Add(-time.Duration(count) * bucket)
+	bucketMS := bucket.Milliseconds()
+	out := make([]Minute, count)
 	for i := range out {
-		out[i] = Minute{T: start.Add(time.Duration(i) * time.Minute), Attempts: map[string]int64{}}
+		out[i] = Minute{T: start.Add(time.Duration(i) * bucket), Attempts: map[string]int64{}}
 	}
 	rows, err := l.db.QueryContext(ctx, `
-		SELECT (a.ts - ?) / 60000, a.upstream, COUNT(*), COALESCE(SUM(`+failedCond+`), 0), `+eventCols+`
+		SELECT (a.ts - ?) / ?, a.upstream, COUNT(*), COALESCE(SUM(`+failedCond+`), 0), `+eventCols+`
 		FROM attempts a WHERE a.ts >= ? AND a.ts < ? GROUP BY 1, 2`,
-		start.UnixMilli(), start.UnixMilli(), end.UnixMilli())
+		start.UnixMilli(), bucketMS, start.UnixMilli(), end.UnixMilli())
 	if err != nil {
-		return nil, fmt.Errorf("attempts per minute: %w", err)
+		return nil, fmt.Errorf("activity buckets: %w", err)
 	}
 	defer rows.Close()
 	for rows.Next() {
@@ -204,24 +268,69 @@ func (l *Ledger) minutes(ctx context.Context, now time.Time) ([]Minute, error) {
 		var name string
 		var ev Events
 		if err := rows.Scan(append([]any{&i, &name, &n, &failed}, ev.dest()...)...); err != nil {
-			return nil, fmt.Errorf("attempts per minute: %w", err)
+			return nil, fmt.Errorf("activity buckets: %w", err)
 		}
-		if i < 0 || i >= 60 {
+		if i < 0 || i >= int64(count) {
 			continue
 		}
-		m := &out[i]
-		if name == "" {
-			m.Rejected += n
-		} else {
-			m.Attempts[name] += n
-		}
-		m.Failed += failed
-		m.Events.Overloaded += ev.Overloaded
-		m.Events.Quota += ev.Quota
-		m.Events.Policy += ev.Policy
-		m.Events.Saturated += ev.Saturated
+		addBucketRow(&out[i], name, n, failed, ev)
 	}
 	return out, rows.Err()
+}
+
+func (l *Ledger) dayBuckets(ctx context.Context, now time.Time) ([]Minute, error) {
+	today := StartOfDay(now)
+	start := today.AddDate(0, 0, -29)
+	end := today.AddDate(0, 0, 1)
+	out := make([]Minute, 30)
+	index := make(map[string]int, 30)
+	for i := range out {
+		d := start.AddDate(0, 0, i)
+		out[i] = Minute{T: d, Attempts: map[string]int64{}}
+		index[d.Format(time.DateOnly)] = i
+	}
+	expr, ok, err := l.dayExpr(ctx, Filter{Since: start, Until: end})
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
+		return out, nil
+	}
+	rows, err := l.db.QueryContext(ctx, `
+		SELECT `+expr+`, a.upstream, COUNT(*), COALESCE(SUM(`+failedCond+`), 0), `+eventCols+`
+		FROM attempts a WHERE a.ts >= ? AND a.ts < ? GROUP BY 1, 2`,
+		start.UnixMilli(), end.UnixMilli())
+	if err != nil {
+		return nil, fmt.Errorf("activity daily buckets: %w", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var day, name string
+		var n, failed int64
+		var ev Events
+		if err := rows.Scan(append([]any{&day, &name, &n, &failed}, ev.dest()...)...); err != nil {
+			return nil, fmt.Errorf("activity daily buckets: %w", err)
+		}
+		i, ok := index[day]
+		if !ok {
+			continue
+		}
+		addBucketRow(&out[i], name, n, failed, ev)
+	}
+	return out, rows.Err()
+}
+
+func addBucketRow(m *Minute, upstream string, n, failed int64, ev Events) {
+	if upstream == "" {
+		m.Rejected += n
+	} else {
+		m.Attempts[upstream] += n
+	}
+	m.Failed += failed
+	m.Events.Overloaded += ev.Overloaded
+	m.Events.Quota += ev.Quota
+	m.Events.Policy += ev.Policy
+	m.Events.Saturated += ev.Saturated
 }
 
 func (l *Ledger) quarters(ctx context.Context, now time.Time) ([]Quarter, error) {

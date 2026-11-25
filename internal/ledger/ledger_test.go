@@ -140,6 +140,301 @@ func TestOverview(t *testing.T) {
 	if q := o.Quarters[43]; q.Attempts["codex"] != 1 {
 		t.Errorf("quarter 43 = %+v", q)
 	}
+	if o.Activity.Span != "1h" || o.Activity.BucketMS != 60_000 || len(o.Activity.Buckets) != 60 {
+		t.Fatalf("activity = %+v", o.Activity)
+	}
+	if &o.Minutes[0] != &o.Activity.Buckets[0] {
+		t.Error("1h Overview.Minutes should alias Activity.Buckets")
+	}
+}
+
+func TestOverviewSpans(t *testing.T) {
+	ctx := context.Background()
+	f := newFixture(t)
+	// Row strictly before the 30d window ([2026-10-24, 2026-11-23)) must be excluded.
+	if err := f.ledger.Insert(ctx, Row{
+		RequestID: "too-old", TS: time.Date(2026, 10, 23, 23, 59, 59, 0, time.UTC),
+		KeyID: f.laptop, Route: upstream.RouteChat, Upstream: "local", Model: "local/qwen3",
+		Status: 200, Outcome: usage.Completed,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	checkBucket := func(t *testing.T, bs []Minute, i int, attempts map[string]int64, rejected, failed int64, ev Events) {
+		t.Helper()
+		b := bs[i]
+		if !mapsEqual(b.Attempts, attempts) || b.Rejected != rejected || b.Failed != failed || b.Events != ev {
+			t.Errorf("bucket %d (%v) = %+v; want attempts=%v rejected=%d failed=%d events=%+v",
+				i, b.T, b, attempts, rejected, failed, ev)
+		}
+	}
+
+	t.Run("default_empty_span", func(t *testing.T) {
+		o, err := f.ledger.OverviewSpan(ctx, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if o.Activity.Span != "1h" || o.Activity.BucketMS != 60_000 || len(o.Activity.Buckets) != 60 {
+			t.Fatalf("activity = %+v", o.Activity)
+		}
+		if len(o.Minutes) != 60 || &o.Minutes[0] != &o.Activity.Buckets[0] {
+			t.Fatalf("minutes did not alias activity buckets")
+		}
+	})
+
+	t.Run("6h", func(t *testing.T) {
+		o, err := f.ledger.OverviewSpan(ctx, "6h")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if o.Minutes != nil {
+			t.Errorf("6h minutes = %v, want nil", o.Minutes)
+		}
+		if o.Activity.Span != "6h" || o.Activity.BucketMS != 600_000 || len(o.Activity.Buckets) != 36 {
+			t.Fatalf("activity meta = span:%q ms:%d len:%d", o.Activity.Span, o.Activity.BucketMS, len(o.Activity.Buckets))
+		}
+		if want := time.Date(2026, 11, 22, 4, 40, 0, 0, time.UTC); !o.Activity.Buckets[0].T.Equal(want) {
+			t.Errorf("6h start = %v, want %v", o.Activity.Buckets[0].T, want)
+		}
+		if want := time.Date(2026, 11, 22, 10, 30, 0, 0, time.UTC); !o.Activity.Buckets[35].T.Equal(want) {
+			t.Errorf("6h last = %v, want %v", o.Activity.Buckets[35].T, want)
+		}
+		checkBucket(t, o.Activity.Buckets, 35, map[string]int64{"claude": 1}, 0, 0, Events{})
+		checkBucket(t, o.Activity.Buckets, 34, map[string]int64{"claude": 3}, 0, 2, Events{Quota: 1, Policy: 1})
+		checkBucket(t, o.Activity.Buckets, 30, map[string]int64{"codex": 1}, 0, 1, Events{Overloaded: 1})
+		checkBucket(t, o.Activity.Buckets, 23, map[string]int64{}, 1, 1, Events{Saturated: 1})
+		checkBucket(t, o.Activity.Buckets, 0, map[string]int64{}, 0, 0, Events{})
+	})
+
+	t.Run("24h", func(t *testing.T) {
+		o, err := f.ledger.OverviewSpan(ctx, "24h")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if o.Minutes != nil {
+			t.Errorf("24h minutes = %v, want nil", o.Minutes)
+		}
+		if o.Activity.Span != "24h" || o.Activity.BucketMS != 1_800_000 || len(o.Activity.Buckets) != 48 {
+			t.Fatalf("activity meta = span:%q ms:%d len:%d", o.Activity.Span, o.Activity.BucketMS, len(o.Activity.Buckets))
+		}
+		if want := time.Date(2026, 11, 21, 11, 0, 0, 0, time.UTC); !o.Activity.Buckets[0].T.Equal(want) {
+			t.Errorf("24h start = %v, want %v", o.Activity.Buckets[0].T, want)
+		}
+		if want := time.Date(2026, 11, 22, 10, 30, 0, 0, time.UTC); !o.Activity.Buckets[47].T.Equal(want) {
+			t.Errorf("24h last = %v, want %v", o.Activity.Buckets[47].T, want)
+		}
+		checkBucket(t, o.Activity.Buckets, 47, map[string]int64{"claude": 1}, 0, 0, Events{})
+		checkBucket(t, o.Activity.Buckets, 46, map[string]int64{"claude": 3}, 0, 2, Events{Quota: 1, Policy: 1})
+		checkBucket(t, o.Activity.Buckets, 45, map[string]int64{"codex": 1}, 0, 1, Events{Overloaded: 1})
+		checkBucket(t, o.Activity.Buckets, 43, map[string]int64{}, 1, 1, Events{Saturated: 1})
+		// req4 is 26h old, so total attempts+rejected in 24h must be 6.
+		var total int64
+		for _, b := range o.Activity.Buckets {
+			total += b.Rejected
+			for _, n := range b.Attempts {
+				total += n
+			}
+		}
+		if total != 6 {
+			t.Errorf("24h total = %d, want 6", total)
+		}
+	})
+
+	t.Run("7d", func(t *testing.T) {
+		o, err := f.ledger.OverviewSpan(ctx, "7d")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if o.Minutes != nil {
+			t.Errorf("7d minutes = %v, want nil", o.Minutes)
+		}
+		if o.Activity.Span != "7d" || o.Activity.BucketMS != 10_800_000 || len(o.Activity.Buckets) != 56 {
+			t.Fatalf("activity meta = span:%q ms:%d len:%d", o.Activity.Span, o.Activity.BucketMS, len(o.Activity.Buckets))
+		}
+		if want := time.Date(2026, 11, 15, 12, 0, 0, 0, time.UTC); !o.Activity.Buckets[0].T.Equal(want) {
+			t.Errorf("7d start = %v, want %v", o.Activity.Buckets[0].T, want)
+		}
+		if want := time.Date(2026, 11, 22, 9, 0, 0, 0, time.UTC); !o.Activity.Buckets[55].T.Equal(want) {
+			t.Errorf("7d last = %v, want %v", o.Activity.Buckets[55].T, want)
+		}
+		checkBucket(t, o.Activity.Buckets, 55, map[string]int64{"claude": 4, "codex": 1}, 0, 3, Events{Overloaded: 1, Quota: 1, Policy: 1})
+		checkBucket(t, o.Activity.Buckets, 54, map[string]int64{}, 1, 1, Events{Saturated: 1})
+		checkBucket(t, o.Activity.Buckets, 46, map[string]int64{"local": 1}, 0, 0, Events{})
+		checkBucket(t, o.Activity.Buckets, 0, map[string]int64{}, 0, 0, Events{})
+	})
+
+	t.Run("30d", func(t *testing.T) {
+		o, err := f.ledger.OverviewSpan(ctx, "30d")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if o.Minutes != nil {
+			t.Errorf("30d minutes = %v, want nil", o.Minutes)
+		}
+		if o.Activity.Span != "30d" || o.Activity.BucketMS != 86_400_000 || len(o.Activity.Buckets) != 30 {
+			t.Fatalf("activity meta = span:%q ms:%d len:%d", o.Activity.Span, o.Activity.BucketMS, len(o.Activity.Buckets))
+		}
+		if want := time.Date(2026, 10, 24, 0, 0, 0, 0, time.UTC); !o.Activity.Buckets[0].T.Equal(want) {
+			t.Errorf("30d start = %v, want %v", o.Activity.Buckets[0].T, want)
+		}
+		if want := time.Date(2026, 11, 22, 0, 0, 0, 0, time.UTC); !o.Activity.Buckets[29].T.Equal(want) {
+			t.Errorf("30d today bucket = %v, want %v", o.Activity.Buckets[29].T, want)
+		}
+		checkBucket(t, o.Activity.Buckets, 29, map[string]int64{"claude": 4, "codex": 1}, 1, 4, Events{Overloaded: 1, Quota: 1, Policy: 1, Saturated: 1})
+		checkBucket(t, o.Activity.Buckets, 28, map[string]int64{"local": 1}, 0, 0, Events{})
+		checkBucket(t, o.Activity.Buckets, 7, map[string]int64{"local": 1}, 0, 0, Events{})
+		checkBucket(t, o.Activity.Buckets, 0, map[string]int64{}, 0, 0, Events{})
+		var total int64
+		for _, b := range o.Activity.Buckets {
+			total += b.Rejected
+			for _, n := range b.Attempts {
+				total += n
+			}
+		}
+		if total != 8 {
+			t.Errorf("30d total = %d, want 8 (too-old must be excluded)", total)
+		}
+	})
+
+	t.Run("invalid", func(t *testing.T) {
+		for _, bad := range []string{"2h", "1H", "all", "365d"} {
+			if _, err := f.ledger.OverviewSpan(ctx, bad); err == nil {
+				t.Errorf("OverviewSpan(%q) succeeded, want error", bad)
+			}
+		}
+	})
+}
+
+func TestOverviewEmpty(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, filepath.Join(t.TempDir(), "router.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	led := New(st.DB(), func() time.Time { return now })
+
+	for _, tc := range []struct {
+		span     string
+		count    int
+		bucketMS int64
+		hasMin   bool
+	}{
+		{"1h", 60, 60_000, true},
+		{"6h", 36, 600_000, false},
+		{"24h", 48, 1_800_000, false},
+		{"7d", 56, 10_800_000, false},
+		{"30d", 30, 86_400_000, false},
+	} {
+		o, err := led.OverviewSpan(ctx, tc.span)
+		if err != nil {
+			t.Fatalf("span %s: %v", tc.span, err)
+		}
+		if o.Activity.Span != tc.span || o.Activity.BucketMS != tc.bucketMS || len(o.Activity.Buckets) != tc.count {
+			t.Errorf("span %s: got meta (%q, %d, %d)", tc.span, o.Activity.Span, o.Activity.BucketMS, len(o.Activity.Buckets))
+		}
+		if tc.hasMin && (len(o.Minutes) != tc.count || &o.Minutes[0] != &o.Activity.Buckets[0]) {
+			t.Errorf("span %s: expected Minutes alias", tc.span)
+		}
+		if !tc.hasMin && o.Minutes != nil {
+			t.Errorf("span %s: expected nil Minutes, got %d", tc.span, len(o.Minutes))
+		}
+		for i, b := range o.Activity.Buckets {
+			if b.Attempts == nil || len(b.Attempts) != 0 || b.Rejected != 0 || b.Failed != 0 || b.Events != (Events{}) {
+				t.Errorf("span %s bucket %d not clean empty: %+v", tc.span, i, b)
+			}
+		}
+	}
+}
+
+func TestOverview30dDST(t *testing.T) {
+	loc, err := time.LoadLocation("America/New_York")
+	if err != nil {
+		t.Skip("America/New_York tzdata unavailable:", err)
+	}
+	ctx := context.Background()
+
+	t.Run("fall_back", func(t *testing.T) {
+		st, err := store.Open(ctx, filepath.Join(t.TempDir(), "router.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { st.Close() })
+		estNow := time.Date(2026, 11, 22, 12, 0, 0, 0, loc)
+		led := New(st.DB(), func() time.Time { return estNow })
+
+		for i, ts := range []time.Time{
+			time.Date(2026, 10, 23, 23, 30, 0, 0, loc), // before window
+			time.Date(2026, 10, 24, 0, 30, 0, 0, loc),  // bucket 0 (EDT)
+			time.Date(2026, 10, 31, 23, 30, 0, 0, loc), // bucket 7 (EDT)
+			time.Date(2026, 11, 1, 0, 30, 0, 0, loc),   // bucket 8 (EDT, 04:30Z)
+			time.Date(2026, 11, 1, 23, 30, 0, 0, loc),  // bucket 8 (EST, 2026-11-02T04:30Z)
+			time.Date(2026, 11, 22, 0, 30, 0, 0, loc),  // bucket 29 (today, EST)
+		} {
+			if err := led.Insert(ctx, Row{
+				RequestID: "fb" + string(rune('0'+i)), TS: ts, Route: upstream.RouteChat,
+				Upstream: "local", Model: "local/m", Status: 200, Outcome: usage.Completed,
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		o, err := led.OverviewSpan(ctx, "30d")
+		if err != nil {
+			t.Fatal(err)
+		}
+		bs := o.Activity.Buckets
+		if len(bs) != 30 {
+			t.Fatalf("len = %d, want 30", len(bs))
+		}
+		if bs[0].T.Format(time.DateOnly) != "2026-10-24" || bs[8].T.Format(time.DateOnly) != "2026-11-01" || bs[29].T.Format(time.DateOnly) != "2026-11-22" {
+			t.Fatalf("bucket dates = %s, %s, %s", bs[0].T.Format(time.DateOnly), bs[8].T.Format(time.DateOnly), bs[29].T.Format(time.DateOnly))
+		}
+		want := map[int]int64{0: 1, 7: 1, 8: 2, 29: 1}
+		for i, b := range bs {
+			if got := b.Attempts["local"]; got != want[i] {
+				t.Errorf("bucket %d (%s): got %d, want %d", i, b.T.Format(time.DateOnly), got, want[i])
+			}
+		}
+	})
+
+	t.Run("spring_forward", func(t *testing.T) {
+		st, err := store.Open(ctx, filepath.Join(t.TempDir(), "router.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { st.Close() })
+		edtNow := time.Date(2026, 3, 20, 12, 0, 0, 0, loc)
+		led := New(st.DB(), func() time.Time { return edtNow })
+
+		for i, ts := range []time.Time{
+			time.Date(2026, 3, 7, 23, 30, 0, 0, loc), // bucket 16 (EST, 2026-03-08T04:30Z)
+			time.Date(2026, 3, 8, 0, 30, 0, 0, loc),  // bucket 17 (EST, 05:30Z)
+			time.Date(2026, 3, 8, 23, 30, 0, 0, loc), // bucket 17 (EDT, 2026-03-09T03:30Z)
+			time.Date(2026, 3, 9, 0, 30, 0, 0, loc),  // bucket 18 (EDT, 04:30Z)
+			time.Date(2026, 3, 20, 11, 0, 0, 0, loc), // bucket 29 (today, EDT)
+		} {
+			if err := led.Insert(ctx, Row{
+				RequestID: "sf" + string(rune('0'+i)), TS: ts, Route: upstream.RouteChat,
+				Upstream: "local", Model: "local/m", Status: 200, Outcome: usage.Completed,
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		o, err := led.OverviewSpan(ctx, "30d")
+		if err != nil {
+			t.Fatal(err)
+		}
+		bs := o.Activity.Buckets
+		if bs[0].T.Format(time.DateOnly) != "2026-02-19" || bs[17].T.Format(time.DateOnly) != "2026-03-08" || bs[29].T.Format(time.DateOnly) != "2026-03-20" {
+			t.Fatalf("bucket dates = %s, %s, %s", bs[0].T.Format(time.DateOnly), bs[17].T.Format(time.DateOnly), bs[29].T.Format(time.DateOnly))
+		}
+		want := map[int]int64{16: 1, 17: 2, 18: 1, 29: 1}
+		for i, b := range bs {
+			if got := b.Attempts["local"]; got != want[i] {
+				t.Errorf("bucket %d (%s): got %d, want %d", i, b.T.Format(time.DateOnly), got, want[i])
+			}
+		}
+	})
 }
 
 func TestUsage(t *testing.T) {

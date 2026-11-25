@@ -849,3 +849,71 @@ func TestPutUpstreamRefreshesNewPriceProvider(t *testing.T) {
 		t.Errorf("edit upstream with failing models.dev: %d %s, want 200", w.Code, w.Body)
 	}
 }
+
+func TestOverviewSpan(t *testing.T) {
+	e := newEnv(t)
+	now := e.clock.Now()
+	// Seed one recent attempt and one 3 hours ago so 1h vs 6h+ differ.
+	for i, ts := range []time.Time{now.Add(-2 * time.Minute), now.Add(-3 * time.Hour)} {
+		if err := e.server.Ledger.Insert(t.Context(), ledger.Row{
+			RequestID: fmt.Sprintf("sp%d", i), TS: ts, Route: upstream.RouteChat,
+			Upstream: "local", Model: "local/qwen3", Status: 200, Outcome: "completed",
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	for _, tc := range []struct {
+		query    string
+		wantSpan string
+		wantMS   int64
+		wantLen  int
+		wantMin  bool
+		wantSum  int64
+	}{
+		{"", "1h", 60_000, 60, true, 1},
+		{"?span=", "1h", 60_000, 60, true, 1},
+		{"?span=1h", "1h", 60_000, 60, true, 1},
+		{"?span=6h", "6h", 600_000, 36, false, 2},
+		{"?span=24h", "24h", 1_800_000, 48, false, 2},
+		{"?span=7d", "7d", 10_800_000, 56, false, 2},
+		{"?span=30d", "30d", 86_400_000, 30, false, 2},
+	} {
+		w := e.do(call{method: "GET", path: "/api/overview" + tc.query})
+		if w.Code != 200 {
+			t.Fatalf("%q: %d %s", tc.query, w.Code, w.Body)
+		}
+		var raw map[string]json.RawMessage
+		if err := json.Unmarshal(w.Body.Bytes(), &raw); err != nil {
+			t.Fatalf("%q: unmarshal raw: %v", tc.query, err)
+		}
+		_, hasMin := raw["minutes"]
+		if hasMin != tc.wantMin {
+			t.Errorf("%q: raw JSON has minutes=%v, want %v", tc.query, hasMin, tc.wantMin)
+		}
+		ov := decode[OverviewResponse](t, w)
+		if ov.Activity.Span != tc.wantSpan || ov.Activity.BucketMS != tc.wantMS || len(ov.Activity.Buckets) != tc.wantLen {
+			t.Errorf("%q: activity = (%q, %d, len=%d), want (%q, %d, len=%d)",
+				tc.query, ov.Activity.Span, ov.Activity.BucketMS, len(ov.Activity.Buckets),
+				tc.wantSpan, tc.wantMS, tc.wantLen)
+		}
+		if tc.wantMin && len(ov.Minutes) != tc.wantLen {
+			t.Errorf("%q: len(minutes) = %d, want %d", tc.query, len(ov.Minutes), tc.wantLen)
+		}
+		var sum int64
+		for _, b := range ov.Activity.Buckets {
+			sum += b.Attempts["local"]
+		}
+		if sum != tc.wantSum {
+			t.Errorf("%q: bucket sum = %d, want %d", tc.query, sum, tc.wantSum)
+		}
+	}
+
+	for _, bad := range []string{"2h", "all", "1H", "365d"} {
+		w := e.do(call{method: "GET", path: "/api/overview?span=" + bad})
+		if w.Code != 400 || !strings.Contains(w.Header().Get("Content-Type"), "application/json") ||
+			!strings.Contains(w.Body.String(), `"error"`) {
+			t.Errorf("span=%q: %d %q %s; want 400 JSON error", bad, w.Code, w.Header().Get("Content-Type"), w.Body)
+		}
+	}
+}

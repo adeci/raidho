@@ -89,8 +89,6 @@ export function tick(root = document) {
   return done;
 }
 
-export const diamond = () => s("svg", { class: "dia", viewBox: "0 0 10 10", "aria-hidden": "true" }, s("rect", { x: 2, y: 2, width: 6, height: 6, transform: "rotate(45 5 5)" }));
-
 // seg is a row of toggle buttons for one of a few fixed choices.
 export function seg(label, options, current, onPick) {
   const group = h("span.seg", { role: "group", "aria-label": label });
