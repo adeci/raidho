@@ -7,6 +7,9 @@ self:
 }:
 let
   cfg = config.services.raidho;
+  credentials =
+    lib.optional (cfg.adminPasswordHashFile != null) "admin_password_hash:${cfg.adminPasswordHashFile}"
+    ++ lib.optional (cfg.adminTokenHashFile != null) "admin_token_hash:${cfg.adminTokenHashFile}";
 in
 {
   options.services.raidho = {
@@ -29,7 +32,7 @@ in
       type = lib.types.nullOr lib.types.str;
       default = null;
       example = "raidho.example.com";
-      description = "If set, requests for any other host except localhost and 127.0.0.1 get 421. Not needed behind a reverse proxy that routes by name.";
+      description = "If set, requests for any other host except localhost, 127.0.0.1 and ::1 get 421. Not needed behind a reverse proxy that routes by name.";
     };
 
     retentionDays = lib.mkOption {
@@ -39,17 +42,48 @@ in
     };
 
     environmentFile = lib.mkOption {
-      type = lib.types.nullOr lib.types.path;
+      type = lib.types.nullOr lib.types.str;
       default = null;
+      example = "/run/secrets/raidho.env";
       description = ''
-        File with RAIDHO_ADMIN_PASSWORD_HASH (argon2id, from `raidho hash-password`)
-        and RAIDHO_ADMIN_TOKEN_HASH (hex SHA-256 of the CLI admin token).
+        Runtime path to a systemd EnvironmentFile with RAIDHO_ADMIN_PASSWORD_HASH
+        (argon2id, from `raidho hash-password`) and/or RAIDHO_ADMIN_TOKEN_HASH
+        (hex SHA-256 of the CLI admin token). Typed as str so secret paths are
+        never copied into the Nix store.
+      '';
+    };
+
+    adminPasswordHashFile = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      example = "/run/secrets/raidho-admin-password-hash";
+      description = ''
+        Runtime path to a file containing the argon2id PHC string of the admin
+        password (from `raidho hash-password`), loaded via systemd LoadCredential
+        as `admin_password_hash`.
+      '';
+    };
+
+    adminTokenHashFile = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      example = "/run/secrets/raidho-admin-token-hash";
+      description = ''
+        Runtime path to a file containing the hex SHA-256 of the CLI admin token,
+        loaded via systemd LoadCredential as `admin_token_hash`.
       '';
     };
   };
 
   config = lib.mkIf cfg.enable {
     environment.systemPackages = [ cfg.package ];
+
+    users.users.raidho = {
+      isSystemUser = true;
+      group = "raidho";
+      home = "/var/lib/raidho";
+    };
+    users.groups.raidho = { };
 
     systemd.services.raidho = {
       description = "raidho";
@@ -65,9 +99,11 @@ in
       serviceConfig = {
         ExecStart = "${lib.getExe cfg.package} serve";
         EnvironmentFile = lib.mkIf (cfg.environmentFile != null) cfg.environmentFile;
+        LoadCredential = lib.mkIf (credentials != [ ]) credentials;
         Restart = "on-failure";
         RestartSec = 2;
-        DynamicUser = true;
+        User = "raidho";
+        Group = "raidho";
         StateDirectory = "raidho";
         StateDirectoryMode = "0700";
         UMask = "0077";

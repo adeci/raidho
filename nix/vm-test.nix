@@ -3,11 +3,11 @@ let
   package = self.packages.${pkgs.stdenv.hostPlatform.system}.raidho;
   password = "vm-test-password";
   adminToken = "raidho_admin_vmtest";
-  envFile = pkgs.runCommand "raidho-vm.env" { nativeBuildInputs = [ package ]; } ''
-    {
-      printf 'RAIDHO_ADMIN_PASSWORD_HASH=%s\n' "$(printf %s ${password} | raidho hash-password)"
-      printf 'RAIDHO_ADMIN_TOKEN_HASH=%s\n' "$(printf %s ${adminToken} | sha256sum | cut -d' ' -f1)"
-    } > $out
+  passwordHashFile = pkgs.runCommand "raidho-vm.pwhash" { nativeBuildInputs = [ package ]; } ''
+    printf %s ${password} | raidho hash-password > $out
+  '';
+  envFile = pkgs.runCommand "raidho-vm.env" { } ''
+    printf 'RAIDHO_ADMIN_TOKEN_HASH=%s\n' "$(printf %s ${adminToken} | sha256sum | cut -d' ' -f1)" > $out
   '';
 in
 pkgs.testers.nixosTest {
@@ -18,7 +18,8 @@ pkgs.testers.nixosTest {
     services.raidho = {
       enable = true;
       hostname = "raidho.test";
-      environmentFile = envFile;
+      environmentFile = "${envFile}";
+      adminPasswordHashFile = "${passwordHashFile}";
     };
     systemd.services.raidho = {
       after = [ "mock-upstream.service" ];
@@ -50,12 +51,29 @@ pkgs.testers.nixosTest {
     machine.wait_for_open_port(9000)
     machine.wait_for_open_port(9001)
 
+    with subtest("service user, healthz, metrics, CSP and asset hardening"):
+        machine.succeed("test $(stat -c %U:%G /var/lib/raidho) = raidho:raidho")
+        machine.succeed(f"curl -sf {api}/healthz | jq -e '.ok == true'")
+        metrics = machine.succeed(f"curl -sf {api}/metrics")
+        assert 'raidho_drift_total{signal="price_fetch_failed"}' in metrics, metrics
+        headers = machine.succeed(f"curl -sfI {api}/")
+        assert "content-security-policy:" in headers.lower(), headers
+        assert "frame-ancestors 'none'" in headers.lower(), headers
+        assert "base-uri 'none'" in headers.lower(), headers
+        assert "x-content-type-options: nosniff" in headers.lower(), headers
+        machine.succeed(f"test $(curl -s -o /dev/null -w %{{http_code}} {api}/assets/index.html) = 404")
+        machine.succeed(f"test $(curl -s -o /dev/null -w %{{http_code}} {api}/assets/admin.html) = 404")
+        machine.succeed(f"test $(curl -s -o /dev/null -w %{{http_code}} {api}/assets/) = 404")
+        css_headers = machine.succeed(f"curl -sfI {api}/assets/app.css")
+        assert "x-content-type-options: nosniff" in css_headers.lower(), css_headers
+        assert "etag:" in css_headers.lower(), css_headers
+
     with subtest("admin needs credentials"):
         machine.succeed(f"test $(curl -s -o /dev/null -w %{{http_code}} -X POST {api}/api/admin/models/refresh) = 401")
         machine.fail("raidho keys create nope")
 
     with subtest("a static upstream and a key"):
-        machine.succeed(f"{admin} raidho upstreams add mock --url http://127.0.0.1:9000 --auth none --formats chat,responses,messages --price-provider mockai")
+        machine.succeed(f"{admin} raidho upstreams add mock --base-url http://127.0.0.1:9000 --auth none --formats chat,responses,messages --price-provider mockai")
         key = machine.succeed(f"{admin} raidho keys create vm --json | jq -r .secret").strip()
         assert key.startswith("raidho_"), key
         machine.succeed("raidho models | grep -q mock/tiny")
@@ -97,7 +115,13 @@ pkgs.testers.nixosTest {
     with subtest("state survives a restart"):
         machine.succeed("systemctl restart raidho.service")
         machine.wait_for_open_port(8484)
+        machine.succeed(f"curl -sf {api}/healthz | jq -e '.ok == true'")
         machine.succeed("raidho models | grep -q mock/tiny")
         assert "hello" in call("/v1/chat/completions", '{"model":"mock/tiny","messages":[{"role":"user","content":"hi"}]}')
+        machine.succeed("raidho accounts --json | jq -e '.accounts[] | select(.alias == \"sg\" and .kind == \"grok\")'")
+        machine.succeed("raidho models | grep -q grok-4.6")
+        assert "response.completed" in call("/v1/responses", '{"model":"grok-4.6","stream":true,"input":"hi"}')
+        metrics_after = machine.succeed(f"curl -sf {api}/metrics")
+        assert 'raidho_attempts_total{upstream="grok",outcome="completed"}' in metrics_after, metrics_after
   '';
 }
