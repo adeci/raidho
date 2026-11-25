@@ -6,7 +6,7 @@ import json
 import threading
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs
+from urllib.parse import parse_qs, urlsplit
 
 PRICES = {
     "mockai": {"models": {"tiny": {"id": "tiny", "cost": {"input": 1, "output": 2, "cache_read": 0.1}}}},
@@ -59,28 +59,30 @@ class Base(BaseHTTPRequestHandler):
 
 class Handler(Base):
     def do_GET(self):
-        if self.path == "/v1/models":
+        path = urlsplit(self.path).path
+        if path == "/v1/models":
             return self.send(200, {"object": "list", "data": [{"id": "tiny", "object": "model"}]})
-        if self.path == "/api.json":
+        if path == "/api.json":
             return self.send(200, PRICES)
         self.send(404, {"error": {"message": "not found"}})
 
     def do_POST(self):
+        path = urlsplit(self.path).path
         body = json.loads(self.rfile.read(int(self.headers.get("content-length", 0))) or b"{}")
         model, stream = body.get("model"), body.get("stream", False)
         if model != "tiny":
             return self.send(404, {"error": {"message": f"unknown model {model}"}})
-        if self.path == "/v1/chat/completions":
+        if path == "/v1/chat/completions":
             if not stream:
                 return self.send(200, {"id": "c1", "object": "chat.completion", "model": model, "choices": [{"index": 0, "message": {"role": "assistant", "content": "hello"}, "finish_reason": "stop"}], "usage": CHAT_USAGE})
             chunks = [{"id": "c1", "object": "chat.completion.chunk", "choices": [{"index": 0, "delta": {"content": "hello"}}]}]
             if body.get("stream_options", {}).get("include_usage"):
                 chunks.append({"id": "c1", "object": "chat.completion.chunk", "choices": [], "usage": CHAT_USAGE})
             return self.send(200, sse(chunks), "text/event-stream")
-        if self.path == "/v1/responses":
+        if path == "/v1/responses":
             done = {"type": "response.completed", "response": {"id": "r1", "status": "completed", "model": model, "usage": RESP_USAGE}}
             return self.send(200, sse([{"type": "response.output_text.delta", "delta": "hello"}, done]), "text/event-stream")
-        if self.path == "/v1/messages":
+        if path == "/v1/messages":
             return self.send(200, anthropic_sse(model), "text/event-stream")
         self.send(404, {"error": {"message": "not found"}})
 

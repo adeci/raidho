@@ -193,7 +193,8 @@ func (s *Static) Models(ctx context.Context, _ *upstream.Account) ([]upstream.Mo
 	var out []upstream.Model
 	after := ""
 	base := s.endpointURL("/v1/models")
-	isAnthropic := slices.Contains(s.cfg.Formats, upstream.Messages)
+	isAnthropic := slices.Contains(s.cfg.Formats, upstream.Messages) &&
+		(s.cfg.Auth == AuthAPIKey || len(s.cfg.Formats) == 1)
 	for range 50 {
 		target := base
 		q := url.Values{}

@@ -171,6 +171,42 @@ func TestModels(t *testing.T) {
 	}
 }
 
+func TestModelsLimitQueryParam(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		auth      string
+		formats   []upstream.Format
+		wantQuery string
+	}{
+		{"anthropic x-api-key messages", AuthAPIKey, []upstream.Format{upstream.Messages}, "limit=1000"},
+		{"messages only bearer", AuthBearer, []upstream.Format{upstream.Messages}, "limit=1000"},
+		{"anthropic x-api-key multi-format", AuthAPIKey, []upstream.Format{upstream.Chat, upstream.Messages}, "limit=1000"},
+		{"multi-format aggregator bearer", AuthBearer, []upstream.Format{upstream.Chat, upstream.Responses, upstream.Messages}, ""},
+		{"multi-format aggregator none", AuthNone, []upstream.Format{upstream.Chat, upstream.Responses, upstream.Messages}, ""},
+		{"chat only x-api-key", AuthAPIKey, []upstream.Format{upstream.Chat}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var gotQuery string
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				gotQuery = r.URL.RawQuery
+				io.WriteString(w, `{"data":[{"id":"m1"}]}`)
+			}))
+			defer srv.Close()
+			key := "sk-test"
+			if tc.auth == AuthNone {
+				key = ""
+			}
+			s := newStatic(t, Config{Name: "up", BaseURL: srv.URL, Auth: tc.auth, APIKey: key, Formats: tc.formats})
+			if _, err := s.Models(context.Background(), &upstream.Account{}); err != nil {
+				t.Fatal(err)
+			}
+			if gotQuery != tc.wantQuery {
+				t.Errorf("query = %q, want %q", gotQuery, tc.wantQuery)
+			}
+		})
+	}
+}
+
 // The first two rows are unlid's, recorded 2026-11-25 and cut to the fields
 // read here: it keeps a model's facts in an object named after itself.
 func TestModelsOwnFacts(t *testing.T) {
