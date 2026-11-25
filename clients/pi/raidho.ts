@@ -1,10 +1,12 @@
-// raidho for pi and omp: the provider "raidho", whose models are the ones the
-// key may use, each called in a format its upstream serves.
+// raidho for pi and omp: registers "raidho" (general/static/Codex/Grok) and
+// "raidho-claude" (OAuth Claude with Claude Code shaping), whose models are
+// the ones the key may use, each called in a format its upstream serves.
 //
 // Link this file into ~/.pi/agent/extensions/ or ~/.omp/agent/extensions/.
 // Put the router's URL in ~/.config/raidho/url and a client key in
 // ~/.config/raidho/key, or set RAIDHO_URL and RAIDHO_KEY.
-import { mkdirSync, readFileSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { mkdirSync, readFileSync, renameSync, statSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 
@@ -38,6 +40,9 @@ type Model = {
 	omitMaxOutputTokens?: boolean;
 };
 
+type Wire = Pick<Model, "api" | "baseUrl">;
+type WireFn = (m: Row) => Wire | undefined;
+
 // The part of pi's refresh context used here.
 type Refresh = { allowNetwork: boolean; signal: AbortSignal };
 
@@ -53,14 +58,21 @@ function setting(env: string, file: string): string {
 	}
 }
 
-const url = setting("RAIDHO_URL", "url").replace(/\/+$/, "");
+// Normalize trailing slashes and an accidental "/v1" suffix so users who copy
+// an OpenAI base URL do not hit /v1/v1/....
+const url = setting("RAIDHO_URL", "url")
+	.replace(/\/+$/, "")
+	.replace(/\/v1$/i, "")
+	.replace(/\/+$/, "");
 const key = setting("RAIDHO_KEY", "key");
 
-// The last list, kept on disk: pi starts without the network, and its print
-// mode never gets it. A list older than maxAge is fetched again at a start,
-// as raidho's own list follows its upstreams hourly.
-const cache = join(process.env.XDG_CACHE_HOME || join(homedir(), ".cache"), "raidho", "models.json");
+// The last list, kept on disk keyed by url+key: pi starts without the network,
+// and its print mode never gets it. A list older than maxAge is fetched again
+// at a start, as raidho's own list follows its upstreams hourly.
+const cacheHash = createHash("sha256").update(`${url}\0${key}`).digest("hex").slice(0, 16);
+const cache = join(process.env.XDG_CACHE_HOME || join(homedir(), ".cache"), "raidho", `models-${cacheHash}.json`);
 const maxAge = 3_600_000;
+const recentWindow = 2_000;
 
 function cached(): { rows: Row[]; age: number } | undefined {
 	try {
@@ -68,6 +80,21 @@ function cached(): { rows: Row[]; age: number } | undefined {
 		return Array.isArray(rows) ? { rows, age: Date.now() - statSync(cache).mtimeMs } : undefined;
 	} catch {
 		return undefined;
+	}
+}
+
+function writeCache(rows: Row[]) {
+	const tmp = `${cache}.${process.pid}.${Math.random().toString(36).slice(2)}.tmp`;
+	try {
+		mkdirSync(dirname(cache), { recursive: true });
+		writeFileSync(tmp, JSON.stringify(rows));
+		renameSync(tmp, cache);
+	} catch {
+		try {
+			unlinkSync(tmp);
+		} catch {
+			// Ignore cleanup failure; next start will fetch again.
+		}
 	}
 }
 
@@ -90,33 +117,106 @@ async function list(signal: AbortSignal): Promise<Row[]> {
 	if (!body || typeof body !== "object" || !("data" in body) || !Array.isArray(body.data)) {
 		throw new Error("raidho: GET /v1/models: not a model list");
 	}
-	try {
-		mkdirSync(dirname(cache), { recursive: true });
-		writeFileSync(cache, JSON.stringify(body.data));
-	} catch {
-		// Without the file the next start fetches the list again.
-	}
+	writeCache(body.data);
 	return body.data;
 }
 
-// wire is the format a model is called in. Both hosts send Claude Code
-// requests for this provider's Messages models, as raidho's Claude accounts
-// require, so no other upstream is called through Messages: a model served in
-// that format alone is left out.
-function wire(m: Row): Pick<Model, "api" | "baseUrl"> | undefined {
-	if (m.owned_by === "claude") return { api: "anthropic-messages", baseUrl: url };
+// Share one GET /v1/models fetch across both registered providers.
+let inflight: Promise<Row[]> | undefined;
+let recent: { rows: Row[]; at: number } | undefined;
+let initialPromise: Promise<Row[]> | undefined;
+let failedInitialAt = 0;
+
+function withAbort<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+	if (signal.aborted) return Promise.reject(signal.reason);
+	return new Promise<T>((resolve, reject) => {
+		const onAbort = () => reject(signal.reason);
+		signal.addEventListener("abort", onAbort, { once: true });
+		promise.then(
+			value => {
+				signal.removeEventListener("abort", onAbort);
+				resolve(value);
+			},
+			err => {
+				signal.removeEventListener("abort", onAbort);
+				reject(err);
+			},
+		);
+	});
+}
+
+async function fetchRows(signal: AbortSignal): Promise<Row[]> {
+	if (recent && Date.now() - recent.at < recentWindow) return recent.rows;
+	if (!inflight) {
+		inflight = list(AbortSignal.timeout(10_000))
+			.then(rows => {
+				recent = { rows, at: Date.now() };
+				return rows;
+			})
+			.finally(() => {
+				inflight = undefined;
+			});
+	}
+	return withAbort(inflight, signal);
+}
+
+// initialRows serves pi's no-network startup / print mode lazily, fetching
+// once if the disk cache is missing or older than maxAge (unless PI_OFFLINE).
+function initialRows(signal: AbortSignal): Promise<Row[]> {
+	if (recent) return Promise.resolve(recent.rows);
+	if (initialPromise) return withAbort(initialPromise, signal);
+	const last = cached();
+	if (process.env.PI_OFFLINE || (last && last.age <= maxAge) || Date.now() - failedInitialAt < maxAge) {
+		return Promise.resolve(last?.rows ?? []);
+	}
+	const timeout = AbortSignal.timeout(last ? 1_500 : 3_000);
+	initialPromise = fetchRows(timeout)
+		.catch(() => {
+			failedInitialAt = Date.now();
+			touch();
+			return last?.rows ?? [];
+		})
+		.finally(() => {
+			initialPromise = undefined;
+		});
+	return withAbort(initialPromise, signal);
+}
+
+// wireGeneral routes non-OAuth-Claude models (Codex, Grok, and all static
+// upstreams including static Anthropic Messages-only upstreams) with the real
+// raidho client key. Chat comes before Responses per SPEC.md so dual-format
+// static aggregators keep chat-only models working; Codex and Grok list only
+// "responses" and still use openai-responses.
+function wireGeneral(m: Row): Wire | undefined {
+	if (m.owned_by === "claude") return undefined;
 	if (m.formats.includes("chat")) return { api: "openai-completions", baseUrl: `${url}/v1` };
 	if (m.formats.includes("responses")) return { api: "openai-responses", baseUrl: `${url}/v1` };
+	if (m.formats.includes("messages")) return { api: "anthropic-messages", baseUrl: url };
 	return undefined;
 }
 
-// omp sends reasoning.effort to Grok 4.3 to 4.19 and the 4.20 multi-agent
-// model only: api.x.ai answers it with 400 on others, e.g. the 4.20
-// reasoning model.
-function grokTakesEffort(id: string): boolean {
-	if (id.startsWith("grok-4.20-multi-agent")) return true;
-	const minor = Number(/^grok-4\.(\d+)/.exec(id)?.[1]);
-	return minor >= 3 && minor < 20 && !id.endsWith("reasoning");
+// wireClaude routes raidho's pooled OAuth Claude accounts through the
+// "raidho-claude" provider, which supplies Claude Code shaping.
+function wireClaude(m: Row): Wire | undefined {
+	if (m.owned_by !== "claude") return undefined;
+	return { api: "anthropic-messages", baseUrl: url };
+}
+
+// api.x.ai rejects reasoning.effort on Grok 3, 4.0, and 4.20 single-agent
+// models, while accepting it on grok-4.20-multi-agent*, grok-4.3+ (except
+// 4.20), and grok-5+ models that support reasoning.
+function grokTakesEffort(m: Row): boolean {
+	if (m.reasoning === false) return false;
+	if (m.id.startsWith("grok-4.20-multi-agent")) return true;
+	const match = /^grok-(\d+)(?:\.(\d+))?/.exec(m.id);
+	if (!match) return false;
+	const major = Number(match[1]);
+	if (major >= 5) return true;
+	if (major === 4 && match[2] !== undefined) {
+		const minor = Number(match[2]);
+		return minor >= 3 && minor !== 20;
+	}
+	return false;
 }
 
 // Facts is what raidho states about a model. Passing it on keeps a host from
@@ -135,91 +235,152 @@ function facts(m: Row): Facts {
 	return f;
 }
 
-function ompModels(rows: Row[]): Model[] {
+function ompModels(rows: Row[], wireFn: WireFn): Model[] {
 	return rows.flatMap(m => {
-		const w = wire(m);
+		const w = wireFn(m);
 		if (!w) return [];
 		const model: Model = { id: m.id, name: m.display_name, ...w, ...facts(m) };
 		// The ChatGPT backend refuses a cap on output tokens.
-		if (m.owned_by === "codex") model.omitMaxOutputTokens = true;
-		if (m.owned_by === "grok" && !grokTakesEffort(m.id)) model.compat = { supportsReasoningEffort: false };
+		if (m.owned_by === "codex") {
+			delete model.maxTokens;
+			model.omitMaxOutputTokens = true;
+		}
+		if (m.owned_by === "grok" && !grokTakesEffort(m)) {
+			model.compat = { supportsReasoningEffort: false };
+		}
 		return [model];
 	});
 }
 
-// pi describes the models it knows in its own catalog, which also holds how
-// each one takes a thinking level. Limits and prices are raidho's.
-async function piModels(rows: Row[]): Promise<Model[]> {
-	const known = new Map<string, Model>();
-	try {
-		// Only pi has this module, so the import cannot be static.
-		const catalog: { getBuiltinModels(provider: string): readonly Model[] } = await import(
-			"@earendil-works/pi-ai/providers/all"
-		);
-		for (const provider of ["openai", "openai-codex", "anthropic", "xai"]) {
-			for (const m of catalog.getBuiltinModels(provider)) known.set(m.id, m);
-		}
-	} catch {
-		// A pi without that catalog gets the defaults below.
+// Lazy-load pi's builtin catalog only when piModels is actually called, so
+// omp never wastes startup work attempting a failing dynamic import.
+let knownPromise: Promise<Map<string, Model>> | undefined;
+
+function loadKnown(): Promise<Map<string, Model>> {
+	if (!knownPromise) {
+		knownPromise = (async () => {
+			const known = new Map<string, Model>();
+			try {
+				// Only pi has this module, so the import cannot be static.
+				const catalog: { getBuiltinModels(provider: string): readonly Model[] } = await import(
+					"@earendil-works/pi-ai/providers/all"
+				);
+				// Earlier providers win on shared IDs (so openai is not overwritten by openai-codex).
+				for (const provider of ["openai", "openai-codex", "anthropic", "xai"]) {
+					for (const m of catalog.getBuiltinModels(provider)) {
+						if (!known.has(m.id)) known.set(m.id, m);
+					}
+				}
+			} catch {
+				// A pi without that catalog gets raidho's facts and the defaults below.
+			}
+			return known;
+		})();
 	}
+	return knownPromise;
+}
+
+function lookupKnown(known: Map<string, Model>, id: string): Model | undefined {
+	const direct = known.get(id);
+	if (direct) return direct;
+	// Static models carry "<upstream>/" (or "<upstream>/<vendor>/"): strip
+	// prefixes progressively so they still inherit pi's builtin defaults.
+	let rest = id;
+	while (rest.includes("/")) {
+		rest = rest.slice(rest.indexOf("/") + 1);
+		const hit = known.get(rest);
+		if (hit) return hit;
+	}
+	return undefined;
+}
+
+// pi describes the models it knows in its own catalog, which also holds how
+// each one takes a thinking level. Capabilities, limits and prices come from
+// raidho first, falling back to pi's catalog (by bare ID for static models).
+// pi requires numeric maxTokens for context clamping; raidho strips
+// max_output_tokens server-side in codex/prepare.go.
+async function piModels(rows: Row[], wireFn: WireFn): Promise<Model[]> {
+	const known = await loadKnown();
 	return rows.flatMap(m => {
-		const w = wire(m);
+		const w = wireFn(m);
 		if (!w) return [];
-		const k = known.get(m.id);
+		const k = lookupKnown(known, m.id);
 		const f = facts(m);
-		return [
-			{
-				id: m.id,
-				name: m.display_name,
-				...w,
-				reasoning: k?.reasoning ?? f.reasoning ?? false,
-				thinkingLevelMap: k?.thinkingLevelMap,
-				input: k?.input ?? f.input ?? ["text"],
-				cost: f.cost ?? k?.cost ?? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-				contextWindow: f.contextWindow ?? k?.contextWindow ?? 128_000,
-				maxTokens: f.maxTokens ?? k?.maxTokens ?? 16_384,
-				compat: k?.compat,
-			},
-		];
+		const model: Model = {
+			id: m.id,
+			name: m.display_name,
+			...w,
+			reasoning: f.reasoning ?? k?.reasoning ?? false,
+			thinkingLevelMap: k?.thinkingLevelMap,
+			input: f.input ?? k?.input ?? ["text"],
+			cost: f.cost ?? k?.cost ?? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: f.contextWindow ?? k?.contextWindow ?? 128_000,
+			maxTokens: f.maxTokens ?? k?.maxTokens ?? 16_384,
+			compat: k?.compat,
+		};
+		if (m.owned_by === "grok" && !grokTakesEffort(m)) {
+			model.compat = { ...(k?.compat && typeof k.compat === "object" ? k.compat : {}), supportsReasoningEffort: false };
+		}
+		return [model];
 	});
 }
 
 export default async function (host: { registerProvider(name: string, config: object): void }) {
 	if (!url || !key) return;
-	// The list is fetched before the host goes on when the disk has none or
-	// an old one, unless pi is offline. A router that does not answer is
-	// asked again after another hour, not at every start.
-	const last = cached();
-	let rows = last?.rows;
-	if (!process.env.PI_OFFLINE && (!last || last.age > maxAge)) {
-		rows = await list(AbortSignal.timeout(last ? 1_500 : 3_000)).catch(() => {
-			touch();
-			return last?.rows;
-		});
-	}
-	let forPi = await piModels(rows ?? []);
 
-	host.registerProvider("raidho", {
-		name: "raidho",
-		baseUrl: `${url}/v1`,
-		api: "openai-completions",
-		// pi formats a request as Claude Code only when the key looks like an
-		// Anthropic subscription token, so the key is a placeholder and the real
-		// one travels in x-api-key, which raidho also reads.
-		apiKey: "sk-ant-oat01-raidho",
-		headers: { "x-api-key": key },
-		models: [],
-		// pi calls this, several times as it starts; omp calls the next one and
-		// keeps its own copy for a day.
-		refreshModels: async (ctx: Refresh) => {
-			if (!ctx.allowNetwork) return forPi;
-			try {
-				forPi = await piModels(await list(AbortSignal.any([ctx.signal, AbortSignal.timeout(10_000)])));
-			} catch (err) {
-				if (forPi.length === 0) throw err;
-			}
-			return forPi;
+	const register = (
+		name: string,
+		baseUrl: string,
+		api: string,
+		auth: { apiKey: string; headers?: Record<string, string> },
+		wireFn: WireFn,
+	) => {
+		let cachedPi: Model[] | undefined;
+		host.registerProvider(name, {
+			name,
+			baseUrl,
+			api,
+			...auth,
+			models: [],
+			// pi calls this, several times as it starts; omp calls fetchDynamicModels
+			// and keeps its own copy for a day.
+			refreshModels: async (ctx: Refresh) => {
+				if (!ctx.allowNetwork) {
+					const rows = await initialRows(ctx.signal);
+					cachedPi = await piModels(rows, wireFn);
+					return cachedPi;
+				}
+				try {
+					const rows = await fetchRows(AbortSignal.any([ctx.signal, AbortSignal.timeout(10_000)]));
+					cachedPi = await piModels(rows, wireFn);
+				} catch (err) {
+					if (!cachedPi || cachedPi.length === 0) {
+						const disk = cached()?.rows;
+						if (disk && disk.length > 0) {
+							cachedPi = await piModels(disk, wireFn);
+							return cachedPi;
+						}
+						throw err;
+					}
+				}
+				return cachedPi;
+			},
+			fetchDynamicModels: async () => ompModels(await fetchRows(AbortSignal.timeout(10_000)), wireFn),
+		});
+	};
+
+	register("raidho", `${url}/v1`, "openai-completions", { apiKey: key }, wireGeneral);
+	register(
+		"raidho-claude",
+		url,
+		"anthropic-messages",
+		{
+			// pi and omp format a request as Claude Code only when the key looks like
+			// an Anthropic subscription token, so the placeholder triggers shaping
+			// while the real client key travels in x-api-key.
+			apiKey: "sk-ant-oat01-raidho",
+			headers: { "x-api-key": key },
 		},
-		fetchDynamicModels: async () => ompModels(await list(AbortSignal.timeout(10_000))),
-	});
+		wireClaude,
+	);
 }
