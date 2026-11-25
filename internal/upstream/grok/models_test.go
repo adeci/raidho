@@ -30,11 +30,16 @@ func TestModels(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Every text model takes images; the 4.20 rows name no reasoning effort.
+	// Every text model takes images and has a 200k long-context tier at 2×;
+	// the 4.20 rows name no reasoning effort.
 	row := func(id string, window, created int64, effort bool, input, cached, output float64) upstream.Model {
 		m := upstream.Model{
-			ID: id, ContextWindow: window, Released: time.Unix(created, 0), Images: new(true),
+			ID: id, ContextWindow: window, Released: time.Unix(created, 0).UTC(), Images: new(true),
 			Rates: &upstream.Rates{Input: input, Output: output, CacheRead: cached, CacheWrite: input},
+			Tiers: []upstream.Tier{{
+				Size:  200000,
+				Rates: upstream.Rates{Input: input * 2, Output: output * 2, CacheRead: cached * 2, CacheWrite: input * 2},
+			}},
 		}
 		if effort {
 			m.Reasoning = new(true)

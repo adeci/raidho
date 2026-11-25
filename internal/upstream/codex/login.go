@@ -3,7 +3,6 @@ package codex
 import (
 	"cmp"
 	"context"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -20,6 +19,9 @@ import (
 const (
 	deviceCodeLifetime  = 15 * time.Minute // as in the Codex CLI
 	defaultPollInterval = 5 * time.Second
+	slowDownStep        = 5 * time.Second
+	maxPollBackoff      = 30 * time.Second
+	maxPollRetries      = 5
 )
 
 type deviceState struct {
@@ -66,7 +68,12 @@ func (c *Codex) LoginStart(ctx context.Context) (*upstream.Login, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &upstream.Login{URL: c.authURL + "/codex/device", UserCode: code, State: string(state)}, nil
+	return &upstream.Login{
+		URL:       c.authURL + "/codex/device",
+		UserCode:  code,
+		State:     string(state),
+		ExpiresAt: c.env.Now().Add(deviceCodeLifetime).UTC(),
+	}, nil
 }
 
 func (c *Codex) LoginFinish(ctx context.Context, l *upstream.Login, _ string) (*upstream.Enrollment, error) {
@@ -90,7 +97,7 @@ func (c *Codex) LoginFinish(ctx context.Context, l *upstream.Login, _ string) (*
 // enroll reads the account from the id token as the Codex CLI does, falling
 // back to the access token.
 func enroll(t tokenResponse, now time.Time) *upstream.Enrollment {
-	id, access := parseClaims(t.IDToken), parseClaims(t.AccessToken)
+	id, access := upstream.ParseJWTClaims[claims](t.IDToken), upstream.ParseJWTClaims[claims](t.AccessToken)
 	return &upstream.Enrollment{
 		Credentials: upstream.Credentials{
 			AccessToken:  t.AccessToken,
@@ -108,16 +115,48 @@ type deviceGrant struct {
 	CodeVerifier      string `json:"code_verifier"`
 }
 
+func (c *Codex) wait(ctx context.Context, d time.Duration) error {
+	if c.sleep != nil {
+		return c.sleep(ctx, d)
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
+		return nil
+	}
+}
+
 func (c *Codex) pollDeviceToken(ctx context.Context, st deviceState, userCode string) (deviceGrant, error) {
 	payload, err := json.Marshal(map[string]string{"device_auth_id": st.DeviceAuthID, "user_code": userCode})
 	if err != nil {
 		return deviceGrant{}, err
 	}
+	interval := time.Duration(st.Interval) * time.Second
+	if interval <= 0 {
+		interval = defaultPollInterval
+	}
+	transient := 0
 	for {
 		status, body, err := c.post(ctx, c.authURL+"/api/accounts/deviceauth/token", "application/json", payload, "")
 		if err != nil {
-			return deviceGrant{}, fmt.Errorf("codex login: %w", err)
+			if ctx.Err() != nil {
+				return deviceGrant{}, fmt.Errorf("codex login: no approval: %w", ctx.Err())
+			}
+			transient++
+			if transient >= maxPollRetries {
+				return deviceGrant{}, fmt.Errorf("codex login: %w", err)
+			}
+			delay := min(interval<<min(transient-1, 3), maxPollBackoff)
+			if werr := c.wait(ctx, delay); werr != nil {
+				return deviceGrant{}, fmt.Errorf("codex login: no approval: %w", werr)
+			}
+			continue
 		}
+		code, _ := oauthError(body)
+		waitFor := interval
 		switch {
 		case status/100 == 2:
 			var g deviceGrant
@@ -125,13 +164,31 @@ func (c *Codex) pollDeviceToken(ctx context.Context, st deviceState, userCode st
 				return deviceGrant{}, errors.New("codex login: malformed device token response")
 			}
 			return g, nil
-		case status != http.StatusForbidden && status != http.StatusNotFound: // 403 and 404 mean not approved yet
+		case status == http.StatusForbidden || status == http.StatusNotFound || code == "authorization_pending":
+			// 403 and 404 mean not approved yet.
+			transient = 0
+		case code == "slow_down":
+			transient = 0
+			interval = min(interval+slowDownStep, maxPollBackoff)
+			waitFor = interval
+		case status == http.StatusTooManyRequests:
+			transient++
+			if transient >= maxPollRetries {
+				return deviceGrant{}, fmt.Errorf("codex login: device authorization failed: status %d", status)
+			}
+			interval = min(interval+slowDownStep, maxPollBackoff)
+			waitFor = interval
+		case status >= 500:
+			transient++
+			if transient >= maxPollRetries {
+				return deviceGrant{}, fmt.Errorf("codex login: device authorization failed: status %d", status)
+			}
+			waitFor = min(interval<<min(transient-1, 3), maxPollBackoff)
+		default:
 			return deviceGrant{}, fmt.Errorf("codex login: device authorization failed: status %d", status)
 		}
-		select {
-		case <-ctx.Done():
-			return deviceGrant{}, fmt.Errorf("codex login: no approval: %w", ctx.Err())
-		case <-time.After(time.Duration(st.Interval) * time.Second):
+		if err := c.wait(ctx, waitFor); err != nil {
+			return deviceGrant{}, fmt.Errorf("codex login: no approval: %w", err)
 		}
 	}
 }
@@ -181,30 +238,15 @@ type claims struct {
 	} `json:"https://api.openai.com/auth"`
 }
 
-// parseClaims does not check the signature: the token came straight from the
-// issuer over TLS, and the Codex CLI trusts it the same way.
-func parseClaims(jwt string) claims {
-	parts := strings.Split(jwt, ".")
-	if len(parts) != 3 {
-		return claims{}
-	}
-	var c claims
-	payload, err := base64.RawURLEncoding.DecodeString(strings.TrimRight(parts[1], "="))
-	if err != nil || json.Unmarshal(payload, &c) != nil {
-		return claims{}
-	}
-	return c
-}
-
 // expiry prefers the exp claim, as the Codex CLI does.
 func expiry(access claims, expiresIn int64, now time.Time) time.Time {
 	switch {
 	case access.Exp > 0:
-		return time.Unix(int64(access.Exp), 0)
+		return time.Unix(int64(access.Exp), 0).UTC()
 	case expiresIn > 0:
-		return now.Add(time.Duration(expiresIn) * time.Second)
+		return now.Add(time.Duration(expiresIn) * time.Second).UTC()
 	}
-	return now.Add(time.Hour)
+	return now.Add(time.Hour).UTC()
 }
 
 // oauthError reads a token endpoint's error body the way the Codex CLI does.

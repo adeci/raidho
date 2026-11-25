@@ -85,7 +85,17 @@ func TestClassify(t *testing.T) {
 			"anthropic-ratelimit-unified-representative-claim", "overage",
 			"anthropic-ratelimit-unified-reset", unix(billing),
 			"anthropic-ratelimit-unified-overage-status", "rejected",
-		), rateLimit, upstream.Outcome{Action: upstream.CoolModel, Until: t0.Add(30 * time.Minute)}, ""},
+		), rateLimit, upstream.Outcome{Action: upstream.CoolAccount, Until: t0.Add(30 * time.Minute)}, ""},
+		{"unified rejected by short 5h claim", 429, headers(
+			"anthropic-ratelimit-unified-status", "rejected",
+			"anthropic-ratelimit-unified-representative-claim", "5h",
+			"anthropic-ratelimit-unified-5h-reset", unix(reset5h),
+		), rateLimit, upstream.Outcome{Action: upstream.CoolAccount, Until: reset5h}, ""},
+		{"unified rejected by short 7d claim", 429, headers(
+			"anthropic-ratelimit-unified-status", "rejected",
+			"anthropic-ratelimit-unified-representative-claim", "7d",
+			"anthropic-ratelimit-unified-7d-reset", unix(reset7d),
+		), rateLimit, upstream.Outcome{Action: upstream.CoolAccount, Until: reset7d}, ""},
 		{"unified rejected by a shared claim", 429, headers(
 			"anthropic-ratelimit-unified-status", "rejected",
 			"anthropic-ratelimit-unified-representative-claim", "seven_day",

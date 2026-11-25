@@ -28,6 +28,9 @@ func TestValidate(t *testing.T) {
 		{Name: "claude", BaseURL: "http://x", Auth: AuthNone, Formats: []upstream.Format{upstream.Chat}},
 		{Name: "grok", BaseURL: "http://x", Auth: AuthNone, Formats: []upstream.Format{upstream.Responses}},
 		{Name: "x", BaseURL: "ftp://x", Auth: AuthNone, Formats: []upstream.Format{upstream.Chat}},
+		{Name: "x", BaseURL: "http://x#frag", Auth: AuthNone, Formats: []upstream.Format{upstream.Chat}},
+		{Name: "x", BaseURL: "http://x#", Auth: AuthNone, Formats: []upstream.Format{upstream.Chat}},
+		{Name: "x", BaseURL: "http://x?a=1", Auth: AuthNone, Formats: []upstream.Format{upstream.Chat}},
 		{Name: "x", BaseURL: "http://x", Auth: AuthBearer, Formats: []upstream.Format{upstream.Chat}},
 		{Name: "x", BaseURL: "http://x", Auth: "basic", APIKey: "k", Formats: []upstream.Format{upstream.Chat}},
 		{Name: "x", BaseURL: "http://x", Auth: AuthNone},
@@ -132,9 +135,10 @@ func TestPrepare(t *testing.T) {
 }
 
 func TestModels(t *testing.T) {
-	var auth []string
+	var auth, queries []string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		auth = append(auth, r.Header.Get("X-Api-Key")+"|"+r.Header.Get("Anthropic-Version"))
+		queries = append(queries, r.URL.RawQuery)
 		page := map[string]any{"data": []map[string]any{
 			{"id": "claude-opus-5-5", "display_name": "Claude Opus 5.5", "max_input_tokens": 1000000, "max_tokens": 128000},
 		}, "has_more": true, "last_id": "claude-opus-5-5"}
@@ -156,19 +160,23 @@ func TestModels(t *testing.T) {
 		{ID: "claude-opus-5-5", DisplayName: "Claude Opus 5.5", ContextWindow: 1000000, MaxOutputTokens: 128000},
 		{ID: "claude-haiku-5-5"},
 	}
-	if len(models) != 2 || models[0] != want[0] || models[1] != want[1] {
-		t.Errorf("models = %+v", models)
+	if !reflect.DeepEqual(models, want) {
+		t.Errorf("models = %+v, want %+v", models, want)
 	}
 	if len(auth) != 2 || auth[0] != "sk-ant|2023-06-01" {
 		t.Errorf("requests carried %v", auth)
+	}
+	if !slices.Equal(queries, []string{"limit=1000", "after_id=claude-opus-5-5&limit=1000"}) {
+		t.Errorf("queries = %q", queries)
 	}
 }
 
 // The first two rows are unlid's, recorded 2026-11-25 and cut to the fields
 // read here: it keeps a model's facts in an object named after itself.
 func TestModelsOwnFacts(t *testing.T) {
-	rows := `{"id":"glm-5.3-flash-uncensored","object":"model","created":1787875200,"owned_by":"unlid","unlid":{"name":"GLM 5.3 Flash","pricing":{"input_usd_per_m":0.24,"output_usd_per_m":0.96,"cached_input_usd_per_m":0.084,"checked_at":"2026-09-10"},"context_length":262144,"max_output":null,"supports_reasoning":true,"free":false}},` +
-		`{"id":"kimi-k3.1-pro","object":"model","created":1795573700,"owned_by":"unlid","unlid":{"pricing":{"input_usd_per_m":0.2675,"output_usd_per_m":2.675},"context_length":1048576,"max_output":65536,"supports_reasoning":false}},` +
+	rows := `{"id":"glm-5.3-flash-uncensored","object":"model","created":1787875200,"owned_by":"unlid","a_meta":{"max_output":null},"unlid":{"name":"GLM 5.3 Flash","pricing":{"input_usd_per_m":0.24,"output_usd_per_m":0.96,"cached_input_usd_per_m":0.084,"checked_at":"2026-09-10"},"context_length":262144,"max_output":null,"supports_reasoning":true,"free":false}},` +
+		`{"id":"kimi-k3.1-pro","object":"model","created":1795573700,"owned_by":"unlid","a_meta":{"max_output":null},"unlid":{"pricing":{"input_usd_per_m":0.2675,"output_usd_per_m":2.675},"context_length":1048576,"max_output":65536,"supports_reasoning":false}},` +
+		`{"id":"top-wins","created":1792000000,"context_length":500000,"a_meta":{"context_length":99999}},` +
 		`{"id":"quote-on-request","created":1790000000,"pricing":"ask","supports_reasoning":"sometimes"}`
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		io.WriteString(w, `{"data":[`+rows+`]}`)
@@ -181,14 +189,15 @@ func TestModelsOwnFacts(t *testing.T) {
 	}
 	want := []upstream.Model{
 		{
-			ID: "glm-5.3-flash-uncensored", ContextWindow: 262144, Released: time.Unix(1787875200, 0), Reasoning: new(true),
+			ID: "glm-5.3-flash-uncensored", ContextWindow: 262144, Released: time.Unix(1787875200, 0).UTC(), Reasoning: new(true),
 			Rates: &upstream.Rates{Input: 0.24, Output: 0.96, CacheRead: 0.084, CacheWrite: 0.24},
 		},
 		{
-			ID: "kimi-k3.1-pro", ContextWindow: 1048576, MaxOutputTokens: 65536, Released: time.Unix(1795573700, 0), Reasoning: new(false),
+			ID: "kimi-k3.1-pro", ContextWindow: 1048576, MaxOutputTokens: 65536, Released: time.Unix(1795573700, 0).UTC(), Reasoning: new(false),
 			Rates: &upstream.Rates{Input: 0.2675, Output: 2.675, CacheRead: 0.2675, CacheWrite: 0.2675},
 		},
-		{ID: "quote-on-request", Released: time.Unix(1790000000, 0)},
+		{ID: "top-wins", ContextWindow: 500000, Released: time.Unix(1792000000, 0).UTC()},
+		{ID: "quote-on-request", Released: time.Unix(1790000000, 0).UTC()},
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("got %+v\nwant %+v", got, want)
@@ -208,6 +217,7 @@ func TestModelsReleaseDates(t *testing.T) {
 		},
 		{"one constant in every row", `{"id":"a","created":1677610602},{"id":"b","created":1677610602}`, []string{"", ""}},
 		{"the time of the request", `{"id":"a","created":1795400000},{"id":"b","created":1795400001}`, []string{"", ""}},
+		{"single model keeps valid release date", `{"id":"only","created":1787875200}`, []string{"2026-08-28"}},
 		{
 			"values that are no time",
 			`{"id":"a","created":"soon","created_at":true},{"id":"b","created":1787875200},{"id":"c","created_at":1790000000}`,
@@ -236,5 +246,75 @@ func TestModelsReleaseDates(t *testing.T) {
 				t.Errorf("release dates = %q, want %q", got, tt.want)
 			}
 		})
+	}
+}
+
+func TestClassify403ReturnsWithoutAuthRejected(t *testing.T) {
+	s := newStatic(t, Config{Name: "local", BaseURL: "http://upstream.test", Auth: AuthBearer, APIKey: "k", Formats: []upstream.Format{upstream.Chat}})
+	now := time.Date(2026, 11, 22, 10, 0, 0, 0, time.UTC)
+	if got := s.Classify(http.StatusForbidden, http.Header{}, []byte(`policy refused`), now); got.Action != upstream.Return {
+		t.Errorf("403 classified as %v, want Return", got.Action)
+	}
+	if got := s.Classify(http.StatusUnauthorized, http.Header{}, []byte(`bad key`), now); got.Action != upstream.AuthRejected {
+		t.Errorf("401 classified as %v, want AuthRejected", got.Action)
+	}
+}
+
+func TestBaseURLVersionedPaths(t *testing.T) {
+	cases := []struct {
+		base       string
+		wantChat   string
+		wantModels string
+	}{
+		{"http://127.0.0.1:8080", "http://127.0.0.1:8080/v1/chat/completions", "http://127.0.0.1:8080/v1/models"},
+		{"http://upstream.test/base", "http://upstream.test/base/v1/chat/completions", "http://upstream.test/base/v1/models"},
+		{"http://upstream.test/vllm", "http://upstream.test/vllm/v1/chat/completions", "http://upstream.test/vllm/v1/models"},
+		{"http://127.0.0.1:11434/v1", "http://127.0.0.1:11434/v1/chat/completions", "http://127.0.0.1:11434/v1/models"},
+		{"https://openrouter.ai/api/v1/", "https://openrouter.ai/api/v1/chat/completions", "https://openrouter.ai/api/v1/models"},
+		{"https://generativelanguage.googleapis.com/v1beta/openai", "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions", "https://generativelanguage.googleapis.com/v1beta/openai/models"},
+		{"https://api.z.ai/api/paas/v4", "https://api.z.ai/api/paas/v4/chat/completions", "https://api.z.ai/api/paas/v4/models"},
+	}
+	for _, tc := range cases {
+		s := newStatic(t, Config{Name: "up", BaseURL: tc.base, Auth: AuthNone, Formats: []upstream.Format{upstream.Chat}})
+		req, err := s.Prepare(context.Background(), &upstream.Request{
+			Route: upstream.RouteChat, Path: "/v1/chat/completions", Body: []byte(`{"model":"up/m"}`), Model: "m",
+		}, &upstream.Account{})
+		if err != nil {
+			t.Fatalf("%s: %v", tc.base, err)
+		}
+		if req.URL.String() != tc.wantChat {
+			t.Errorf("%s chat = %s, want %s", tc.base, req.URL, tc.wantChat)
+		}
+		if got := s.endpointURL("/v1/models"); got != tc.wantModels {
+			t.Errorf("%s models = %s, want %s", tc.base, got, tc.wantModels)
+		}
+	}
+}
+
+func TestPrepareMessagesDefaultAnthropicVersionAndNilHeaders(t *testing.T) {
+	s := newStatic(t, Config{Name: "ant", BaseURL: "https://api.anthropic.com/v1", Auth: AuthAPIKey, APIKey: "sk-ant", Formats: []upstream.Format{upstream.Messages}})
+	req, err := s.Prepare(context.Background(), &upstream.Request{
+		Route: upstream.RouteMessages, Path: "/v1/messages", Body: []byte(`{"model":"ant/claude-x"}`), Model: "claude-x",
+	}, &upstream.Account{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if req.URL.String() != "https://api.anthropic.com/v1/messages" {
+		t.Errorf("url = %s", req.URL)
+	}
+	if req.Header.Get("Anthropic-Version") != upstream.AnthropicVersion || req.Header.Get("X-Api-Key") != "sk-ant" {
+		t.Errorf("headers = %v", req.Header)
+	}
+	// Client-supplied version is preserved.
+	req2, err := s.Prepare(context.Background(), &upstream.Request{
+		Route: upstream.RouteMessages, Path: "/v1/messages",
+		Header: http.Header{"Anthropic-Version": {"2026-01-01"}},
+		Body:   []byte(`{"model":"ant/claude-x"}`), Model: "claude-x",
+	}, &upstream.Account{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if req2.Header.Get("Anthropic-Version") != "2026-01-01" {
+		t.Errorf("client Anthropic-Version overwritten: %v", req2.Header)
 	}
 }

@@ -40,7 +40,14 @@ func (*Codex) Quota(h http.Header, now time.Time) *upstream.Quota {
 func headerLimits(h http.Header) []string {
 	var others []string
 	for name := range h {
-		family, ok := strings.CutSuffix(strings.ToLower(name), "-primary-used-percent")
+		lower := strings.ToLower(name)
+		var family string
+		var ok bool
+		for _, slot := range slots {
+			if family, ok = strings.CutSuffix(lower, "-"+slot+"-used-percent"); ok {
+				break
+			}
+		}
 		if !ok {
 			continue
 		}
@@ -59,13 +66,13 @@ func headerWindow(h http.Header, prefix, limit, slot string) (upstream.Window, b
 	}
 	minutes, _ := strconv.ParseInt(strings.TrimSpace(h.Get(prefix+"Window-Minutes")), 10, 64)
 	resetAt, err := strconv.ParseInt(strings.TrimSpace(h.Get(prefix+"Reset-At")), 10, 64)
-	hasReset := err == nil
+	hasReset := err == nil && resetAt > 0
 	if used == 0 && minutes == 0 && !hasReset {
 		return upstream.Window{}, false // the backend's placeholder for "no data"
 	}
 	w := upstream.Window{Name: windowName(limit, slot, minutes), Used: used / 100, Shared: limit == sharedLimit}
 	if hasReset {
-		w.ResetsAt = time.Unix(resetAt, 0)
+		w.ResetsAt = time.Unix(resetAt, 0).UTC()
 	}
 	return w, true
 }
@@ -100,8 +107,10 @@ func (c *Codex) FetchQuota(ctx context.Context, acct *upstream.Account) (*upstre
 }
 
 type usageRate struct {
-	Primary   *usageWindow `json:"primary_window"`
-	Secondary *usageWindow `json:"secondary_window"`
+	Allowed      *bool        `json:"allowed"`
+	LimitReached bool         `json:"limit_reached"`
+	Primary      *usageWindow `json:"primary_window"`
+	Secondary    *usageWindow `json:"secondary_window"`
 }
 
 type usageWindow struct {
@@ -115,9 +124,10 @@ func (r *usageRate) windows(limit string, now time.Time) []upstream.Window {
 	if r == nil {
 		return nil
 	}
+	rejected := (r.Allowed != nil && !*r.Allowed) || r.LimitReached
 	var ws []upstream.Window
 	for i, w := range []*usageWindow{r.Primary, r.Secondary} {
-		if w == nil {
+		if w == nil || math.IsNaN(w.UsedPercent) || math.IsInf(w.UsedPercent, 0) {
 			continue
 		}
 		var minutes int64
@@ -127,9 +137,9 @@ func (r *usageRate) windows(limit string, now time.Time) []upstream.Window {
 		var resetsAt time.Time
 		switch {
 		case w.ResetAt > 0:
-			resetsAt = time.Unix(w.ResetAt, 0)
+			resetsAt = time.Unix(w.ResetAt, 0).UTC()
 		case w.ResetAfterSeconds > 0:
-			resetsAt = now.Add(time.Duration(w.ResetAfterSeconds) * time.Second)
+			resetsAt = now.Add(time.Duration(w.ResetAfterSeconds) * time.Second).UTC()
 		}
 		ws = append(ws, upstream.Window{
 			Name:     windowName(limit, slots[i], minutes),
@@ -137,6 +147,36 @@ func (r *usageRate) windows(limit string, now time.Time) []upstream.Window {
 			ResetsAt: resetsAt,
 			Shared:   limit == sharedLimit,
 		})
+	}
+	if rejected {
+		if len(ws) == 0 {
+			ws = append(ws, upstream.Window{
+				Name:   windowName(limit, "primary", 0),
+				Used:   1,
+				Shared: limit == sharedLimit,
+				Status: "rejected",
+			})
+		} else {
+			marked := false
+			for i := range ws {
+				if ws[i].Used >= 1 {
+					ws[i].Status = "rejected"
+					marked = true
+				}
+			}
+			if !marked {
+				// Mark the tightest window rejected so Headroom() is false
+				// without falsely extending ExhaustedUntil to a barely-used
+				// longer window.
+				best := 0
+				for i := 1; i < len(ws); i++ {
+					if ws[i].Used > ws[best].Used {
+						best = i
+					}
+				}
+				ws[best].Status = "rejected"
+			}
+		}
 	}
 	return ws
 }

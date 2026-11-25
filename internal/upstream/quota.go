@@ -1,6 +1,10 @@
 package upstream
 
-import "time"
+import (
+	"math"
+	"strings"
+	"time"
+)
 
 type Quota struct {
 	Plan       string    `json:"plan,omitempty"`
@@ -23,12 +27,16 @@ type Window struct {
 	Status string `json:"status,omitempty"`
 }
 
+func (w Window) exhausted() bool {
+	return w.Used >= 1 || strings.EqualFold(w.Status, "rejected")
+}
+
 // ExhaustedUntil is the latest future reset among exhausted shared windows,
 // or zero.
 func (q *Quota) ExhaustedUntil(now time.Time) time.Time {
 	var until time.Time
 	for _, w := range q.Windows {
-		if w.Shared && w.Used >= 1 && w.ResetsAt.After(now) && w.ResetsAt.After(until) {
+		if w.Shared && w.exhausted() && w.ResetsAt.After(now) && w.ResetsAt.After(until) {
 			until = w.ResetsAt
 		}
 	}
@@ -43,7 +51,7 @@ func (q *Quota) Headroom() bool {
 		if !w.Shared {
 			continue
 		}
-		if w.Used < 0 || w.Used >= 1 {
+		if math.IsNaN(w.Used) || w.Used < 0 || w.exhausted() {
 			return false
 		}
 		seen = true

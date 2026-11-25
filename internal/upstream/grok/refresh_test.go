@@ -149,3 +149,45 @@ func TestRefreshNetworkError(t *testing.T) {
 		t.Errorf("err %v, want a transient error", err)
 	}
 }
+
+func TestRefreshCachesDiscovery(t *testing.T) {
+	access := testJWT(t, map[string]any{"sub": "acct-1", "exp": 1795370400})
+	discoveries := 0
+	failToken := false
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/.well-known/openid-configuration":
+			discoveries++
+			discovery(w, r)
+		case "/oauth2/token":
+			if failToken {
+				w.WriteHeader(http.StatusBadGateway)
+				return
+			}
+			fmt.Fprintf(w, `{"access_token":%q,"refresh_token":"rt_new","expires_in":3600}`, access)
+		}
+	}))
+	defer srv.Close()
+	g := newTest("", srv.URL)
+	if _, err := g.Refresh(context.Background(), oldCreds); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := g.Refresh(context.Background(), oldCreds); err != nil {
+		t.Fatal(err)
+	}
+	if discoveries != 1 {
+		t.Fatalf("discoveries = %d after two refreshes, want 1", discoveries)
+	}
+	// A 5xx invalidates the cached endpoint so the next refresh re-discovers it.
+	failToken = true
+	if _, err := g.Refresh(context.Background(), oldCreds); err == nil {
+		t.Fatal("expected 502 error")
+	}
+	failToken = false
+	if _, err := g.Refresh(context.Background(), oldCreds); err != nil {
+		t.Fatal(err)
+	}
+	if discoveries != 2 {
+		t.Fatalf("discoveries = %d after invalidation, want 2", discoveries)
+	}
+}

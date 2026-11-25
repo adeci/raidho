@@ -16,8 +16,9 @@ func (c *Codex) Prepare(ctx context.Context, r *upstream.Request, acct *upstream
 		return nil, fmt.Errorf("codex serves /v1/responses, not %s", r.Path)
 	}
 	body, err := upstream.EditJSON(r.Body, func(fields map[string]json.RawMessage) error {
-		// The backend requires store:false.
+		// The backend requires store:false and rejects max_output_tokens.
 		fields["store"] = json.RawMessage("false")
+		delete(fields, "max_output_tokens")
 		return nil
 	})
 	if err != nil {

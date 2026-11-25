@@ -19,6 +19,9 @@ func (c *Claude) Prepare(ctx context.Context, r *upstream.Request, acct *upstrea
 		return nil, err
 	}
 	req.Header = r.Header.Clone()
+	if req.Header == nil {
+		req.Header = make(http.Header)
+	}
 	req.Header.Set("Authorization", "Bearer "+acct.AccessToken)
 	addBeta(req.Header, oauthBeta)
 	if req.Header.Get("Anthropic-Version") == "" {
@@ -40,5 +43,10 @@ func addBeta(h http.Header, beta string) {
 		h.Set("Anthropic-Beta", beta)
 		return
 	}
-	vals[len(vals)-1] += "," + beta
+	last := len(vals) - 1
+	if strings.TrimSpace(vals[last]) == "" {
+		vals[last] = beta
+		return
+	}
+	vals[last] += "," + beta
 }

@@ -82,6 +82,8 @@ func TestPrepareBetaAndVersion(t *testing.T) {
 		{"listed with spaces", []string{"claude-code-20250219, oauth-2025-04-20"}, "2023-06-01", []string{"claude-code-20250219, oauth-2025-04-20"}, "2023-06-01"},
 		{"appended to the last of several lines", []string{"claude-code-20250219", "effort-2025-11-24"}, "2023-06-01", []string{"claude-code-20250219", "effort-2025-11-24,oauth-2025-04-20"}, "2023-06-01"},
 		{"a similar beta is not the OAuth beta", []string{"oauth-2025-04-20x"}, "", []string{"oauth-2025-04-20x,oauth-2025-04-20"}, "2023-06-01"},
+		{"empty beta header avoids leading comma", []string{""}, "", []string{"oauth-2025-04-20"}, "2023-06-01"},
+		{"whitespace beta header avoids leading comma", []string{"  "}, "", []string{"oauth-2025-04-20"}, "2023-06-01"},
 		{"client's version kept", []string{"oauth-2025-04-20"}, "2026-10-21", []string{"oauth-2025-04-20"}, "2026-10-21"},
 	}
 	for _, tt := range tests {

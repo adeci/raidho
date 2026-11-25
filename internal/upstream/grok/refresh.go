@@ -25,9 +25,13 @@ func (g *Grok) Refresh(ctx context.Context, cr upstream.Credentials) (upstream.C
 		"refresh_token": {cr.RefreshToken},
 	})
 	if err != nil {
+		g.invalidateTokenEndpoint()
 		return upstream.Credentials{}, fmt.Errorf("grok refresh: %w", err)
 	}
 	if status/100 != 2 {
+		if status == http.StatusNotFound || status == http.StatusMethodNotAllowed || status >= 500 {
+			g.invalidateTokenEndpoint()
+		}
 		return upstream.Credentials{}, g.refreshError(status, body)
 	}
 	var t tokenResponse
@@ -37,7 +41,7 @@ func (g *Grok) Refresh(ctx context.Context, cr upstream.Credentials) (upstream.C
 	if t.AccessToken == "" {
 		return upstream.Credentials{}, errors.New("grok refresh: token response without access_token")
 	}
-	c := parseClaims(t.AccessToken)
+	c := upstream.ParseJWTClaims[claims](t.AccessToken)
 	return upstream.Credentials{
 		AccessToken:  t.AccessToken,
 		RefreshToken: cmp.Or(t.RefreshToken, cr.RefreshToken),

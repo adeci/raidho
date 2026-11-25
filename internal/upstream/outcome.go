@@ -1,6 +1,7 @@
 package upstream
 
 import (
+	"math"
 	"net/http"
 	"strconv"
 	"strings"
@@ -72,21 +73,23 @@ func Classify(status int, h http.Header, body []byte, now time.Time) Outcome {
 	return Outcome{Action: Return}
 }
 
+const maxRetryAfter = 366 * 24 * time.Hour
+
 // RetryAfter reads delay seconds or an HTTP date. It reports false when the
-// header is absent, malformed or not in the future.
+// header is absent, malformed, not in the future, or more than 366 days out.
 func RetryAfter(h http.Header, now time.Time) (time.Time, bool) {
 	v := strings.TrimSpace(h.Get("Retry-After"))
 	if v == "" {
 		return time.Time{}, false
 	}
 	if secs, err := strconv.ParseFloat(v, 64); err == nil {
-		if secs <= 0 || secs > 366*24*3600 {
+		if math.IsNaN(secs) || math.IsInf(secs, 0) || secs <= 0 || secs > maxRetryAfter.Seconds() {
 			return time.Time{}, false
 		}
 		return now.Add(time.Duration(secs * float64(time.Second))), true
 	}
-	if t, err := http.ParseTime(v); err == nil && t.After(now) {
-		return t, true
+	if t, err := http.ParseTime(v); err == nil && t.After(now) && t.Sub(now) <= maxRetryAfter {
+		return t.UTC(), true
 	}
 	return time.Time{}, false
 }

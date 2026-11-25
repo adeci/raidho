@@ -83,8 +83,8 @@ func TestLogin(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if l.URL != srv.URL+"/codex/device" || l.UserCode != "KQ4M-7ZTX" {
-		t.Errorf("login %q %q", l.URL, l.UserCode)
+	if l.URL != srv.URL+"/codex/device" || l.UserCode != "KQ4M-7ZTX" || !l.ExpiresAt.Equal(testNow.Add(deviceCodeLifetime)) {
+		t.Errorf("login %q %q expires %v", l.URL, l.UserCode, l.ExpiresAt)
 	}
 	if strings.Contains(l.State, "KQ4M") {
 		t.Errorf("state carries the user code: %s", l.State)
@@ -154,8 +154,8 @@ func TestLoginStart(t *testing.T) {
 			if err := json.Unmarshal([]byte(l.State), &st); err != nil {
 				t.Fatal(err)
 			}
-			if l.UserCode != tc.code || st.DeviceAuthID != "d1" || st.Interval != tc.interval {
-				t.Errorf("code %q state %+v", l.UserCode, st)
+			if l.UserCode != tc.code || st.DeviceAuthID != "d1" || st.Interval != tc.interval || !l.ExpiresAt.Equal(testNow.Add(deviceCodeLifetime)) {
+				t.Errorf("code %q state %+v expires %v", l.UserCode, st, l.ExpiresAt)
 			}
 		})
 	}
@@ -206,11 +206,60 @@ func TestLoginFinishFails(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			srv := httptest.NewServer(tc.handler)
 			defer srv.Close()
-			_, err := newTest("", srv.URL).LoginFinish(context.Background(), login, "")
+			c := newTest("", srv.URL)
+			c.sleep = func(context.Context, time.Duration) error { return nil }
+			_, err := c.LoginFinish(context.Background(), login, "")
 			if err == nil || !strings.Contains(err.Error(), tc.err) {
 				t.Fatalf("err %v, want %q", err, tc.err)
 			}
 		})
+	}
+}
+
+func TestLoginFinishRetriesTransient(t *testing.T) {
+	access := testJWT(t, map[string]any{"exp": 1795352400})
+	id := testJWT(t, map[string]any{"email": "ada@example.com"})
+	attempts := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/accounts/deviceauth/token":
+			attempts++
+			switch attempts {
+			case 1:
+				w.WriteHeader(http.StatusBadGateway)
+			case 2:
+				w.WriteHeader(http.StatusTooManyRequests)
+			case 3:
+				w.WriteHeader(http.StatusBadRequest)
+				io.WriteString(w, `{"error":"slow_down"}`)
+			case 4:
+				if hj, ok := w.(http.Hijacker); ok {
+					conn, _, _ := hj.Hijack()
+					conn.Close()
+					return
+				}
+				w.WriteHeader(http.StatusServiceUnavailable)
+			default:
+				io.WriteString(w, `{"authorization_code":"ac_1","code_verifier":"v_1"}`)
+			}
+		case "/oauth/token":
+			fmt.Fprintf(w, `{"id_token":%q,"access_token":%q,"refresh_token":"rt_1"}`, id, access)
+		}
+	}))
+	defer srv.Close()
+	c := newTest("", srv.URL)
+	var sleeps []time.Duration
+	c.sleep = func(_ context.Context, d time.Duration) error {
+		sleeps = append(sleeps, d)
+		return nil
+	}
+	login := &upstream.Login{UserCode: "AB-CD", State: `{"device_auth_id":"d1","interval":1}`}
+	e, err := c.LoginFinish(context.Background(), login, "")
+	if err != nil {
+		t.Fatalf("transient blips aborted login: %v", err)
+	}
+	if attempts != 5 || len(sleeps) != 4 || e.RefreshToken != "rt_1" {
+		t.Errorf("attempts=%d sleeps=%v enrollment=%+v", attempts, sleeps, e)
 	}
 }
 

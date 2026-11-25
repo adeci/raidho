@@ -17,9 +17,23 @@ type chatUsage struct {
 	} `json:"completion_tokens_details"`
 }
 
+type chatDelta struct {
+	Content          string          `json:"content"`
+	Reasoning        string          `json:"reasoning"`
+	ReasoningContent string          `json:"reasoning_content"`
+	Refusal          string          `json:"refusal"`
+	ToolCalls        json.RawMessage `json:"tool_calls"`
+}
+
+func (d chatDelta) hasOutput() bool {
+	return d.Content != "" || d.Reasoning != "" || d.ReasoningContent != "" ||
+		d.Refusal != "" || isNonEmptyArray(d.ToolCalls)
+}
+
 type chatObject struct {
 	Choices []struct {
-		FinishReason string `json:"finish_reason"`
+		Delta        chatDelta `json:"delta"`
+		FinishReason string    `json:"finish_reason"`
 	} `json:"choices"`
 	Usage       json.RawMessage `json:"usage"`
 	ServiceTier string          `json:"service_tier"`
@@ -40,8 +54,11 @@ func (t *Tap) chatEvent(data []byte) {
 		return
 	}
 	t.chatObject(c)
-	if len(c.Choices) > 0 {
-		t.sawOutput = true
+	for _, ch := range c.Choices {
+		if ch.Delta.hasOutput() {
+			t.sawOutput = true
+			break
+		}
 	}
 }
 
@@ -67,6 +84,8 @@ func (t *Tap) chatObject(c chatObject) {
 	}
 	for _, ch := range c.Choices {
 		switch ch.FinishReason {
+		case "stop", "tool_calls":
+			t.sawFinish = true
 		case "length":
 			t.setTerminal(Incomplete, "length")
 		case "content_filter":

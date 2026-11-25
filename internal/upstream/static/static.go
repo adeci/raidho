@@ -46,7 +46,7 @@ func (c *Config) Validate() error {
 		return fmt.Errorf("upstream name %q is reserved", c.Name)
 	}
 	u, err := url.Parse(c.BaseURL)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.RawQuery != "" {
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.RawQuery != "" || u.Fragment != "" || strings.Contains(c.BaseURL, "#") {
 		return fmt.Errorf("base URL %q: want http(s)://host[:port][/path]", c.BaseURL)
 	}
 	c.BaseURL = strings.TrimRight(c.BaseURL, "/")
@@ -93,8 +93,37 @@ func (s *Static) Admit(*upstream.Request) error { return nil }
 
 func (s *Static) Quota(http.Header, time.Time) *upstream.Quota { return nil }
 
+// maxModelsBody caps the model list response read from a static upstream.
+const maxModelsBody = 16 << 20
+
+// Classify passes 403 through to the client: on a static upstream a 403 is
+// typically a content-policy, WAF, or per-model permission refusal, not an
+// invalid API key. Only 401 triggers AuthRejected.
 func (s *Static) Classify(status int, h http.Header, body []byte, now time.Time) upstream.Outcome {
+	if status == http.StatusForbidden {
+		return upstream.Outcome{Action: upstream.Return}
+	}
 	return upstream.Classify(status, h, body, now)
+}
+
+// endpointURL joins s.cfg.BaseURL with a canonical "/v1/..." path. If BaseURL's
+// path already carries a version segment (e.g. "/v1", "/api/v1",
+// "/v1beta/openai", "/api/paas/v4"), the leading "/v1" is dropped from path so
+// we neither double "/v1/v1/..." nor break non-/v1 versioned APIs.
+func (s *Static) endpointURL(path string) string {
+	if u, err := url.Parse(s.cfg.BaseURL); err == nil && hasVersionSegment(u.Path) {
+		path = strings.TrimPrefix(path, "/v1")
+	}
+	return s.cfg.BaseURL + path
+}
+
+func hasVersionSegment(p string) bool {
+	for seg := range strings.SplitSeq(p, "/") {
+		if len(seg) >= 2 && (seg[0] == 'v' || seg[0] == 'V') && seg[1] >= '0' && seg[1] <= '9' {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Static) Prepare(ctx context.Context, r *upstream.Request, _ *upstream.Account) (*http.Request, error) {
@@ -113,7 +142,7 @@ func (s *Static) Prepare(ctx context.Context, r *upstream.Request, _ *upstream.A
 	if err != nil {
 		return nil, err
 	}
-	target := s.cfg.BaseURL + r.Path
+	target := s.endpointURL(r.Path)
 	if r.Query != "" {
 		target += "?" + r.Query
 	}
@@ -122,7 +151,13 @@ func (s *Static) Prepare(ctx context.Context, r *upstream.Request, _ *upstream.A
 		return nil, err
 	}
 	req.Header = r.Header.Clone()
+	if req.Header == nil {
+		req.Header = make(http.Header)
+	}
 	s.authorize(req.Header)
+	if r.Route.Format() == upstream.Messages && req.Header.Get("Anthropic-Version") == "" {
+		req.Header.Set("Anthropic-Version", upstream.AnthropicVersion)
+	}
 	return req, nil
 }
 
@@ -157,10 +192,19 @@ func (s *Static) authorize(h http.Header) {
 func (s *Static) Models(ctx context.Context, _ *upstream.Account) ([]upstream.Model, error) {
 	var out []upstream.Model
 	after := ""
+	base := s.endpointURL("/v1/models")
+	isAnthropic := slices.Contains(s.cfg.Formats, upstream.Messages)
 	for range 50 {
-		target := s.cfg.BaseURL + "/v1/models"
+		target := base
+		q := url.Values{}
+		if isAnthropic {
+			q.Set("limit", "1000")
+		}
 		if after != "" {
-			target += "?after_id=" + url.QueryEscape(after)
+			q.Set("after_id", after)
+		}
+		if len(q) > 0 {
+			target += "?" + q.Encode()
 		}
 		page, err := s.modelsPage(ctx, target)
 		if err != nil {
@@ -187,12 +231,15 @@ func (s *Static) Models(ctx context.Context, _ *upstream.Account) ([]upstream.Mo
 		after = page.LastID
 	}
 	// Many servers put one constant, or the time of the request, in every
-	// row: the times are release dates only when they span more than a day.
+	// row: when multiple rows carry timestamps that all fall within a day,
+	// treat them as synthetic rather than release dates.
 	var first, last time.Time
+	dated := 0
 	for _, m := range out {
 		if m.Released.IsZero() {
 			continue
 		}
+		dated++
 		if first.IsZero() || m.Released.Before(first) {
 			first = m.Released
 		}
@@ -200,7 +247,7 @@ func (s *Static) Models(ctx context.Context, _ *upstream.Account) ([]upstream.Mo
 			last = m.Released
 		}
 	}
-	if last.Sub(first) <= 24*time.Hour {
+	if dated > 1 && last.Sub(first) <= 24*time.Hour {
 		for i := range out {
 			out[i].Released = time.Time{}
 		}
@@ -214,12 +261,12 @@ func creation(values ...json.RawMessage) time.Time {
 	for _, v := range values {
 		var secs float64
 		if json.Unmarshal(v, &secs) == nil && secs > 0 {
-			return time.Unix(int64(secs), 0)
+			return time.Unix(int64(secs), 0).UTC()
 		}
 		var s string
 		if json.Unmarshal(v, &s) == nil {
 			if t, err := time.Parse(time.RFC3339, s); err == nil {
-				return t
+				return t.UTC()
 			}
 		}
 	}
@@ -234,9 +281,14 @@ type modelsPage struct {
 
 // row is one model as its server lists it. Servers name the same facts
 // differently, and some put them in an object of the row, as unlid does in
-// "unlid": inner holds the fields of those objects.
+// "unlid": inner holds non-null fields from those objects without overriding
+// top-level keys.
 type row struct {
 	top, inner map[string]json.RawMessage
+}
+
+func isJSONNull(v json.RawMessage) bool {
+	return len(v) == 0 || bytes.Equal(bytes.TrimSpace(v), []byte("null"))
 }
 
 func (r *row) UnmarshalJSON(b []byte) error {
@@ -245,11 +297,18 @@ func (r *row) UnmarshalJSON(b []byte) error {
 	}
 	r.inner = map[string]json.RawMessage{}
 	for _, key := range slices.Sorted(maps.Keys(r.top)) {
+		if key == "pricing" {
+			continue
+		}
 		var object map[string]json.RawMessage
 		if json.Unmarshal(r.top[key], &object) != nil {
 			continue
 		}
-		for name, v := range object {
+		for _, name := range slices.Sorted(maps.Keys(object)) {
+			v := object[name]
+			if isJSONNull(v) {
+				continue
+			}
 			if _, taken := r.inner[name]; !taken {
 				r.inner[name] = v
 			}
@@ -259,7 +318,7 @@ func (r *row) UnmarshalJSON(b []byte) error {
 }
 
 func (r *row) find(name string) json.RawMessage {
-	if v, ok := r.top[name]; ok {
+	if v, ok := r.top[name]; ok && !isJSONNull(v) {
 		return v
 	}
 	return r.inner[name]
@@ -310,24 +369,18 @@ func (r *row) rates() *upstream.Rates {
 }
 
 func (s *Static) modelsPage(ctx context.Context, target string) (modelsPage, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
-	if err != nil {
-		return modelsPage{}, err
+	h := http.Header{
+		"Accept": {"application/json"},
+		// Anthropic rejects a model list call without anthropic-version.
+		"Anthropic-Version": {upstream.AnthropicVersion},
 	}
-	req.Header.Set("Accept", "application/json")
-	// Anthropic rejects a model list call without anthropic-version.
-	req.Header.Set("Anthropic-Version", upstream.AnthropicVersion)
-	s.authorize(req.Header)
-	resp, err := s.client.Do(req)
+	s.authorize(h)
+	body, err := upstream.Get(ctx, s.client, target, h, maxModelsBody)
 	if err != nil {
 		return modelsPage{}, fmt.Errorf("list models of %s: %w", s.cfg.Name, err)
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return modelsPage{}, fmt.Errorf("list models of %s: status %d", s.cfg.Name, resp.StatusCode)
-	}
 	var page modelsPage
-	if err := json.NewDecoder(resp.Body).Decode(&page); err != nil {
+	if err := json.Unmarshal(body, &page); err != nil {
 		return modelsPage{}, fmt.Errorf("list models of %s: %w", s.cfg.Name, err)
 	}
 	return page, nil

@@ -6,7 +6,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
-	"slices"
 	"testing"
 
 	"github.com/adeci/raidho/internal/upstream"
@@ -41,8 +40,8 @@ func TestModels(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Every row here reasons and takes images; the picker hides four.
-	yes := new(true)
+	// Every row except gpt-7-preview reasons and takes images; the picker hides four.
+	yes, no := new(true), new(false)
 	row := func(id, name string, window int64, hidden bool) upstream.Model {
 		return upstream.Model{ID: id, DisplayName: name, ContextWindow: window, Hidden: hidden, Reasoning: yes, Images: yes}
 	}
@@ -56,20 +55,19 @@ func TestModels(t *testing.T) {
 		row("gpt-5.5", "GPT-5.5", 272000, false),
 		row("gpt-5.4", "GPT-5.4", 272000, true),
 		row("codex-auto-review", "Codex Auto Review", 272000, true),
+		{ID: "gpt-7-preview", DisplayName: "GPT-7-Preview", ContextWindow: 400000, Reasoning: no, Images: no},
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("got %+v\nwant %+v", got, want)
 	}
 }
 
-func TestModelsClientVersion(t *testing.T) {
+func TestModelsKeepsNewerClientVersions(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		io.WriteString(w, `{"models":[
 			{"slug":"array-form","display_name":"Array","minimal_client_version":[0,99,0],"context_window":200000},
-			{"slug":"same-release","display_name":"Same","minimal_client_version":"0.171.0","context_window":200000},
-			{"slug":"prerelease","display_name":"Pre","minimal_client_version":"0.171.0-alpha.3","context_window":200000},
 			{"slug":"next-patch","display_name":"Next","minimal_client_version":"0.171.1","context_window":200000},
-			{"slug":"next-array","display_name":"Next","minimal_client_version":[0,172],"context_window":200000},
+			{"slug":"next-array","display_name":"NextArr","minimal_client_version":[0,172],"context_window":200000},
 			{"slug":"no-version","minimal_client_version":null,"max_context_window":400000},
 			{"slug":"","display_name":"No slug"}
 		]}`)
@@ -81,11 +79,11 @@ func TestModelsClientVersion(t *testing.T) {
 	}
 	want := []upstream.Model{
 		{ID: "array-form", DisplayName: "Array", ContextWindow: 200000},
-		{ID: "same-release", DisplayName: "Same", ContextWindow: 200000},
-		{ID: "prerelease", DisplayName: "Pre", ContextWindow: 200000},
+		{ID: "next-patch", DisplayName: "Next", ContextWindow: 200000},
+		{ID: "next-array", DisplayName: "NextArr", ContextWindow: 200000},
 		{ID: "no-version", DisplayName: "no-version", ContextWindow: 400000},
 	}
-	if !slices.Equal(got, want) {
+	if !reflect.DeepEqual(got, want) {
 		t.Errorf("got %+v\nwant %+v", got, want)
 	}
 }
@@ -96,7 +94,7 @@ func TestModelsFails(t *testing.T) {
 		body   string
 	}{
 		{http.StatusUnauthorized, `{"detail":"Could not parse your authentication token. Please try signing in again."}`},
-		{http.StatusOK, `{"models":[{"slug":"x","minimal_client_version":{"major":1}}]}`},
+		{http.StatusOK, `{"models":"not-a-list"}`},
 	} {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(tc.status)

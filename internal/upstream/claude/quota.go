@@ -5,6 +5,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
+	"math"
 	"net/http"
 	"slices"
 	"strconv"
@@ -52,7 +54,9 @@ func windows(h http.Header) map[string]*window {
 				w.status = strings.ToLower(v)
 			case "-utilization":
 				used, err := strconv.ParseFloat(v, 64)
-				w.used, w.hasUsed = used, err == nil
+				if err == nil && !math.IsNaN(used) && !math.IsInf(used, 0) {
+					w.used, w.hasUsed = used, true
+				}
 			case "-reset":
 				w.reset = unixTime(v)
 			case "-disabled-reason":
@@ -98,8 +102,11 @@ func (*Claude) Quota(h http.Header, now time.Time) *upstream.Quota {
 	}
 	q := &upstream.Quota{Windows: []upstream.Window{}, ObservedAt: now, Notes: map[string]string{}}
 	for name, w := range windows(h) {
+		if w.disabled {
+			continue
+		}
 		used, ok := w.used, w.hasUsed
-		if !ok && w.status == "rejected" && !w.disabled {
+		if !ok && w.status == "rejected" {
 			used, ok = 1, true
 		}
 		if !ok {
@@ -148,6 +155,21 @@ func (c *Claude) FetchQuota(ctx context.Context, acct *upstream.Account) (*upstr
 	return q, nil
 }
 
+func parseResetTime(s *string) time.Time {
+	if s == nil {
+		return time.Time{}
+	}
+	v := strings.TrimSpace(*s)
+	if v == "" {
+		return time.Time{}
+	}
+	t, err := time.Parse(time.RFC3339Nano, v)
+	if err != nil {
+		return time.Time{}
+	}
+	return t.UTC()
+}
+
 func parseUsage(body []byte, now time.Time) (*upstream.Quota, error) {
 	var top map[string]json.RawMessage
 	if err := json.Unmarshal(body, &top); err != nil {
@@ -156,26 +178,27 @@ func parseUsage(body []byte, now time.Time) (*upstream.Quota, error) {
 	q := &upstream.Quota{Windows: []upstream.Window{}, ObservedAt: now}
 	seen := map[string]bool{}
 	add := func(name string, percent float64, reset time.Time) {
-		if seen[name] {
+		if seen[name] || math.IsNaN(percent) || math.IsInf(percent, 0) {
 			return
 		}
 		seen[name] = true
 		q.Windows = append(q.Windows, upstream.Window{Name: name, Used: percent / 100, ResetsAt: reset, Shared: sharedWindow(name)})
 	}
-	for key, raw := range top {
+	for _, key := range slices.Sorted(maps.Keys(top)) {
 		var w struct {
-			Utilization *float64  `json:"utilization"`
-			ResetsAt    time.Time `json:"resets_at"`
+			Utilization *float64 `json:"utilization"`
+			ResetsAt    *string  `json:"resets_at"`
 		}
-		if json.Unmarshal(raw, &w) == nil && w.Utilization != nil {
-			add(cmp.Or(windowNames[key], key), *w.Utilization, w.ResetsAt)
+		if json.Unmarshal(top[key], &w) == nil && w.Utilization != nil {
+			add(cmp.Or(windowNames[key], key), *w.Utilization, parseResetTime(w.ResetsAt))
 		}
 	}
 	var listed struct {
 		Limits []struct {
-			Group    string    `json:"group"`
-			Percent  *float64  `json:"percent"`
-			ResetsAt time.Time `json:"resets_at"`
+			Kind     string   `json:"kind"`
+			Group    string   `json:"group"`
+			Percent  *float64 `json:"percent"`
+			ResetsAt *string  `json:"resets_at"`
 			Scope    *struct {
 				Model struct {
 					DisplayName string `json:"display_name"`
@@ -185,8 +208,21 @@ func parseUsage(body []byte, now time.Time) (*upstream.Quota, error) {
 	}
 	if json.Unmarshal(body, &listed) == nil {
 		for _, l := range listed.Limits {
-			if l.Group == "weekly" && l.Percent != nil && l.Scope != nil && l.Scope.Model.DisplayName != "" {
-				add("seven_day_"+strings.ToLower(l.Scope.Model.DisplayName), *l.Percent, l.ResetsAt)
+			if l.Percent == nil {
+				continue
+			}
+			reset := parseResetTime(l.ResetsAt)
+			if l.Scope == nil {
+				switch {
+				case l.Kind == "session" || l.Group == "session":
+					add("5h", *l.Percent, reset)
+				case l.Kind == "weekly_all" || l.Group == "weekly":
+					add("7d", *l.Percent, reset)
+				}
+				continue
+			}
+			if l.Group == "weekly" && l.Scope.Model.DisplayName != "" {
+				add("seven_day_"+strings.ToLower(l.Scope.Model.DisplayName), *l.Percent, reset)
 			}
 		}
 	}

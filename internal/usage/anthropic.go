@@ -1,37 +1,43 @@
 package usage
 
 import (
-	"bytes"
 	"cmp"
 	"encoding/json"
 )
 
+type anthropicCacheCreation struct {
+	Ephemeral5m *int64 `json:"ephemeral_5m_input_tokens"`
+	Ephemeral1h *int64 `json:"ephemeral_1h_input_tokens"`
+}
+
+type anthropicOutputDetails struct {
+	ThinkingTokens *int64 `json:"thinking_tokens"`
+}
+
 type anthropicUsage struct {
-	InputTokens              *int64 `json:"input_tokens"`
-	CacheCreationInputTokens *int64 `json:"cache_creation_input_tokens"`
-	CacheReadInputTokens     *int64 `json:"cache_read_input_tokens"`
-	CacheCreation            *struct {
-		Ephemeral5m *int64 `json:"ephemeral_5m_input_tokens"`
-		Ephemeral1h *int64 `json:"ephemeral_1h_input_tokens"`
-	} `json:"cache_creation"`
-	OutputTokens        *int64 `json:"output_tokens"`
-	OutputTokensDetails *struct {
-		ThinkingTokens *int64 `json:"thinking_tokens"`
-	} `json:"output_tokens_details"`
-	ServiceTier string `json:"service_tier"`
-	Speed       string `json:"speed"`
+	InputTokens              *int64                  `json:"input_tokens"`
+	CacheCreationInputTokens *int64                  `json:"cache_creation_input_tokens"`
+	CacheReadInputTokens     *int64                  `json:"cache_read_input_tokens"`
+	CacheCreation            *anthropicCacheCreation `json:"cache_creation"`
+	OutputTokens             *int64                  `json:"output_tokens"`
+	OutputTokensDetails      *anthropicOutputDetails `json:"output_tokens_details"`
+	ServiceTier              string                  `json:"service_tier"`
+	Speed                    string                  `json:"speed"`
 }
 
 func (t *Tap) anthropicEvent(name string, data []byte) {
 	var ev struct {
 		Type    string `json:"type"`
 		Message struct {
-			Usage json.RawMessage `json:"usage"`
+			Usage *anthropicUsage `json:"usage"`
 		} `json:"message"`
+		ContentBlock struct {
+			Type string `json:"type"`
+		} `json:"content_block"`
 		Delta struct {
 			StopReason string `json:"stop_reason"`
 		} `json:"delta"`
-		Usage json.RawMessage `json:"usage"`
+		Usage *anthropicUsage `json:"usage"`
 		Error json.RawMessage `json:"error"`
 	}
 	if json.Unmarshal(data, &ev) != nil || ev.Type == "" {
@@ -39,19 +45,21 @@ func (t *Tap) anthropicEvent(name string, data []byte) {
 	}
 	switch ev.Type {
 	case "message_start":
-		if isObject(ev.Message.Usage) {
-			t.start = ev.Message.Usage
-		}
+		t.applyAnthropicUsage(ev.Message.Usage)
 	case "message_delta":
-		// message_delta usage is cumulative: the last one wins.
-		if isObject(ev.Usage) {
-			t.delta = ev.Usage
-		}
+		// message_delta usage is cumulative: overlay non-nil fields so earlier
+		// delta fields are preserved across multiple message_delta events.
+		t.applyAnthropicUsage(ev.Usage)
 		t.anthropicStop(ev.Delta.StopReason)
 	case "message_stop":
 		t.setTerminal(Completed, "")
 	case "error":
 		t.setTerminal(Failed, cmp.Or(objectCode(ev.Error), "error"))
+	case "content_block_start":
+		// A zero-arg tool_use block may emit no content_block_delta events.
+		if ev.ContentBlock.Type == "tool_use" || ev.ContentBlock.Type == "server_tool_use" {
+			t.sawOutput = true
+		}
 	case "content_block_delta":
 		t.sawOutput = true
 	}
@@ -72,7 +80,7 @@ func (t *Tap) anthropicStop(reason string) {
 func (t *Tap) anthropicBody(body []byte) {
 	var msg struct {
 		Type       string          `json:"type"`
-		Usage      json.RawMessage `json:"usage"`
+		Usage      *anthropicUsage `json:"usage"`
 		StopReason string          `json:"stop_reason"`
 		Error      json.RawMessage `json:"error"`
 	}
@@ -83,42 +91,57 @@ func (t *Tap) anthropicBody(body []byte) {
 		t.setTerminal(Failed, cmp.Or(objectCode(msg.Error), "error"))
 		return
 	}
-	if isObject(msg.Usage) {
-		t.start = msg.Usage
-	}
+	t.applyAnthropicUsage(msg.Usage)
 	t.anthropicStop(msg.StopReason)
 	t.setTerminal(Completed, "")
 }
 
-// overlay lays every field the last message_delta reports over the
-// message_start usage. Nothing is summed.
-func overlay(start, delta json.RawMessage) json.RawMessage {
-	if delta == nil {
-		return start
+func (t *Tap) applyAnthropicUsage(over *anthropicUsage) {
+	if over == nil {
+		return
 	}
-	fields := map[string]json.RawMessage{}
-	if start != nil && json.Unmarshal(start, &fields) != nil {
-		fields = map[string]json.RawMessage{}
+	if t.anthro == nil {
+		t.anthro = new(anthropicUsage)
 	}
-	var over map[string]json.RawMessage
-	if json.Unmarshal(delta, &over) != nil {
-		return start
-	}
-	for k, v := range over {
-		if !bytes.Equal(bytes.TrimSpace(v), []byte("null")) {
-			fields[k] = v
-		}
-	}
-	merged, err := json.Marshal(fields)
-	if err != nil {
-		return start
-	}
-	return merged
+	t.anthro.overlay(*over)
 }
 
-func anthropicTokens(raw json.RawMessage) Tokens {
-	var u anthropicUsage
-	if raw == nil || json.Unmarshal(raw, &u) != nil {
+// overlay lays every reported non-nil field over u. Nothing is summed.
+func (u *anthropicUsage) overlay(over anthropicUsage) {
+	if over.InputTokens != nil {
+		u.InputTokens = over.InputTokens
+	}
+	if over.CacheReadInputTokens != nil {
+		u.CacheReadInputTokens = over.CacheReadInputTokens
+	}
+	if over.CacheCreation != nil && (over.CacheCreation.Ephemeral5m != nil || over.CacheCreation.Ephemeral1h != nil) {
+		u.CacheCreation = over.CacheCreation
+	} else if over.CacheCreationInputTokens != nil && u.CacheCreation != nil {
+		// Drop a stale cache_creation breakdown when a later update changes
+		// cache_creation_input_tokens without resending the breakdown.
+		if Val(u.CacheCreation.Ephemeral5m)+Val(u.CacheCreation.Ephemeral1h) != *over.CacheCreationInputTokens {
+			u.CacheCreation = nil
+		}
+	}
+	if over.CacheCreationInputTokens != nil {
+		u.CacheCreationInputTokens = over.CacheCreationInputTokens
+	}
+	if over.OutputTokens != nil {
+		u.OutputTokens = over.OutputTokens
+	}
+	if over.OutputTokensDetails != nil && over.OutputTokensDetails.ThinkingTokens != nil {
+		u.OutputTokensDetails = over.OutputTokensDetails
+	}
+	if over.ServiceTier != "" {
+		u.ServiceTier = over.ServiceTier
+	}
+	if over.Speed != "" {
+		u.Speed = over.Speed
+	}
+}
+
+func anthropicTokens(u *anthropicUsage) Tokens {
+	if u == nil {
 		return Tokens{}
 	}
 	t := Tokens{
@@ -126,7 +149,7 @@ func anthropicTokens(raw json.RawMessage) Tokens {
 		CacheRead: count(u.CacheReadInputTokens),
 		Output:    count(u.OutputTokens),
 	}
-	if c := u.CacheCreation; c != nil && (c.Ephemeral5m != nil || c.Ephemeral1h != nil) {
+	if c := u.CacheCreation; c != nil && (count(c.Ephemeral5m) != nil || count(c.Ephemeral1h) != nil) {
 		t.CacheWrite, t.CacheWriteLong = count(c.Ephemeral5m), count(c.Ephemeral1h)
 	} else {
 		t.CacheWrite = count(u.CacheCreationInputTokens)
@@ -137,9 +160,8 @@ func anthropicTokens(raw json.RawMessage) Tokens {
 	return t
 }
 
-func anthropicTier(raw json.RawMessage) string {
-	var u anthropicUsage
-	if raw == nil || json.Unmarshal(raw, &u) != nil {
+func anthropicTier(u *anthropicUsage) string {
+	if u == nil {
 		return ""
 	}
 	if u.Speed != "" && u.Speed != "standard" {

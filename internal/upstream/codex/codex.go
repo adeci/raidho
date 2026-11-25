@@ -5,6 +5,7 @@ import (
 	"context"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/adeci/raidho/internal/upstream"
 )
@@ -23,6 +24,8 @@ type Codex struct {
 	env     upstream.Env
 	apiURL  string
 	authURL string
+
+	sleep func(context.Context, time.Duration) error // test hook; nil uses a real timer
 }
 
 var _ upstream.OAuth = (*Codex)(nil)

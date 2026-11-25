@@ -40,7 +40,7 @@ func (*Codex) Classify(status int, h http.Header, body []byte, now time.Time) up
 func usageLimit(e apiError, h http.Header, now time.Time) upstream.Outcome {
 	var until time.Time
 	if e.resetsAt > 0 {
-		until = time.Unix(int64(e.resetsAt), 0)
+		until = time.Unix(int64(e.resetsAt), 0).UTC()
 	}
 	if after, ok := upstream.RetryAfter(h, now); ok && after.After(until) {
 		until = after

@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"regexp"
+	"sync"
 	"testing"
 	"time"
 
@@ -166,6 +167,8 @@ func TestAllows(t *testing.T) {
 	}{
 		{"claude", "claude-opus-5-5", true},
 		{"claude", "Claude-Opus-5", true},
+		{"Claude", "Claude-Opus-5", true},
+		{"UNLID", "glm-5.3-uncensored", true},
 		{"claude", "claude-sonnet-5-5", false},
 		{"unlid", "glm-5.3-uncensored", true},
 		{"unlid", "glm-5.3-abliterated", false},
@@ -205,5 +208,57 @@ func TestSetAllow(t *testing.T) {
 	}
 	if err := k.SetAllow(ctx, "nobody", nil); err == nil {
 		t.Error("SetAllow on an unknown key succeeded")
+	}
+}
+
+func TestConcurrentMutationsNeverResurrectRevokedKey(t *testing.T) {
+	ctx := context.Background()
+	k, _ := newKeys(t)
+	victim, _, err := k.Create(ctx, "victim", 4, []string{"claude"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, _, err := k.Create(ctx, "other", 4, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var wg sync.WaitGroup
+	// Hammer mutations on another key while revoking victim and looking up both.
+	wg.Go(func() {
+		for i := range 25 {
+			_ = k.SetCap(ctx, "other", 4+(i%5))
+			_ = k.SetAllow(ctx, "other", []string{"claude"})
+			name := fmt.Sprintf("tmp-%d", i)
+			if _, _, err := k.Create(ctx, name, 2, nil); err == nil {
+				_ = k.Revoke(ctx, name)
+			}
+		}
+	})
+	wg.Go(func() {
+		if err := k.Revoke(ctx, "victim"); err != nil {
+			t.Errorf("revoke victim: %v", err)
+		}
+	})
+	wg.Wait()
+
+	if _, ok := k.lookup(victim); ok {
+		t.Fatal("revoked victim key resurrected in cache")
+	}
+	if _, ok := k.lookup(other); !ok {
+		t.Fatal("active other key missing from cache")
+	}
+
+	// Reusing the revoked key's name must only authenticate the new secret.
+	replacement, _, err := k.Create(ctx, "victim", 2, []string{"codex"})
+	if err != nil {
+		t.Fatalf("recreate victim: %v", err)
+	}
+	if _, ok := k.lookup(victim); ok {
+		t.Fatal("old victim secret accepted after name reuse")
+	}
+	got, ok := k.lookup(replacement)
+	if !ok || !got.Allows("codex", "gpt-5") || got.Allows("claude", "claude-x") {
+		t.Fatalf("replacement key = %+v, ok=%v", got, ok)
 	}
 }

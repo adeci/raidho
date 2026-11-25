@@ -96,7 +96,7 @@ func (c *Claude) credentials(t tokenResponse, prev upstream.Credentials) upstrea
 	return upstream.Credentials{
 		AccessToken:  t.AccessToken,
 		RefreshToken: cmp.Or(t.RefreshToken, prev.RefreshToken),
-		ExpiresAt:    c.env.Now().Add(lifetime),
+		ExpiresAt:    c.env.Now().Add(lifetime).UTC(),
 		AccountID:    cmp.Or(t.Account.UUID, prev.AccountID),
 	}
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
@@ -20,25 +21,34 @@ import (
 // `claude auth login --claudeai` on 2026-11-22, cut before the challenge.
 const recordedAuthorizeURL = "https://claude.com/cai/oauth/authorize?code=true&client_id=9d1c250a-e61b-44d9-88ed-5944d1962f5e&response_type=code&redirect_uri=https%3A%2F%2Fplatform.claude.com%2Foauth%2Fcode%2Fcallback&scope=org%3Acreate_api_key+user%3Aprofile+user%3Ainference+user%3Asessions%3Aclaude_code+user%3Amcp_servers+user%3Afile_upload+user%3Aplugins+user%3Aprivacy_consents%3Awrite&code_challenge="
 
+func decodeState(t *testing.T, l *upstream.Login) loginState {
+	t.Helper()
+	var st loginState
+	if err := json.Unmarshal([]byte(l.State), &st); err != nil {
+		t.Fatalf("decode login state: %v", err)
+	}
+	return st
+}
+
 func TestLoginStart(t *testing.T) {
 	c := newFixture("", "")
 	l, err := c.LoginStart(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
-	p := c.pending[l.State]
-	if len(p.verifier) != 43 || len(l.State) != 43 || p.verifier == l.State {
-		t.Fatalf("verifier %q, state %q: want two distinct 43-character values", p.verifier, l.State)
+	st := decodeState(t, l)
+	if len(st.Verifier) != 43 || len(st.State) != 43 || st.Verifier == st.State {
+		t.Fatalf("verifier %q, state %q: want two distinct 43-character values", st.Verifier, st.State)
 	}
-	sum := sha256.Sum256([]byte(p.verifier))
-	want := recordedAuthorizeURL + base64.RawURLEncoding.EncodeToString(sum[:]) + "&code_challenge_method=S256&state=" + l.State
+	sum := sha256.Sum256([]byte(st.Verifier))
+	want := recordedAuthorizeURL + base64.RawURLEncoding.EncodeToString(sum[:]) + "&code_challenge_method=S256&state=" + st.State
 	if l.URL != want {
 		t.Errorf("authorize URL\n got %s\nwant %s", l.URL, want)
 	}
-	if l.UserCode != "" || !p.expires.Equal(t0.Add(15*time.Minute)) {
-		t.Errorf("user code %q, expires %v", l.UserCode, p.expires)
+	if l.UserCode != "" || !l.ExpiresAt.Equal(t0.Add(15*time.Minute)) || !st.Expires.Equal(t0.Add(15*time.Minute)) {
+		t.Errorf("user code %q, expires %v / %v", l.UserCode, l.ExpiresAt, st.Expires)
 	}
-	if strings.Contains(l.URL, p.verifier) {
+	if strings.Contains(l.URL, st.Verifier) {
 		t.Error("the verifier leaked into the URL")
 	}
 }
@@ -93,22 +103,19 @@ func TestLoginFinish(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	verifier := c.pending[l.State].verifier
-	e, err := c.LoginFinish(context.Background(), l, "  the-code#"+l.State+"\n")
+	st := decodeState(t, l)
+	e, err := c.LoginFinish(context.Background(), l, "  the-code#"+st.State+"\n")
 	if err != nil {
 		t.Fatal(err)
 	}
 	// Key order of Claude Code 2.1.325's exchange, recorded 2026-11-22.
-	want := `{"grant_type":"authorization_code","code":"the-code","redirect_uri":"https://platform.claude.com/oauth/code/callback","client_id":"9d1c250a-e61b-44d9-88ed-5944d1962f5e","code_verifier":"` + verifier + `","state":"` + l.State + `"}`
+	want := `{"grant_type":"authorization_code","code":"the-code","redirect_uri":"https://platform.claude.com/oauth/code/callback","client_id":"9d1c250a-e61b-44d9-88ed-5944d1962f5e","code_verifier":"` + st.Verifier + `","state":"` + st.State + `"}`
 	if len(srv.exchanges) != 1 || srv.exchanges[0] != want {
 		t.Errorf("exchange body\n got %q\nwant %q", srv.exchanges, want)
 	}
 	wantCreds := upstream.Credentials{AccessToken: "sk-ant-oat01-new", RefreshToken: "sk-ant-ort01-new", ExpiresAt: t0.Add(8 * time.Hour), AccountID: "acct-uuid"}
 	if e.Credentials != wantCreds || e.Label != "ada@example.com" || e.Plan != "max" {
 		t.Errorf("enrollment %+v", e)
-	}
-	if _, err := c.LoginFinish(context.Background(), l, "the-code#"+l.State); err == nil || len(srv.exchanges) != 1 {
-		t.Errorf("a finished login was usable again: %v", err)
 	}
 }
 
@@ -121,7 +128,8 @@ func TestLoginFinishPasteForms(t *testing.T) {
 		srv := newLoginServer(t)
 		c := newFixture(srv.URL, srv.URL)
 		l, _ := c.LoginStart(context.Background())
-		if _, err := c.LoginFinish(context.Background(), l, strings.ReplaceAll(paste, "STATE", url.QueryEscape(l.State))); err != nil {
+		st := decodeState(t, l)
+		if _, err := c.LoginFinish(context.Background(), l, strings.ReplaceAll(paste, "STATE", url.QueryEscape(st.State))); err != nil {
 			t.Errorf("%s: %v", paste, err)
 			continue
 		}
@@ -153,10 +161,11 @@ func TestLoginFinishRefusals(t *testing.T) {
 			srv := newLoginServer(t)
 			c := newFixture(srv.URL, srv.URL)
 			l, _ := c.LoginStart(context.Background())
+			st := decodeState(t, l)
 			if tt.setup != nil {
 				tt.setup(c, srv)
 			}
-			if _, err := c.LoginFinish(context.Background(), l, tt.paste(l.State)); err == nil {
+			if _, err := c.LoginFinish(context.Background(), l, tt.paste(st.State)); err == nil {
 				t.Fatal("login finished")
 			}
 			if len(srv.exchanges) != tt.calls {
@@ -164,20 +173,24 @@ func TestLoginFinishRefusals(t *testing.T) {
 			}
 		})
 	}
+	if _, err := newFixture("", "").LoginFinish(context.Background(), &upstream.Login{State: "not-json"}, "the-code#s"); err == nil {
+		t.Fatal("accepted malformed login state")
+	}
 }
 
-// A refused code leaves the login pending: the admin can paste again.
+// A refused code leaves the login state usable: the admin can paste again.
 func TestLoginFinishRetryAfterRefusal(t *testing.T) {
 	srv := newLoginServer(t)
 	c := newFixture(srv.URL, srv.URL)
 	l, _ := c.LoginStart(context.Background())
+	st := decodeState(t, l)
 	srv.tokenStatus, srv.tokenBody = http.StatusBadRequest, `{"error":"invalid_grant"}`
-	_, err := c.LoginFinish(context.Background(), l, "typo#"+l.State)
+	_, err := c.LoginFinish(context.Background(), l, "typo#"+st.State)
 	if _, ok := errors.AsType[*upstream.OAuthError](err); !ok {
 		t.Fatalf("err %v, want an OAuth error", err)
 	}
 	srv.tokenStatus, srv.tokenBody = http.StatusOK, `{"access_token":"sk-ant-oat01-new","refresh_token":"sk-ant-ort01-new","expires_in":28800}`
-	if _, err := c.LoginFinish(context.Background(), l, "the-code#"+l.State); err != nil {
+	if _, err := c.LoginFinish(context.Background(), l, "the-code#"+st.State); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -189,23 +202,12 @@ func TestLoginFinishWithoutProfile(t *testing.T) {
 	srv.profileStatus = http.StatusInternalServerError
 	c := newFixture(srv.URL, srv.URL)
 	l, _ := c.LoginStart(context.Background())
-	e, err := c.LoginFinish(context.Background(), l, "the-code#"+l.State)
+	st := decodeState(t, l)
+	e, err := c.LoginFinish(context.Background(), l, "the-code#"+st.State)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if e.Label != "token@example.com" || e.Plan != "" || e.AccessToken != "sk-ant-oat01-new" {
 		t.Errorf("enrollment %+v", e)
-	}
-}
-
-func TestLoginStartDropsExpired(t *testing.T) {
-	c := newFixture("", "")
-	old, _ := c.LoginStart(context.Background())
-	c.now = c.now.Add(time.Hour)
-	if _, err := c.LoginStart(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	if _, ok := c.pending[old.State]; ok || len(c.pending) != 1 {
-		t.Errorf("pending %d logins, expired one kept: %v", len(c.pending), ok)
 	}
 }

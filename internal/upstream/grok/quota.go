@@ -22,9 +22,10 @@ func (*Grok) Quota(http.Header, time.Time) *upstream.Quota { return nil }
 // provider does: the weekly credits first, then the monthly included quota
 // for unified billing or when the credits say nothing.
 //
-// The 7d credits and the month's included quota are shared windows. Used-up
-// credits keep serving while an on-demand cap has room, so then the cap is
-// the shared window instead. The per-product shares of the credits are notes.
+// The 7d credits and the month's included quota are shared windows that drive
+// cooling at 100% (matching Claude's wallet-safe policy: an on-demand cap is
+// shown for visibility but does not keep burning paid overage after included
+// quota is spent). The per-product shares of the credits are notes.
 func (g *Grok) FetchQuota(ctx context.Context, acct *upstream.Account) (*upstream.Quota, error) {
 	now := g.env.Now()
 	weekCfg, err := g.billing(ctx, acct, "?format=credits")
@@ -56,23 +57,22 @@ func (g *Grok) FetchQuota(ctx context.Context, acct *upstream.Account) (*upstrea
 
 	var onDemand float64
 	hasCap := false
-	if week != nil {
+	if weekCfg != nil {
 		onDemand, hasCap = weekCfg.onDemand()
 	}
-	if !hasCap && month != nil {
+	if !hasCap && monthCfg != nil {
 		onDemand, hasCap = monthCfg.onDemand()
 	}
-	room := hasCap && onDemand < 1
 	q := &upstream.Quota{Plan: g.plan(ctx, acct), ObservedAt: now}
 	if week != nil {
-		q.Windows = append(q.Windows, upstream.Window{Name: "7d", Used: week.used, ResetsAt: week.end, Shared: !room})
+		q.Windows = append(q.Windows, upstream.Window{Name: "7d", Used: week.used, ResetsAt: week.end, Shared: true})
 		q.Notes = week.shares
 	}
 	if month != nil {
-		q.Windows = append(q.Windows, upstream.Window{Name: "month", Used: month.used / month.limit, ResetsAt: month.end, Shared: !room && !uncertain})
+		q.Windows = append(q.Windows, upstream.Window{Name: "month", Used: month.used / month.limit, ResetsAt: month.end, Shared: !uncertain})
 	}
 	if hasCap {
-		q.Windows = append(q.Windows, upstream.Window{Name: "on_demand", Used: onDemand, Shared: room})
+		q.Windows = append(q.Windows, upstream.Window{Name: "on_demand", Used: onDemand, Shared: false})
 	}
 	return q, nil
 }
@@ -201,12 +201,20 @@ func (b *billingConfig) noMonthlyQuota(now time.Time) bool {
 	return w != nil && w.inferred
 }
 
-// onDemand is the used share of a positive on-demand cap.
+// onDemand is the used share of a positive on-demand cap. An omitted
+// onDemandUsed means zero spent.
 func (b *billingConfig) onDemand() (float64, bool) {
 	limit, hasLimit := b.OnDemandCap.value()
-	used, hasUsed := b.OnDemandUsed.value()
-	if !hasLimit || limit <= 0 || !hasUsed {
+	if !hasLimit || limit <= 0 {
 		return 0, false
+	}
+	var used float64
+	if !absent(b.OnDemandUsed.Val) {
+		var ok bool
+		used, ok = b.OnDemandUsed.value()
+		if !ok {
+			return 0, false
+		}
 	}
 	return used / limit, true
 }
@@ -221,7 +229,7 @@ func period(start, end string) (time.Time, bool) {
 	if err != nil || !e.After(s) {
 		return time.Time{}, false
 	}
-	return e, true
+	return e.UTC(), true
 }
 
 // amount is xAI's {"val": n}.
@@ -236,7 +244,7 @@ func (a amount) value() (float64, bool) {
 
 func percent(raw json.RawMessage) (float64, bool) {
 	p, ok := number(raw)
-	return p, ok && p >= 0 && p <= 100
+	return p, ok && !math.IsNaN(p) && !math.IsInf(p, 0) && p >= 0
 }
 
 func absent(raw json.RawMessage) bool { return len(raw) == 0 || string(raw) == "null" }

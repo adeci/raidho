@@ -176,7 +176,77 @@ func TestStreamOutcomes(t *testing.T) {
 		{
 			name: "chat length", dialect: Chat,
 			body:    "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"length\"}]}\n\ndata: [DONE]\n\n",
-			outcome: Incomplete, code: "length", output: true,
+			outcome: Incomplete, code: "length", output: false,
+		},
+		{
+			name: "chat empty preamble before error does not mark output", dialect: Chat,
+			body:    "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"\"}}]}\n\ndata: {\"error\":{\"code\":\"server_error\"}}\n\n",
+			outcome: Failed, code: "server_error", output: false,
+		},
+		{
+			name: "chat reasoning sets output", dialect: Chat,
+			body:    "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning\":\"hmm\"}}]}\n\ndata: [DONE]\n\n",
+			outcome: Completed, output: true,
+		},
+		{
+			name: "chat reasoning_content sets output", dialect: Chat,
+			body:    "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"think\"}}]}\n\ndata: [DONE]\n\n",
+			outcome: Completed, output: true,
+		},
+		{
+			name: "chat refusal sets output", dialect: Chat,
+			body:    "data: {\"choices\":[{\"index\":0,\"delta\":{\"refusal\":\"no\"}}]}\n\ndata: [DONE]\n\n",
+			outcome: Completed, output: true,
+		},
+		{
+			name: "chat tool_calls sets output and finishes without DONE", dialect: Chat,
+			body:    "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\"}]}}]}\n\ndata: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
+			outcome: Completed, output: true,
+		},
+		{
+			name: "chat empty tool_calls array does not set output", dialect: Chat,
+			body:    "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[]}}]}\n\ndata: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+			outcome: Completed, output: false,
+		},
+		{
+			name: "chat stop without DONE is completed", dialect: Chat,
+			body:    "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"}}]}\n\ndata: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+			outcome: Completed, output: true,
+		},
+		{
+			name: "chat stop followed by upstream break stays upstream_error", dialect: Chat,
+			body: "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"}}]}\n\ndata: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+			end:  UpstreamBroke, outcome: UpstreamError, output: true,
+		},
+		{
+			name: "responses empty output_item.added before failure does not set output", dialect: Responses,
+			body:    "event: response.output_item.added\ndata: {\"type\":\"response.output_item.added\",\"item\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":[]}}\n\nevent: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"status\":\"failed\",\"error\":{\"code\":\"rate_limit_exceeded\"}}}\n\n",
+			outcome: Failed, code: "rate_limit_exceeded", output: false,
+		},
+		{
+			name: "responses empty reasoning item.added and item.done before failure does not set output", dialect: Responses,
+			body:    "event: response.output_item.added\ndata: {\"type\":\"response.output_item.added\",\"item\":{\"type\":\"reasoning\",\"summary\":[]}}\n\nevent: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"reasoning\",\"summary\":[]}}\n\nevent: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"status\":\"failed\",\"error\":{\"code\":\"server_error\"}}}\n\n",
+			outcome: Failed, code: "server_error", output: false,
+		},
+		{
+			name: "responses cancelled stream", dialect: Responses,
+			body:    "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"hi\"}\n\nevent: response.cancelled\ndata: {\"type\":\"response.cancelled\",\"response\":{\"status\":\"cancelled\"}}\n\n",
+			outcome: Incomplete, code: "cancelled", output: true,
+		},
+		{
+			name: "responses zero-arg function_call output_item.done sets output", dialect: Responses,
+			body:    "event: response.output_item.added\ndata: {\"type\":\"response.output_item.added\",\"item\":{\"type\":\"function_call\",\"status\":\"in_progress\",\"name\":\"now\",\"arguments\":\"\"}}\n\nevent: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"function_call\",\"status\":\"completed\",\"name\":\"now\",\"arguments\":\"{}\"}}\n\nevent: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n",
+			outcome: Completed, output: true,
+		},
+		{
+			name: "anthropic zero-arg tool_use sets output", dialect: Anthropic,
+			body:    "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"get_time\",\"input\":{}}}\n\nevent: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+			outcome: Completed, output: true,
+		},
+		{
+			name: "anthropic empty text block_start before error does not set output", dialect: Anthropic,
+			body:    "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\nevent: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\"}}\n\n",
+			outcome: Failed, code: "overloaded_error", output: false,
 		},
 		{
 			name: "crlf lines and no final blank line", dialect: Chat,
@@ -200,6 +270,101 @@ func TestOversizedTerminalEventKeepsItsName(t *testing.T) {
 	got := feed(t, Responses, true, body, EOF)
 	if got.Outcome != Completed || got.Tokens.Known() {
 		t.Errorf("got %s", show(got))
+	}
+
+	// Oversized data line before event name in the same SSE event must not
+	// prematurely dispatch mid-event on a single Write.
+	reversed := "data: {\"pad\":\"" + strings.Repeat("x", maxEvent) + "\"}\nevent: response.completed\n\n"
+	got = feed(t, Responses, true, reversed, EOF)
+	if got.Outcome != Completed || got.Tokens.Known() {
+		t.Errorf("reversed oversized event got %s", show(got))
+	}
+}
+
+func TestResponsesCacheWriteDetailsEdgeCases(t *testing.T) {
+	// Details present without cache_write_tokens must not double-count input.
+	body := `{"status":"completed","usage":{"input_tokens":12000,"input_tokens_details":{"cached_tokens":4000,"cache_write_tokens_details":{"ttl_30m_tokens":3000,"ttl_12h_tokens":4000}},"output_tokens":900}}`
+	got := feed(t, Responses, false, body, EOF)
+	want := Report{
+		Tokens: Tokens{
+			Input: new(int64(1000)), CacheRead: new(int64(4000)),
+			CacheWrite: new(int64(3000)), CacheWriteLong: new(int64(4000)), Output: new(int64(900)),
+		},
+		Outcome: Completed,
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("details without total:\n got %s\nwant %s", show(got), show(want))
+	}
+
+	// Empty cache_write_tokens_details {} must not drop cache_write_tokens.
+	bodyEmpty := `{"status":"completed","usage":{"input_tokens":12000,"input_tokens_details":{"cached_tokens":4000,"cache_write_tokens":7000,"cache_write_tokens_details":{}},"output_tokens":900}}`
+	got = feed(t, Responses, false, bodyEmpty, EOF)
+	wantEmpty := Report{
+		Tokens: Tokens{
+			Input: new(int64(1000)), CacheRead: new(int64(4000)),
+			CacheWrite: new(int64(7000)), Output: new(int64(900)),
+		},
+		Outcome: Completed,
+	}
+	if !reflect.DeepEqual(got, wantEmpty) {
+		t.Errorf("empty details object:\n got %s\nwant %s", show(got), show(wantEmpty))
+	}
+}
+
+func TestAnthropicMultiDeltaAndStaleCacheCreation(t *testing.T) {
+	// Multiple message_delta events accumulate non-nil fields; an updated
+	// cache_creation_input_tokens without a breakdown invalidates the stale breakdown.
+	stream := strings.Join([]string{
+		"event: message_start",
+		`data: {"type":"message_start","message":{"usage":{"input_tokens":10,"cache_creation_input_tokens":2048,"cache_read_input_tokens":100,"cache_creation":{"ephemeral_5m_input_tokens":512,"ephemeral_1h_input_tokens":1536},"output_tokens":1,"service_tier":"standard"}}}`,
+		"",
+		"event: content_block_delta",
+		`data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"ok"}}`,
+		"",
+		"event: message_delta",
+		`data: {"type":"message_delta","delta":{},"usage":{"input_tokens":500,"cache_creation_input_tokens":4096,"output_tokens":40,"output_tokens_details":{"thinking_tokens":15}}}`,
+		"",
+		"event: message_delta",
+		`data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":80}}`,
+		"",
+		"event: message_stop",
+		`data: {"type":"message_stop"}`,
+		"",
+	}, "\n")
+	got := feed(t, Anthropic, true, stream, EOF)
+	want := Report{
+		Tokens: Tokens{
+			Input: new(int64(500)), CacheRead: new(int64(100)), CacheWrite: new(int64(4096)),
+			Output: new(int64(80)), Reasoning: new(int64(15)),
+		},
+		Outcome: Completed, Tier: "standard", SawOutput: true,
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("multi-delta + stale cache_creation:\n got %s\nwant %s", show(got), show(want))
+	}
+
+	// Repeating the same cache_creation_input_tokens total without resending
+	// cache_creation keeps the existing 5m/1h breakdown.
+	sameTotal := strings.Join([]string{
+		"event: message_start",
+		`data: {"type":"message_start","message":{"usage":{"input_tokens":10,"cache_creation_input_tokens":2048,"cache_creation":{"ephemeral_5m_input_tokens":512,"ephemeral_1h_input_tokens":1536},"output_tokens":1}}}`,
+		"",
+		"event: message_delta",
+		`data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"cache_creation_input_tokens":2048,"output_tokens":20}}`,
+		"",
+		"event: message_stop",
+		`data: {"type":"message_stop"}`,
+		"",
+	}, "\n")
+	got = feed(t, Anthropic, true, sameTotal, EOF)
+	wantSame := Report{
+		Tokens: Tokens{
+			Input: new(int64(10)), CacheWrite: new(int64(512)), CacheWriteLong: new(int64(1536)), Output: new(int64(20)),
+		},
+		Outcome: Completed,
+	}
+	if !reflect.DeepEqual(got, wantSame) {
+		t.Errorf("unchanged cache_creation_input_tokens:\n got %s\nwant %s", show(got), show(wantSame))
 	}
 }
 
@@ -229,6 +394,14 @@ func TestBodies(t *testing.T) {
 			want: Report{
 				Tokens:  Tokens{Input: new(int64(50)), CacheRead: new(int64(0)), Output: new(int64(20)), Reasoning: new(int64(20))},
 				Outcome: Incomplete, ErrorCode: "max_output_tokens", Tier: "default",
+			},
+		},
+		{
+			name: "responses cancelled", dialect: Responses,
+			body: `{"id":"resp_2","object":"response","status":"cancelled","usage":{"input_tokens":50,"output_tokens":3}}`,
+			want: Report{
+				Tokens:  Tokens{Input: new(int64(50)), Output: new(int64(3))},
+				Outcome: Incomplete, ErrorCode: "cancelled",
 			},
 		},
 		{

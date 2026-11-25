@@ -85,6 +85,8 @@ func TestRefreshErrors(t *testing.T) {
 		{name: "invalid grant, nested code", status: 400, body: `{"error":"invalid_grant","code":"refresh_token_reused"}`, code: "invalid_grant"},
 		{name: "top-level code", status: 400, body: `{"code":"refresh_token_reused"}`, code: "refresh_token_reused"},
 		{name: "401 without body", status: 401, body: ``, code: "http_401"},
+		{name: "401 unknown code is bounded", status: 401, body: `{"error":{"code":"req_9f8a7b_dynamic"}}`, code: "http_401"},
+		{name: "empty access token", status: 200, body: `{"refresh_token":"rt_new"}`},
 		{name: "rate limited", status: 429, body: `{"error":{"code":"rate_limit_exceeded"}}`},
 		{name: "server error", status: 500, body: `{"error":{"message":"internal error"}}`},
 		{name: "unavailable", status: 503, body: `upstream connect error or disconnect/reset before headers`},

@@ -5,7 +5,6 @@ import (
 	"context"
 	"net/http"
 	"strings"
-	"sync"
 
 	"github.com/adeci/raidho/internal/upstream"
 )
@@ -28,9 +27,6 @@ type Claude struct {
 	apiURL       string
 	authorizeURL string
 	tokenURL     string
-
-	mu      sync.Mutex
-	pending map[string]pendingLogin // by OAuth state
 }
 
 var _ upstream.OAuth = (*Claude)(nil)
@@ -43,7 +39,6 @@ func New(env upstream.Env, apiURL, authURL string) *Claude {
 		apiURL:       strings.TrimRight(cmp.Or(apiURL, defaultAPIURL), "/"),
 		authorizeURL: authorizeURL,
 		tokenURL:     defaultAuthURL + "/v1/oauth/token",
-		pending:      map[string]pendingLogin{},
 	}
 	if authURL != "" {
 		base := strings.TrimRight(authURL, "/")

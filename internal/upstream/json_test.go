@@ -64,6 +64,18 @@ func TestEditJSON(t *testing.T) {
 			edit: func(f map[string]json.RawMessage) error { f["b"] = json.RawMessage(`4`); return nil },
 			want: `{"a":1,"a":2,"b":4}`,
 		},
+		{
+			name: "duplicate key replaced even when matching last value",
+			body: `{"store":true,"store":false}`,
+			edit: setStore,
+			want: `{"store":false}`,
+		},
+		{
+			name: "duplicate key replaced with new value collapses earlier copies",
+			body: `{"a":1, "store":true, "b":2, "store":true}`,
+			edit: setStore,
+			want: `{"a":1, "b":2, "store":false}`,
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

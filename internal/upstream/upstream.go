@@ -103,6 +103,13 @@ type Rates struct {
 	CacheWrite float64 `json:"cache_write"`
 }
 
+// Tier rates apply to the whole request once the prompt, counting cache reads
+// and writes, exceeds Size tokens.
+type Tier struct {
+	Size int64 `json:"size"`
+	Rates
+}
+
 type Model struct {
 	ID          string
 	DisplayName string
@@ -114,11 +121,12 @@ type Model struct {
 	// Hidden models are served but kept out of the upstream's own picker.
 	// The router routes them and does not list them.
 	Hidden bool
-	// Reasoning, Images (image input) and Rates are nil when the upstream's
-	// list does not state them.
+	// Reasoning, Images (image input), Rates and Tiers are nil when the
+	// upstream's list does not state them.
 	Reasoning *bool
 	Images    *bool
 	Rates     *Rates
+	Tiers     []Tier
 }
 
 // PriceFree as a price provider means the traffic costs nothing.
@@ -165,6 +173,8 @@ type Login struct {
 	UserCode string
 	// State is private to the kind and never shown.
 	State string
+	// ExpiresAt is when this login expires, or zero if unspecified.
+	ExpiresAt time.Time
 }
 
 type Enrollment struct {

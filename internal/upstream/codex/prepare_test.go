@@ -137,3 +137,22 @@ func TestPrepareWithoutHeaders(t *testing.T) {
 		t.Errorf("headers %v", req.Header)
 	}
 }
+
+func TestPrepareStripsMaxOutputTokens(t *testing.T) {
+	r := codexCLIRequest(`{"model":"gpt-6-sol","input":"hi","max_output_tokens":16384,"stream":true}`)
+	req, err := newTest("", "").Prepare(context.Background(), r, account)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, _ := io.ReadAll(req.Body)
+	var sent map[string]any
+	if err := json.Unmarshal(got, &sent); err != nil {
+		t.Fatal(err)
+	}
+	if _, has := sent["max_output_tokens"]; has {
+		t.Errorf("max_output_tokens was not stripped: %s", got)
+	}
+	if sent["store"] != false {
+		t.Errorf("store not set to false: %s", got)
+	}
+}

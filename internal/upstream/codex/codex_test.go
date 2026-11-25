@@ -74,7 +74,7 @@ func equalQuota(a, b *upstream.Quota) bool {
 	}
 	return a.Plan == b.Plan && a.ObservedAt.Equal(b.ObservedAt) &&
 		slices.EqualFunc(a.Windows, b.Windows, func(x, y upstream.Window) bool {
-			return x.Name == y.Name && x.Used == y.Used && x.Shared == y.Shared && x.ResetsAt.Equal(y.ResetsAt)
+			return x.Name == y.Name && x.Used == y.Used && x.Shared == y.Shared && x.Status == y.Status && x.ResetsAt.Equal(y.ResetsAt)
 		})
 }
 

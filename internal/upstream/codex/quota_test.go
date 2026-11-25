@@ -73,6 +73,15 @@ func TestQuotaPartialHeaders(t *testing.T) {
 			header: map[string]string{"x-codex-primary-used-percent": "0", "x-codex-primary-window-minutes": "0"},
 		},
 		{
+			name:   "placeholder with zero reset",
+			header: map[string]string{"x-codex-primary-used-percent": "0", "x-codex-primary-window-minutes": "0", "x-codex-primary-reset-at": "0"},
+		},
+		{
+			name:   "zero reset-at leaves ResetsAt zero",
+			header: map[string]string{"x-codex-primary-used-percent": "25", "x-codex-primary-window-minutes": "300", "x-codex-primary-reset-at": "0"},
+			want:   []upstream.Window{{Name: "5h", Used: 0.25, Shared: true}},
+		},
+		{
 			name:   "not a number",
 			header: map[string]string{"x-codex-primary-used-percent": "NaN", "x-codex-primary-window-minutes": "300"},
 		},
@@ -85,6 +94,11 @@ func TestQuotaPartialHeaders(t *testing.T) {
 			name:   "odd length",
 			header: map[string]string{"x-codex-other-primary-used-percent": "5", "x-codex-other-primary-window-minutes": "90"},
 			want:   []upstream.Window{{Name: "codex_other_90m", Used: 0.05}},
+		},
+		{
+			name:   "secondary-only model family",
+			header: map[string]string{"x-codex-spark-secondary-used-percent": "40", "x-codex-spark-secondary-window-minutes": "10080"},
+			want:   []upstream.Window{{Name: "codex_spark_7d", Used: 0.4}},
 		},
 	}
 	for _, tc := range cases {
@@ -128,9 +142,9 @@ func TestFetchQuota(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := &upstream.Quota{Plan: "pro", ObservedAt: testNow, Windows: []upstream.Window{
-		{Name: "5h", Used: 0.42, ResetsAt: time.Unix(1795356000, 0), Shared: true},
-		{Name: "7d", Used: 0.17, ResetsAt: time.Unix(1795694400, 0), Shared: true},
-		{Name: "codex_bengalfox_5h", Used: 1, ResetsAt: time.Unix(1795352400, 0)},
+		{Name: "5h", Used: 0.42, ResetsAt: time.Unix(1795356000, 0).UTC(), Shared: true},
+		{Name: "7d", Used: 0.17, ResetsAt: time.Unix(1795694400, 0).UTC(), Shared: true},
+		{Name: "codex_bengalfox_5h", Used: 1, ResetsAt: time.Unix(1795352400, 0).UTC(), Status: "rejected"},
 	}}
 	if !equalQuota(q, want) {
 		t.Errorf("got %+v, want %+v", q, want)
@@ -150,13 +164,30 @@ func TestFetchQuotaResetAfter(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := &upstream.Quota{Plan: "plus", ObservedAt: testNow, Windows: []upstream.Window{
-		{Name: "5h", Used: 1, ResetsAt: testNow.Add(10 * time.Minute), Shared: true},
+		{Name: "5h", Used: 1, ResetsAt: testNow.Add(10 * time.Minute), Shared: true, Status: "rejected"},
 	}}
 	if !equalQuota(q, want) {
 		t.Errorf("got %+v, want %+v", q, want)
 	}
 	if !q.ExhaustedUntil(testNow).Equal(testNow.Add(10 * time.Minute)) {
 		t.Errorf("exhausted until %v", q.ExhaustedUntil(testNow))
+	}
+}
+
+func TestFetchQuotaHonorsAllowedFalseBelow100(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, `{"plan_type":"plus","rate_limit":{"allowed":false,"limit_reached":true,"primary_window":{"used_percent":96,"limit_window_seconds":18000,"reset_after_seconds":600},"secondary_window":{"used_percent":12,"limit_window_seconds":604800,"reset_after_seconds":345600}}}`)
+	}))
+	defer srv.Close()
+	q, err := newTest(srv.URL, "").FetchQuota(context.Background(), account)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if q.Headroom() {
+		t.Errorf("allowed=false reported headroom: %+v", q)
+	}
+	if got := q.ExhaustedUntil(testNow); !got.Equal(testNow.Add(10 * time.Minute)) {
+		t.Errorf("exhausted until %v, want primary reset %v", got, testNow.Add(10*time.Minute))
 	}
 }
 

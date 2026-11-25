@@ -3,7 +3,6 @@ package grok
 import (
 	"cmp"
 	"context"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -20,6 +19,8 @@ const (
 	defaultInterval = 5 * time.Second  // RFC 8628
 	defaultLifetime = 15 * time.Minute // for a device code that states none
 	slowDownStep    = 5 * time.Second  // RFC 8628
+	maxPollBackoff  = 30 * time.Second
+	maxPollRetries  = 5
 )
 
 type deviceState struct {
@@ -73,7 +74,12 @@ func (g *Grok) LoginStart(ctx context.Context) (*upstream.Login, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &upstream.Login{URL: page, UserCode: r.UserCode, State: string(state)}, nil
+	return &upstream.Login{
+		URL:       page,
+		UserCode:  r.UserCode,
+		State:     string(state),
+		ExpiresAt: g.env.Now().Add(time.Duration(st.Lifetime) * time.Second).UTC(),
+	}, nil
 }
 
 func (g *Grok) LoginFinish(ctx context.Context, l *upstream.Login, _ string) (*upstream.Enrollment, error) {
@@ -100,8 +106,23 @@ type tokenResponse struct {
 	ExpiresIn    int64  `json:"expires_in"`
 }
 
+func (g *Grok) wait(ctx context.Context, d time.Duration) error {
+	if g.sleep != nil {
+		return g.sleep(ctx, d)
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
+		return nil
+	}
+}
+
 // pollToken polls as RFC 8628 and omp's device-code engine do: at once, then
-// every interval, five seconds longer after each slow_down.
+// every interval, five seconds longer after each slow_down, retrying transient
+// 5xx, 429, and network blips with backoff.
 func (g *Grok) pollToken(ctx context.Context, tokenURL string, st deviceState) (tokenResponse, error) {
 	form := url.Values{
 		"grant_type":  {"urn:ietf:params:oauth:grant-type:device_code"},
@@ -109,12 +130,26 @@ func (g *Grok) pollToken(ctx context.Context, tokenURL string, st deviceState) (
 		"device_code": {st.DeviceCode},
 	}
 	interval := time.Duration(st.Interval) * time.Second
+	transient := 0
 	for {
 		status, body, err := g.postForm(ctx, tokenURL, form)
 		if err != nil {
-			return tokenResponse{}, fmt.Errorf("grok login: %w", err)
+			if ctx.Err() != nil {
+				return tokenResponse{}, fmt.Errorf("grok login: no approval: %w", ctx.Err())
+			}
+			transient++
+			if transient >= maxPollRetries {
+				g.invalidateTokenEndpoint()
+				return tokenResponse{}, fmt.Errorf("grok login: %w", err)
+			}
+			delay := min(interval<<min(transient-1, 3), maxPollBackoff)
+			if werr := g.wait(ctx, delay); werr != nil {
+				return tokenResponse{}, fmt.Errorf("grok login: no approval: %w", werr)
+			}
+			continue
 		}
 		code, _ := oauthError(body)
+		waitFor := interval
 		switch {
 		case status/100 == 2 && code == "":
 			var t tokenResponse
@@ -123,8 +158,25 @@ func (g *Grok) pollToken(ctx context.Context, tokenURL string, st deviceState) (
 			}
 			return t, nil
 		case code == "authorization_pending":
+			transient = 0
 		case code == "slow_down":
-			interval += slowDownStep
+			transient = 0
+			interval = min(interval+slowDownStep, maxPollBackoff)
+			waitFor = interval
+		case status == http.StatusTooManyRequests:
+			transient++
+			if transient >= maxPollRetries {
+				return tokenResponse{}, fmt.Errorf("grok login: device authorization failed: %w", upstream.StatusError(status, code))
+			}
+			interval = min(interval+slowDownStep, maxPollBackoff)
+			waitFor = interval
+		case status >= 500:
+			transient++
+			if transient >= maxPollRetries {
+				g.invalidateTokenEndpoint()
+				return tokenResponse{}, fmt.Errorf("grok login: device authorization failed: %w", upstream.StatusError(status, code))
+			}
+			waitFor = min(interval<<min(transient-1, 3), maxPollBackoff)
 		case code == "access_denied" || code == "authorization_denied":
 			return tokenResponse{}, errors.New("grok login: the login was denied")
 		case code == "expired_token":
@@ -132,10 +184,8 @@ func (g *Grok) pollToken(ctx context.Context, tokenURL string, st deviceState) (
 		default:
 			return tokenResponse{}, fmt.Errorf("grok login: device authorization failed: %w", upstream.StatusError(status, code))
 		}
-		select {
-		case <-ctx.Done():
-			return tokenResponse{}, fmt.Errorf("grok login: no approval: %w", ctx.Err())
-		case <-time.After(interval):
+		if err := g.wait(ctx, waitFor); err != nil {
+			return tokenResponse{}, fmt.Errorf("grok login: no approval: %w", err)
 		}
 	}
 }
@@ -143,7 +193,7 @@ func (g *Grok) pollToken(ctx context.Context, tokenURL string, st deviceState) (
 // enroll names the account by its userinfo, as omp does. A failed userinfo
 // call costs only the label: the access token's sub is the account id too.
 func (g *Grok) enroll(ctx context.Context, t tokenResponse) *upstream.Enrollment {
-	c := parseClaims(t.AccessToken)
+	c := upstream.ParseJWTClaims[claims](t.AccessToken)
 	e := &upstream.Enrollment{Credentials: upstream.Credentials{
 		AccessToken:  t.AccessToken,
 		RefreshToken: t.RefreshToken,
@@ -174,10 +224,20 @@ func (g *Grok) userinfo(ctx context.Context, token string) (identity, error) {
 	return id, json.Unmarshal(body, &id)
 }
 
-// tokenEndpoint reads the token endpoint from the issuer's discovery document
-// as omp and hermes-agent do, and like them takes it only on an https x.ai
-// host, or else on the issuer's own origin: it receives every refresh token.
+// tokenEndpoint reads and caches the token endpoint from the issuer's
+// discovery document as omp and hermes-agent do, and like them takes it only
+// on an https x.ai host, or else on the issuer's own origin: it receives
+// every refresh token.
 func (g *Grok) tokenEndpoint(ctx context.Context) (string, error) {
+	now := g.env.Now()
+	g.mu.Lock()
+	if g.tokenURL != "" && now.Before(g.tokenURLUntil) {
+		u := g.tokenURL
+		g.mu.Unlock()
+		return u, nil
+	}
+	g.mu.Unlock()
+
 	body, err := g.get(ctx, g.authURL+"/.well-known/openid-configuration", http.Header{"Accept": {"application/json"}})
 	if err != nil {
 		return "", fmt.Errorf("discovery: %w", err)
@@ -192,7 +252,19 @@ func (g *Grok) tokenEndpoint(ctx context.Context) (string, error) {
 	if err != nil || !g.trusted(u) {
 		return "", fmt.Errorf("discovery: untrusted token endpoint %q", d.TokenEndpoint)
 	}
-	return u.String(), nil
+	resolved := u.String()
+	g.mu.Lock()
+	g.tokenURL = resolved
+	g.tokenURLUntil = g.env.Now().Add(discoveryTTL)
+	g.mu.Unlock()
+	return resolved, nil
+}
+
+func (g *Grok) invalidateTokenEndpoint() {
+	g.mu.Lock()
+	g.tokenURL = ""
+	g.tokenURLUntil = time.Time{}
+	g.mu.Unlock()
 }
 
 func (g *Grok) trusted(u *url.URL) bool {
@@ -209,31 +281,16 @@ type claims struct {
 	Sub string  `json:"sub"`
 }
 
-// parseClaims does not check the signature: the token came straight from the
-// issuer over TLS, and omp reads it the same way.
-func parseClaims(jwt string) claims {
-	parts := strings.Split(jwt, ".")
-	if len(parts) != 3 {
-		return claims{}
-	}
-	var c claims
-	payload, err := base64.RawURLEncoding.DecodeString(strings.TrimRight(parts[1], "="))
-	if err != nil || json.Unmarshal(payload, &c) != nil {
-		return claims{}
-	}
-	return c
-}
-
 // expiry takes the lifetime the token endpoint states, as omp does, else the
 // token's exp claim, else an hour.
 func expiry(expiresIn int64, c claims, now time.Time) time.Time {
 	switch {
 	case expiresIn > 0:
-		return now.Add(time.Duration(expiresIn) * time.Second)
+		return now.Add(time.Duration(expiresIn) * time.Second).UTC()
 	case c.Exp > 0:
-		return time.Unix(int64(c.Exp), 0)
+		return time.Unix(int64(c.Exp), 0).UTC()
 	}
-	return now.Add(time.Hour)
+	return now.Add(time.Hour).UTC()
 }
 
 // oauthError reads an RFC 6749 error. Free text in the error field, a proxy's

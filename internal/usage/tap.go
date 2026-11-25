@@ -53,21 +53,22 @@ type Tap struct {
 	dialect Dialect
 	stream  bool
 
-	line     []byte
-	data     []byte
-	event    string
-	overflow bool // the current line or event exceeded maxEvent
-	body     []byte
+	line         []byte
+	data         []byte
+	event        string
+	lineOverflow bool // the current line exceeded maxEvent
+	overflow     bool // the current event (or non-stream body) exceeded its cap
+	body         []byte
 
 	sawOutput bool
+	sawFinish bool // chat: saw a clean finish_reason ("stop" / "tool_calls")
 	terminal  bool
 	outcome   string
 	code      string
 	tier      string
 
-	start json.RawMessage // anthropic: message_start usage
-	delta json.RawMessage // anthropic: last message_delta usage
-	usage json.RawMessage // responses and chat: the last usage object
+	anthro *anthropicUsage // anthropic: overlaid usage across start and delta events
+	usage  json.RawMessage // responses and chat: the last usage object
 }
 
 // stream is true for text/event-stream bodies.
@@ -104,14 +105,23 @@ func (t *Tap) Write(p []byte) (int, error) {
 func (t *Tap) SawOutput() bool { return t.sawOutput }
 
 func (t *Tap) appendLine(p []byte) {
+	if t.lineOverflow {
+		return
+	}
 	if len(t.line)+len(p) > maxEvent {
-		t.overflow = true
+		t.lineOverflow, t.overflow = true, true
+		t.line = t.line[:0]
 		return
 	}
 	t.line = append(t.line, p...)
 }
 
 func (t *Tap) endLine() {
+	if t.lineOverflow {
+		t.lineOverflow = false
+		t.line = t.line[:0]
+		return
+	}
 	line := bytes.TrimSuffix(t.line, []byte("\r"))
 	t.line = t.line[:0]
 	switch {
@@ -120,9 +130,13 @@ func (t *Tap) endLine() {
 	case bytes.HasPrefix(line, []byte("event:")):
 		t.event = strings.TrimSpace(string(line[len("event:"):]))
 	case bytes.HasPrefix(line, []byte("data:")):
+		if t.overflow {
+			return
+		}
 		data := bytes.TrimPrefix(line[len("data:"):], []byte(" "))
 		if len(t.data)+len(data)+1 > maxEvent {
 			t.overflow = true
+			t.data = t.data[:0]
 			return
 		}
 		if len(t.data) > 0 {
@@ -163,7 +177,7 @@ func (t *Tap) setTerminal(outcome, code string) {
 func (t *Tap) Report(end End) Report {
 	if t.stream && end == EOF {
 		// Tolerate a last event that is not followed by a blank line.
-		if len(t.line) > 0 {
+		if len(t.line) > 0 || t.lineOverflow {
 			t.endLine()
 		}
 		if len(t.data) > 0 || t.event != "" {
@@ -181,6 +195,8 @@ func (t *Tap) Report(end End) Report {
 		r.Outcome = UpstreamError
 	case end == ClientGone:
 		r.Outcome = ClientClosed
+	case t.stream && t.sawFinish:
+		r.Outcome = Completed
 	case t.stream:
 		r.Outcome = Truncated
 	default:
@@ -188,8 +204,7 @@ func (t *Tap) Report(end End) Report {
 	}
 	switch t.dialect {
 	case Anthropic:
-		usage := overlay(t.start, t.delta)
-		r.Tokens, r.Tier = anthropicTokens(usage), anthropicTier(usage)
+		r.Tokens, r.Tier = anthropicTokens(t.anthro), anthropicTier(t.anthro)
 	case Responses:
 		r.Tokens = responsesTokens(t.usage)
 	case Chat:
@@ -212,4 +227,12 @@ func (t *Tap) parseBody() {
 func isObject(raw json.RawMessage) bool {
 	raw = bytes.TrimSpace(raw)
 	return len(raw) > 0 && raw[0] == '{'
+}
+
+func isNonEmptyArray(raw json.RawMessage) bool {
+	raw = bytes.TrimSpace(raw)
+	if len(raw) < 2 || raw[0] != '[' || raw[len(raw)-1] != ']' {
+		return false
+	}
+	return len(bytes.TrimSpace(raw[1:len(raw)-1])) > 0
 }

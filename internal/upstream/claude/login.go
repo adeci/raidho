@@ -20,10 +20,12 @@ import (
 
 const loginTTL = 15 * time.Minute
 
-// The PKCE verifier never leaves the kind.
-type pendingLogin struct {
-	verifier string
-	expires  time.Time
+// loginState is serialized into upstream.Login.State, which is private to the
+// kind and held by the web layer until the login finishes or expires.
+type loginState struct {
+	State    string    `json:"state"`
+	Verifier string    `json:"verifier"`
+	Expires  time.Time `json:"expires"`
 }
 
 // LoginStart begins Claude Code's paste-back login: the admin signs in at the
@@ -31,16 +33,16 @@ type pendingLogin struct {
 func (c *Claude) LoginStart(context.Context) (*upstream.Login, error) {
 	verifier, state := randomString(), randomString()
 	sum := sha256.Sum256([]byte(verifier))
-	now := c.env.Now()
-	c.mu.Lock()
-	for s, p := range c.pending {
-		if now.After(p.expires) {
-			delete(c.pending, s)
-		}
+	expires := c.env.Now().Add(loginTTL).UTC()
+	raw, err := json.Marshal(loginState{State: state, Verifier: verifier, Expires: expires})
+	if err != nil {
+		return nil, err
 	}
-	c.pending[state] = pendingLogin{verifier: verifier, expires: now.Add(loginTTL)}
-	c.mu.Unlock()
-	return &upstream.Login{URL: c.authorizeLink(base64.RawURLEncoding.EncodeToString(sum[:]), state), State: state}, nil
+	return &upstream.Login{
+		URL:       c.authorizeLink(base64.RawURLEncoding.EncodeToString(sum[:]), state),
+		State:     string(raw),
+		ExpiresAt: expires,
+	}, nil
 }
 
 // Parameter order follows Claude Code.
@@ -65,20 +67,21 @@ func (c *Claude) authorizeLink(challenge, state string) string {
 	return b.String()
 }
 
-// LoginFinish keeps the pending login until it succeeds or expires, so a
-// mistyped paste can be retried.
+// LoginFinish exchanges the pasted code#state using the PKCE verifier stored
+// in l.State.
 func (c *Claude) LoginFinish(ctx context.Context, l *upstream.Login, pasted string) (*upstream.Enrollment, error) {
+	var st loginState
+	if err := json.Unmarshal([]byte(l.State), &st); err != nil || st.State == "" || st.Verifier == "" {
+		return nil, errors.New("claude login: expired or unknown; start it again")
+	}
 	code, state, err := parsePasted(pasted)
 	if err != nil {
 		return nil, err
 	}
-	if subtle.ConstantTimeCompare([]byte(state), []byte(l.State)) != 1 {
+	if subtle.ConstantTimeCompare([]byte(state), []byte(st.State)) != 1 {
 		return nil, errors.New("claude login: the pasted state belongs to another login; paste this login's code#state")
 	}
-	c.mu.Lock()
-	p, ok := c.pending[l.State]
-	c.mu.Unlock()
-	if !ok || c.env.Now().After(p.expires) {
+	if !st.Expires.IsZero() && c.env.Now().After(st.Expires) {
 		return nil, errors.New("claude login: expired or unknown; start it again")
 	}
 	t, err := c.token(ctx, exchangeGrant{
@@ -86,15 +89,12 @@ func (c *Claude) LoginFinish(ctx context.Context, l *upstream.Login, pasted stri
 		Code:         code,
 		RedirectURI:  redirectURI,
 		ClientID:     upstream.ClaudeOAuthClientID,
-		CodeVerifier: p.verifier,
+		CodeVerifier: st.Verifier,
 		State:        state,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("claude login: %w", err)
 	}
-	c.mu.Lock()
-	delete(c.pending, l.State)
-	c.mu.Unlock()
 	if t.Scope != "" && !strings.Contains(" "+t.Scope+" ", " user:inference ") {
 		return nil, errors.New("claude login: the account granted no user:inference scope; it needs a Claude subscription")
 	}

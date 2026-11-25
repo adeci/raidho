@@ -59,7 +59,10 @@ func (c *Claude) Models(ctx context.Context, acct *upstream.Account) ([]upstream
 			if m.ID == "" {
 				continue
 			}
-			released, _ := time.Parse(time.RFC3339, m.CreatedAt)
+			var released time.Time
+			if t, err := time.Parse(time.RFC3339, m.CreatedAt); err == nil {
+				released = t.UTC()
+			}
 			model := upstream.Model{
 				ID: m.ID, DisplayName: m.DisplayName, ContextWindow: m.MaxInputTokens, MaxOutputTokens: m.MaxTokens,
 				Released: released,

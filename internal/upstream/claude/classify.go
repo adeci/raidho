@@ -54,10 +54,21 @@ func (c *Claude) classify429(h http.Header, body []byte, now time.Time) upstream
 		return upstream.Outcome{Action: upstream.CoolModel, Until: coolUntil(h, ws, scoped, now)}
 	case strings.EqualFold(strings.TrimSpace(h.Get(unifiedPrefix+"status")), "rejected"):
 		claim := strings.ToLower(strings.TrimSpace(h.Get(unifiedPrefix + "representative-claim")))
-		if name, ok := windowNames[claim]; ok || claim == "" {
+		if name, ok := windowNames[claim]; ok {
 			return upstream.Outcome{Action: upstream.CoolAccount, Until: coolUntil(h, ws, []string{name}, now)}
 		}
-		return upstream.Outcome{Action: upstream.CoolModel, Until: coolUntil(h, ws, nil, now)}
+		if sharedWindow(claim) || claim == "overage" || strings.HasPrefix(claim, "overage_") || claim == "" {
+			var names []string
+			if claim != "" {
+				names = []string{claim}
+			}
+			return upstream.Outcome{Action: upstream.CoolAccount, Until: coolUntil(h, ws, names, now)}
+		}
+		names := []string{claim}
+		if rest, ok := strings.CutPrefix(claim, "seven_day_"); ok {
+			names = append(names, "7d_"+rest)
+		}
+		return upstream.Outcome{Action: upstream.CoolModel, Until: coolUntil(h, ws, names, now)}
 	}
 	// Without unified headers Anthropic is refusing the request's shape, not
 	// enforcing a quota.

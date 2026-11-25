@@ -141,6 +141,26 @@ func TestQuotaHeadersWindows(t *testing.T) {
 			[]upstream.Window{{Name: "5h", Used: 1, ResetsAt: reset5h, Shared: true, Status: "rejected"}},
 			reset5h,
 		},
+		{
+			"disabled window with utilization is skipped",
+			headers(
+				"anthropic-ratelimit-unified-5h-utilization", "0.2",
+				"anthropic-ratelimit-unified-overage-status", "rejected",
+				"anthropic-ratelimit-unified-overage-utilization", "0.0",
+				"anthropic-ratelimit-unified-overage-disabled-reason", "org_level_disabled",
+			),
+			[]upstream.Window{{Name: "5h", Used: 0.2, Shared: true}},
+			time.Time{},
+		},
+		{
+			"NaN and Inf utilization ignored",
+			headers(
+				"anthropic-ratelimit-unified-5h-utilization", "NaN",
+				"anthropic-ratelimit-unified-7d-utilization", "Inf",
+			),
+			[]upstream.Window{},
+			time.Time{},
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -213,6 +233,28 @@ func TestFetchQuota(t *testing.T) {
 	}
 	if !q.Headroom() || !q.ExhaustedUntil(t0).IsZero() {
 		t.Error("a spent family window decides the account's headroom")
+	}
+}
+
+func TestParseUsageEmptyResetAndLimitsFallback(t *testing.T) {
+	body := `{
+		"five_hour": {"utilization": 25.0, "resets_at": ""},
+		"limits": [
+			{"kind": "session", "group": "session", "percent": 99, "resets_at": ""},
+			{"kind": "weekly_all", "group": "weekly", "percent": 40, "resets_at": "2026-11-25T03:59:59Z", "scope": null}
+		]
+	}`
+	q, err := parseUsage([]byte(body), t0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	at := func(s string) time.Time { tm, _ := time.Parse(time.RFC3339, s); return tm }
+	want := []upstream.Window{
+		{Name: "5h", Used: 0.25, Shared: true},
+		{Name: "7d", Used: 0.4, ResetsAt: at("2026-11-25T03:59:59Z"), Shared: true},
+	}
+	if !reflect.DeepEqual(q.Windows, want) {
+		t.Errorf("windows\n got %+v\nwant %+v", q.Windows, want)
 	}
 }
 

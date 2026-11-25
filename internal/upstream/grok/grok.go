@@ -6,6 +6,8 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/adeci/raidho/internal/upstream"
 )
@@ -15,6 +17,7 @@ const (
 	defaultAuthURL = "https://auth.x.ai"
 	// defaultBillingURL is the Grok CLI's billing proxy, apart from the API.
 	defaultBillingURL = "https://cli-chat-proxy.grok.com"
+	discoveryTTL      = time.Hour
 )
 
 // maxBody caps the responses to calls the router makes itself.
@@ -25,6 +28,12 @@ type Grok struct {
 	apiURL     string
 	authURL    string
 	billingURL string
+
+	mu            sync.Mutex
+	tokenURL      string
+	tokenURLUntil time.Time
+
+	sleep func(context.Context, time.Duration) error // test hook; nil uses a real timer
 }
 
 var _ upstream.OAuth = (*Grok)(nil)

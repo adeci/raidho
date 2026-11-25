@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"slices"
 	"sync"
 	"time"
 
@@ -36,13 +37,22 @@ type Keys struct {
 	store *store.Store
 	now   func() time.Time
 
+	// Lock order: writeMu, then mu. writeMu serializes store mutations and the
+	// matching in-memory cache updates so concurrent mutations cannot reorder
+	// and resurrect revoked keys.
+	writeMu  sync.Mutex
 	mu       sync.Mutex
 	byHash   map[[sha256.Size]byte]store.Key // active keys
 	inflight map[int64]int
 }
 
 func New(ctx context.Context, st *store.Store, now func() time.Time) (*Keys, error) {
-	k := &Keys{store: st, now: now, inflight: map[int64]int{}}
+	k := &Keys{
+		store:    st,
+		now:      now,
+		byHash:   map[[sha256.Size]byte]store.Key{},
+		inflight: map[int64]int{},
+	}
 	if err := k.load(ctx); err != nil {
 		return nil, err
 	}
@@ -91,32 +101,58 @@ func (k *Keys) Create(ctx context.Context, name string, capacity int, allow []st
 	}
 	secret := prefix + hex.EncodeToString(randomBytes(32))
 	sum := sha256.Sum256([]byte(secret))
-	key := Key{Name: name, CreatedAt: k.now(), Cap: capacity, Allow: allow}
-	key.ID, err = k.store.InsertKey(ctx, store.Key{Name: name, Hash: sum[:], CreatedAt: key.CreatedAt, Cap: capacity, Allow: allow})
+
+	k.writeMu.Lock()
+	defer k.writeMu.Unlock()
+	createdAt := k.now()
+	row := store.Key{Name: name, Hash: sum[:], CreatedAt: createdAt, Cap: capacity, Allow: allow}
+	id, err := k.store.InsertKey(ctx, row)
 	if err != nil {
 		return "", Key{}, err
 	}
-	if err := k.load(ctx); err != nil {
-		return "", Key{}, err
-	}
-	return secret, key, nil
+	row.ID = id
+	k.mu.Lock()
+	k.byHash[sum] = row
+	k.mu.Unlock()
+	return secret, Key{ID: id, Name: name, CreatedAt: createdAt, Cap: capacity, Allow: slices.Clone(allow)}, nil
 }
 
 func (k *Keys) Revoke(ctx context.Context, name string) error {
+	k.writeMu.Lock()
+	defer k.writeMu.Unlock()
 	if err := k.store.RevokeKey(ctx, name, k.now()); err != nil {
 		return err
 	}
-	return k.load(ctx)
+	k.mu.Lock()
+	for sum, r := range k.byHash {
+		if r.Name == name {
+			delete(k.byHash, sum)
+			break
+		}
+	}
+	k.mu.Unlock()
+	return nil
 }
 
 func (k *Keys) SetCap(ctx context.Context, name string, capacity int) error {
 	if capacity < 1 {
 		return errors.New("in-flight cap must be at least 1")
 	}
+	k.writeMu.Lock()
+	defer k.writeMu.Unlock()
 	if err := k.store.SetKeyCap(ctx, name, capacity); err != nil {
 		return err
 	}
-	return k.load(ctx)
+	k.mu.Lock()
+	for sum, r := range k.byHash {
+		if r.Name == name {
+			r.Cap = capacity
+			k.byHash[sum] = r
+			break
+		}
+	}
+	k.mu.Unlock()
+	return nil
 }
 
 func (k *Keys) SetAllow(ctx context.Context, name string, allow []string) error {
@@ -124,10 +160,21 @@ func (k *Keys) SetAllow(ctx context.Context, name string, allow []string) error 
 	if err != nil {
 		return err
 	}
+	k.writeMu.Lock()
+	defer k.writeMu.Unlock()
 	if err := k.store.SetKeyAllow(ctx, name, allow); err != nil {
 		return err
 	}
-	return k.load(ctx)
+	k.mu.Lock()
+	for sum, r := range k.byHash {
+		if r.Name == name {
+			r.Allow = allow
+			k.byHash[sum] = r
+			break
+		}
+	}
+	k.mu.Unlock()
+	return nil
 }
 
 // List includes revoked keys.

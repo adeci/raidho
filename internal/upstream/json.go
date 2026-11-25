@@ -20,8 +20,10 @@ func EditJSON(body []byte, edit func(fields map[string]json.RawMessage) error) (
 	}
 	// As in encoding/json, the last of duplicate keys wins.
 	orig := make(map[string]json.RawMessage, len(members))
-	for _, m := range members {
+	last := make(map[string]int, len(members))
+	for i, m := range members {
 		orig[m.key] = body[m.value:m.end]
+		last[m.key] = i
 	}
 	fields := maps.Clone(orig)
 	if err := edit(fields); err != nil {
@@ -34,10 +36,17 @@ func EditJSON(body []byte, edit func(fields map[string]json.RawMessage) error) (
 	}
 
 	var kept []member
-	for _, m := range members {
-		if _, ok := fields[m.key]; ok {
-			kept = append(kept, m)
+	for i, m := range members {
+		v, ok := fields[m.key]
+		if !ok {
+			continue
 		}
+		// Drop earlier duplicates of a key that edit replaced, even when the
+		// new bytes happen to match the last duplicate's original bytes.
+		if !sameSlice(v, orig[m.key]) && i != last[m.key] {
+			continue
+		}
+		kept = append(kept, m)
 	}
 	var added []string
 	for _, k := range slices.Sorted(maps.Keys(fields)) {
@@ -68,7 +77,7 @@ func EditJSON(body []byte, edit func(fields map[string]json.RawMessage) error) (
 	out.Write(body[open+1 : members[0].start])
 	for i, m := range kept {
 		out.Write(body[m.start:m.value])
-		if v := fields[m.key]; bytes.Equal(v, orig[m.key]) {
+		if v := fields[m.key]; sameSlice(v, orig[m.key]) {
 			out.Write(body[m.value:m.end])
 		} else {
 			out.Write(v)
@@ -79,6 +88,10 @@ func EditJSON(body []byte, edit func(fields map[string]json.RawMessage) error) (
 	}
 	out.Write(body[members[len(members)-1].end:])
 	return out.Bytes(), nil
+}
+
+func sameSlice(a, b json.RawMessage) bool {
+	return len(a) == len(b) && (len(a) == 0 || &a[0] == &b[0])
 }
 
 // member offsets: start is the key's opening quote, value..end the value,

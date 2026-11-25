@@ -48,6 +48,7 @@ func ParseAllow(rules []string) ([]string, error) {
 
 // Allows reports whether the key may use model, an id as upstream lists it.
 func (k Key) Allows(upstream, model string) bool {
+	upstream = strings.ToLower(upstream)
 	model = strings.ToLower(model)
 	for _, r := range k.Allow {
 		if r == AllowAll {

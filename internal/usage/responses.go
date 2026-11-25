@@ -32,10 +32,26 @@ type responseObject struct {
 	} `json:"incomplete_details"`
 }
 
+type responsesItem struct {
+	Type      string          `json:"type"`
+	Status    string          `json:"status"`
+	Content   json.RawMessage `json:"content"`
+	Summary   json.RawMessage `json:"summary"`
+	Arguments string          `json:"arguments"`
+	Input     string          `json:"input"`
+}
+
+func (it responsesItem) hasOutput() bool {
+	return it.Arguments != "" || it.Input != "" || isNonEmptyArray(it.Content) || isNonEmptyArray(it.Summary)
+}
+
 func (t *Tap) responsesEvent(name string, data []byte) {
 	var ev struct {
-		Type     string         `json:"type"`
-		Response responseObject `json:"response"`
+		Type      string         `json:"type"`
+		Response  responseObject `json:"response"`
+		Item      responsesItem  `json:"item"`
+		Text      string         `json:"text"`
+		Arguments string         `json:"arguments"`
 	}
 	if json.Unmarshal(data, &ev) != nil || ev.Type == "" {
 		ev.Type = name
@@ -48,10 +64,24 @@ func (t *Tap) responsesEvent(name string, data []byte) {
 		t.setTerminal(Failed, cmp.Or(objectCode(ev.Response.Error), "failed"))
 	case "response.incomplete":
 		t.setTerminal(Incomplete, ev.Response.incompleteReason())
+	case "response.cancelled":
+		t.setTerminal(Incomplete, "cancelled")
 	case "error":
 		t.setTerminal(Failed, cmp.Or(streamErrorCode(data), "error"))
 	default:
-		if ev.Type == "response.output_item.added" || strings.HasSuffix(ev.Type, ".delta") {
+		switch {
+		case strings.HasSuffix(ev.Type, ".delta"):
+			t.sawOutput = true
+		case ev.Type == "response.output_item.added":
+			if ev.Item.hasOutput() {
+				t.sawOutput = true
+			}
+		case ev.Type == "response.output_item.done":
+			if ev.Item.hasOutput() || (ev.Item.Type == "function_call" && ev.Item.Status == "completed") {
+				t.sawOutput = true
+			}
+		case ev.Type == "response.output_text.done" && ev.Text != "",
+			ev.Type == "response.function_call_arguments.done" && ev.Arguments != "":
 			t.sawOutput = true
 		}
 	}
@@ -82,6 +112,8 @@ func (t *Tap) responsesBody(body []byte) {
 		t.setTerminal(Failed, cmp.Or(objectCode(r.Error), "failed"))
 	case r.Status == "incomplete":
 		t.setTerminal(Incomplete, r.incompleteReason())
+	case r.Status == "cancelled":
+		t.setTerminal(Incomplete, "cancelled")
 	default:
 		t.setTerminal(Completed, "")
 	}
@@ -112,13 +144,21 @@ func responsesTokens(raw json.RawMessage) Tokens {
 	}
 	t := Tokens{Output: count(u.OutputTokens)}
 	if d := u.InputTokensDetails; d != nil {
-		t.Input = minus(count(u.InputTokens), count(d.CachedTokens), count(d.CacheWriteTokens))
 		t.CacheRead = count(d.CachedTokens)
-		if w := d.CacheWriteTokensDetails; w != nil {
+		var cacheWriteTotal *int64
+		if w := d.CacheWriteTokensDetails; w != nil && (count(w.TTL30m) != nil || count(w.TTL12h) != nil) {
 			t.CacheWrite, t.CacheWriteLong = count(w.TTL30m), count(w.TTL12h)
+			if cw := count(d.CacheWriteTokens); cw != nil {
+				cacheWriteTotal = cw
+			} else {
+				sum := Val(t.CacheWrite) + Val(t.CacheWriteLong)
+				cacheWriteTotal = &sum
+			}
 		} else {
 			t.CacheWrite = count(d.CacheWriteTokens)
+			cacheWriteTotal = t.CacheWrite
 		}
+		t.Input = minus(count(u.InputTokens), t.CacheRead, cacheWriteTotal)
 	} else {
 		t.Input = count(u.InputTokens)
 	}

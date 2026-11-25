@@ -1,6 +1,7 @@
 package upstream
 
 import (
+	"math"
 	"net/http"
 	"testing"
 	"time"
@@ -51,7 +52,12 @@ func TestClassify(t *testing.T) {
 
 func TestRetryAfterRejectsNonsense(t *testing.T) {
 	now := time.Date(2026, 11, 22, 10, 0, 0, 0, time.UTC)
-	for _, v := range []string{"", "0", "-5", "soon", "Sun, 22 Nov 2026 09:00:00 GMT", "99999999999"} {
+	for _, v := range []string{
+		"", "0", "-5", "soon", "NaN", "Inf", "+Inf", "-Inf",
+		"Sun, 22 Nov 2026 09:00:00 GMT",
+		"Fri, 22 Nov 2030 10:00:00 GMT", // beyond 366-day cap
+		"99999999999",
+	} {
 		h := http.Header{}
 		h.Set("Retry-After", v)
 		if until, ok := RetryAfter(h, now); ok {
@@ -84,5 +90,19 @@ func TestQuota(t *testing.T) {
 	}
 	if (&Quota{Windows: []Window{{Name: "x", Used: 0.1}}}).Headroom() {
 		t.Error("headroom without any shared window")
+	}
+	rejected := &Quota{Windows: []Window{
+		{Name: "5h", Used: 0.99, ResetsAt: now.Add(2 * time.Hour), Shared: true, Status: "rejected"},
+		{Name: "7d", Used: 0.1, ResetsAt: now.Add(24 * time.Hour), Shared: true, Status: "allowed"},
+	}}
+	if rejected.Headroom() {
+		t.Error("a rejected shared window reports headroom")
+	}
+	if got := rejected.ExhaustedUntil(now); !got.Equal(now.Add(2 * time.Hour)) {
+		t.Errorf("rejected ExhaustedUntil = %v, want %v", got, now.Add(2*time.Hour))
+	}
+	nan := &Quota{Windows: []Window{{Name: "5h", Used: math.NaN(), Shared: true}}}
+	if nan.Headroom() {
+		t.Error("NaN utilization reports headroom")
 	}
 }
