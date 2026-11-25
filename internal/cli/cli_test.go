@@ -94,8 +94,19 @@ var fixtures = map[string]any{
 	"GET /api/upstreams": web.UpstreamsResponse{Upstreams: []web.Upstream{
 		{Name: "groq", BaseURL: "https://api.groq.com/openai", Auth: "bearer", HasKey: true, Formats: []upstream.Format{upstream.Chat}, PriceProvider: "groq"},
 	}},
-	"GET /api/prices": web.PricesResponse{Status: prices.Status{FetchedAt: now, Models: 1}, Prices: map[string]prices.Price{
+	"GET /api/prices": web.PricesResponse{Now: now, Status: prices.Status{FetchedAt: now.Add(-15 * time.Minute), Models: 1}, Prices: map[string]prices.Price{
 		"anthropic/claude-opus-5-5": {Rates: prices.Rates{Input: 4, Output: 20}, Tiers: []prices.Tier{{Size: 200_000, Rates: prices.Rates{Input: 8, Output: 30}}}},
+	}},
+	"GET /api/admin/accounts": web.AdminAccountsResponse{Now: now, Accounts: []web.AdminAccount{
+		{
+			Label: "work@example.com",
+			Account: web.Account{View: pool.View{
+				Key: pool.Key{Upstream: "claude", Account: 3}, Kind: upstream.KindClaude, Alias: "work", Plan: "max", State: pool.Healthy,
+			}},
+		},
+		{
+			Account: web.Account{View: pool.View{Key: pool.Key{Upstream: "local"}, Kind: upstream.KindStatic, Alias: "local", State: pool.Healthy}, Auth: "none"},
+		},
 	}},
 	"POST /api/admin/keys":               web.CreateKeyResponse{Key: keys.Key{Name: "ci", Cap: 4, Allow: []string{"claude/*"}}, Secret: "raidho_" + strings.Repeat("ab", 32)},
 	"POST /api/admin/keys/ci/revoke":     nil,
@@ -105,8 +116,20 @@ var fixtures = map[string]any{
 	"POST /api/admin/accounts/3/alias":   nil,
 	"DELETE /api/admin/upstreams/groq":   nil,
 	"POST /api/admin/upstreams":          web.UpstreamResponse{Upstream: web.Upstream{Name: "groq"}, Models: 12},
-	"POST /api/admin/models/refresh":     web.RefreshModelsResponse{Catalog: []catalog.Status{{Upstream: "claude", Models: 4}}, Error: "groq: 503"},
+	"PUT /api/admin/upstreams/groq":      web.UpstreamResponse{Upstream: web.Upstream{Name: "groq"}, Models: 14},
+	"POST /api/admin/models/refresh":     web.RefreshModelsResponse{Now: now, Catalog: []catalog.Status{{Upstream: "claude", Models: 4, RefreshedAt: now.Add(-3 * time.Minute)}}, Error: "groq: 503"},
+	"POST /api/admin/prices/refresh":     web.RefreshPricesResponse{Now: now, Status: prices.Status{FetchedAt: now.Add(-2 * time.Minute), Models: 7}, Repriced: 5},
 	"POST /api/admin/accounts/3/relogin": web.LoginResponse{LoginID: "relog", Kind: "claude", URL: "https://claude.test/authorize"},
+	"POST /api/admin/accounts/3/refresh-quota": web.AccountResponse{
+		Now: now,
+		Account: web.AdminAccount{
+			Label: "work@example.com",
+			Account: web.Account{View: pool.View{
+				Key: pool.Key{Upstream: "claude", Account: 3}, Kind: upstream.KindClaude, Alias: "work", Plan: "max", State: pool.Healthy,
+				Quota: &upstream.Quota{ObservedAt: now.Add(-30 * time.Second), Windows: []upstream.Window{{Name: "5h", Used: 0.4, ResetsAt: now.Add(2 * time.Hour)}}},
+			}},
+		},
+	},
 }
 
 type seen struct {
@@ -286,12 +309,17 @@ func TestCommands(t *testing.T) {
 		{name: "models", args: []string{"models"}, out: []string{"claude-opus-5-5", "1.0M", "$4", "$20", "$0.4", "local/qwen3", "free", "codex-auto-review (hidden)"}},
 		{
 			name: "models refresh error", args: []string{"models", "refresh"}, token: "tok",
-			out: []string{"UPSTREAM", "claude"}, code: exitError, errOut: []string{"groq: 503"},
+			out: []string{"UPSTREAM", "claude", "3m 00s ago"}, code: exitError, errOut: []string{"groq: 503"},
 		},
-		{name: "prices", args: []string{"prices"}, out: []string{"prices: 1 models from models.dev", "anthropic/claude-opus-5-5", ">200k: $8/$30"}},
+		{name: "prices", args: []string{"prices"}, out: []string{"prices: 1 models from models.dev, fetched 15m 00s ago", "anthropic/claude-opus-5-5", ">200k: $8/$30"}},
+		{
+			name: "prices refresh", args: []string{"prices", "refresh"}, token: "tok",
+			out:   []string{"prices: 7 models from models.dev, fetched 2m 00s ago", "repriced 5 ledger rows"},
+			calls: []string{"POST /api/admin/prices/refresh"},
+		},
 		{name: "upstreams", args: []string{"upstreams"}, out: []string{"groq", "https://api.groq.com/openai", "stored", "chat"}},
 		{
-			name: "upstreams add", args: []string{"upstreams", "add", "groq", "--url", "https://api.groq.com/openai", "--formats", "chat,responses", "--price-provider", "groq"},
+			name: "upstreams add", args: []string{"upstreams", "add", "groq", "--base-url", "https://api.groq.com/openai", "--formats", "chat,responses", "--price-provider", "groq"},
 			token: "tok", stdin: "sk-secret\n", out: []string{"added upstream groq: 12 models"},
 			check: func(t *testing.T, reqs []seen) {
 				b := reqs[0].body
@@ -302,16 +330,91 @@ func TestCommands(t *testing.T) {
 			},
 		},
 		{
-			name: "upstreams add local", args: []string{"upstreams", "add", "groq", "--url", "http://127.0.0.1:8080", "--auth", "none"}, token: "tok",
+			name: "upstreams add local", args: []string{"upstreams", "add", "groq", "--base-url", "http://127.0.0.1:8080", "--auth", "none"}, token: "tok",
 			check: func(t *testing.T, reqs []seen) {
 				if b := reqs[0].body; b["api_key"] != "" || b["auth"] != "none" || fmt.Sprint(b["formats"]) != "[chat]" {
 					t.Errorf("body = %v", b)
 				}
 			},
 		},
-		{name: "upstreams add without key", args: []string{"upstreams", "add", "groq", "--url", "https://x"}, token: "tok", code: exitUsage, errOut: []string{"no API key on stdin"}},
-		{name: "upstreams add without url", args: []string{"upstreams", "add", "groq"}, token: "tok", code: exitUsage, errOut: []string{"--url is required"}},
+		{name: "upstreams add without key", args: []string{"upstreams", "add", "groq", "--base-url", "https://x"}, token: "tok", code: exitUsage, errOut: []string{"no API key on stdin"}},
+		{name: "upstreams add without base-url", args: []string{"upstreams", "add", "groq"}, token: "tok", code: exitUsage, errOut: []string{"--base-url is required"}},
+		{
+			name: "upstreams edit partial preserves fields", args: []string{"upstreams", "edit", "groq", "--formats", "chat,responses"},
+			token: "tok", out: []string{"updated upstream groq: 14 models"},
+			calls: []string{"GET /api/upstreams", "PUT /api/admin/upstreams/groq"},
+			check: func(t *testing.T, reqs []seen) {
+				b := reqs[1].body
+				if b["base_url"] != "https://api.groq.com/openai" || b["auth"] != "bearer" || b["api_key"] != "" ||
+					fmt.Sprint(b["formats"]) != "[chat responses]" || b["price_provider"] != "groq" {
+					t.Errorf("body = %v", b)
+				}
+			},
+		},
+		{
+			name: "upstreams edit clear price-provider and rotate key", args: []string{"upstreams", "edit", "groq", "--price-provider", "", "--read-key"},
+			token: "tok", stdin: "sk-rotated\n", out: []string{"updated upstream groq: 14 models"},
+			calls: []string{"GET /api/upstreams", "PUT /api/admin/upstreams/groq"},
+			check: func(t *testing.T, reqs []seen) {
+				b := reqs[1].body
+				if b["api_key"] != "sk-rotated" || b["price_provider"] != "" || b["base_url"] != "https://api.groq.com/openai" {
+					t.Errorf("body = %v", b)
+				}
+			},
+		},
+		{name: "upstreams edit no flags", args: []string{"upstreams", "edit", "groq"}, token: "tok", code: exitUsage, errOut: []string{"nothing to change"}},
+		{name: "upstreams edit read-key with auth none", args: []string{"upstreams", "edit", "groq", "--auth", "none", "--read-key"}, token: "tok", code: exitUsage, errOut: []string{"--read-key cannot be used with --auth none"}},
+		{name: "upstreams edit unknown", args: []string{"upstreams", "edit", "missing", "--auth", "none"}, token: "tok", code: exitError, errOut: []string{`no static upstream "missing"`}},
 		{name: "upstreams remove", args: []string{"upstreams", "remove", "groq"}, token: "tok", out: []string{"removed upstream groq"}, calls: []string{"DELETE /api/admin/upstreams/groq"}},
+		{
+			name: "usage with from and to", args: []string{"usage", "--from", "2026-11-01T00:00:00Z", "--to", "2026-11-22T00:00:00Z"},
+			check: func(t *testing.T, reqs []seen) {
+				q := reqs[0].query
+				if q["from"] != "2026-11-01T00:00:00Z" || q["to"] != "2026-11-22T00:00:00Z" {
+					t.Errorf("query = %v", q)
+				}
+			},
+		},
+		{
+			name: "requests with request from to", args: []string{"requests", "--request", "0123456789abcdef", "--from", "2026-11-20T00:00:00Z", "--to", "2026-11-22T12:00:00Z"},
+			check: func(t *testing.T, reqs []seen) {
+				q := reqs[0].query
+				if q["request"] != "0123456789abcdef" || q["from"] != "2026-11-20T00:00:00Z" || q["to"] != "2026-11-22T12:00:00Z" {
+					t.Errorf("query = %v", q)
+				}
+			},
+		},
+		{
+			name: "accounts without token omits label", args: []string{"accounts"},
+			out:   []string{"ACCOUNT", "work", "local"},
+			calls: []string{"GET /api/accounts"},
+		},
+		{
+			name: "accounts with token shows label", args: []string{"accounts"}, token: "tok",
+			out:   []string{"LABEL", "work@example.com", "local"},
+			calls: []string{"GET /api/admin/accounts"},
+		},
+		{
+			name: "accounts falls back on 401 without --admin", args: []string{"accounts"}, token: "bad",
+			handlers: map[string]http.HandlerFunc{"GET /api/admin/accounts": errorWith(401, "admin login required")},
+			out:      []string{"work", "local"},
+			calls:    []string{"GET /api/admin/accounts", "GET /api/accounts"},
+		},
+		{
+			name: "accounts --admin requires token", args: []string{"accounts", "--admin"},
+			code: exitUsage, errOut: []string{"set RAIDHO_ADMIN_TOKEN"},
+		},
+		{
+			name: "accounts --admin does not fall back on 401", args: []string{"accounts", "--admin"}, token: "bad",
+			handlers: map[string]http.HandlerFunc{"GET /api/admin/accounts": errorWith(401, "admin login required")},
+			code:     exitError, errOut: []string{"admin login required"},
+			calls: []string{"GET /api/admin/accounts"},
+		},
+		{
+			name: "accounts refresh uses server now and shows label", args: []string{"accounts", "refresh", "3"}, token: "tok",
+			out:   []string{"LABEL", "work@example.com", "5h 60% (2h 00m)", "30s ago"},
+			calls: []string{"POST /api/admin/accounts/3/refresh-quota"},
+		},
 		{
 			name: "accounts enable by alias", args: []string{"accounts", "enable", "work"}, token: "tok", out: []string{"account work: enabled"},
 			calls: []string{"GET /api/accounts", "POST /api/admin/accounts/3/enable"},
@@ -578,4 +681,216 @@ func TestLiveRefused(t *testing.T) {
 	if res.code != exitError || !strings.Contains(res.errOut, "live feed unavailable") {
 		t.Errorf("code %d, stderr %q", res.code, res.errOut)
 	}
+}
+
+func TestArgParserEdgeCases(t *testing.T) {
+	srv, f := newFake(t, nil)
+
+	t.Run("global --url before upstreams add --base-url does not collide", func(t *testing.T) {
+		res := runCLI(context.Background(), "http://127.0.0.1:1", "tok", "sk-123\n",
+			"--url", srv.URL, "upstreams", "add", "groq", "--base-url", "https://api.groq.com/openai")
+		if res.code != exitOK {
+			t.Fatalf("code %d, stderr %q", res.code, res.errOut)
+		}
+		reqs := f.requests()
+		last := reqs[len(reqs)-1]
+		if last.method != "POST" || last.path != "/api/admin/upstreams" || last.body["base_url"] != "https://api.groq.com/openai" {
+			t.Fatalf("req = %+v", last)
+		}
+	})
+
+	t.Run("unknown flag before command is rejected instead of misdispatching", func(t *testing.T) {
+		res := runCLI(context.Background(), srv.URL, "", "", "--key", "status", "usage")
+		if res.code != exitUsage || !strings.Contains(res.errOut, "flag provided but not defined") {
+			t.Fatalf("code %d, stderr %q", res.code, res.errOut)
+		}
+	})
+
+	t.Run("-- terminates flag parsing for all subsequent dash-prefixed args", func(t *testing.T) {
+		res := runCLI(context.Background(), srv.URL, "tok", "", "keys", "cap", "--", "-name", "-8")
+		// "-name" and "-8" must both be treated as positional args (so "-8" fails
+		// server/validation or parses as cap -8, NOT as an unknown flag "-8").
+		if strings.Contains(res.errOut, "flag provided but not defined") {
+			t.Fatalf("-- failed to stop flag parsing: %q", res.errOut)
+		}
+		reqs := f.requests()
+		last := reqs[len(reqs)-1]
+		if last.path != "/api/admin/keys/-name/cap" || last.body["inflight_cap"] != -8.0 {
+			t.Fatalf("req = %+v", last)
+		}
+	})
+
+	t.Run("-- after -- does not treat --help as a flag", func(t *testing.T) {
+		res := runCLI(context.Background(), srv.URL, "tok", "", "keys", "create", "--", "--help")
+		if res.code != exitOK {
+			t.Fatalf("code %d, out %q, err %q", res.code, res.out, res.errOut)
+		}
+		reqs := f.requests()
+		last := reqs[len(reqs)-1]
+		if last.body["name"] != "--help" {
+			t.Fatalf("body = %+v", last.body)
+		}
+	})
+
+	t.Run("-- as a flag value does not prematurely stop flag parsing", func(t *testing.T) {
+		res := runCLI(context.Background(), srv.URL, "", "", "usage", "--key", "--", "--by", "model")
+		if res.code != exitOK {
+			t.Fatalf("code %d, stderr %q", res.code, res.errOut)
+		}
+		reqs := f.requests()
+		last := reqs[len(reqs)-1]
+		if last.query["key"] != "--" || last.query["by"] != "model" {
+			t.Fatalf("query = %+v", last.query)
+		}
+	})
+
+	t.Run("help unknown subcommand exits 2", func(t *testing.T) {
+		res := runCLI(context.Background(), srv.URL, "", "", "help", "keys", "frob")
+		if res.code != exitUsage || !strings.Contains(res.errOut, `unknown command "keys frob"`) {
+			t.Fatalf("code %d, stderr %q", res.code, res.errOut)
+		}
+	})
+
+	t.Run("keys allow help documents 404 model_not_found instead of 403", func(t *testing.T) {
+		for _, args := range [][]string{{"keys", "create", "--help"}, {"keys", "allow", "--help"}} {
+			res := runCLI(context.Background(), srv.URL, "", "", args...)
+			if res.code != exitOK || !strings.Contains(res.out, "404 model_not_found") || strings.Contains(res.out, "403") {
+				t.Fatalf("%v: code %d\n%s", args, res.code, res.out)
+			}
+		}
+	})
+}
+
+func TestLiveReconnectDedupAndNilTokens(t *testing.T) {
+	reconnectDelay = time.Millisecond
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	mk := func(id int64, reqID string, inFlight bool) live.Entry {
+		e := live.Entry{ID: id, RequestID: reqID, TS: now, Key: "ci", Model: "claude-opus-5-5", Upstream: "claude", Account: "work", Sticky: "bound", Stream: true, InFlight: inFlight}
+		if !inFlight {
+			e.Status, e.Outcome, e.DurationMS = 200, "completed", 1200
+			e.Tokens = usage.Tokens{Input: new(int64(500)), Output: new(int64(50))}
+		}
+		return e
+	}
+	rejected := live.Entry{
+		ID: 5, RequestID: "r5", TS: now, Key: "ci", Model: "claude-opus-5-5",
+		Status: 429, Outcome: "rejected", ErrorCode: "pool_saturated", DurationMS: 3,
+	}
+
+	var conns int
+	srv, _ := newFake(t, map[string]http.HandlerFunc{"GET /api/live": func(w http.ResponseWriter, r *http.Request) {
+		conns++
+		w.Header().Set("Content-Type", "text/event-stream")
+		send := func(event string, v any) {
+			data, _ := json.Marshal(v)
+			fmt.Fprintf(w, "event: %s\ndata: %s\n\n", event, data)
+		}
+		switch conns {
+		case 1:
+			send("snapshot", web.LiveSnapshot{
+				Now:      now,
+				Recent:   []live.Entry{mk(1, "r1", false), mk(2, "r2", false)},
+				InFlight: []live.Entry{mk(3, "r3", true)},
+			})
+			// Overlap duplicates from subscribe-before-snapshot must be ignored.
+			send("end", mk(2, "r2", false))
+			send("start", mk(3, "r3", true))
+			send("start", mk(4, "r4", true))
+			send("end", mk(3, "r3", false))
+		case 2:
+			// Reconnect snapshot repeats 1..3, includes 4 which finished during
+			// disconnect, a nil-token rejection 5, and new in-flight 6.
+			send("snapshot", web.LiveSnapshot{
+				Now:      now,
+				Recent:   []live.Entry{mk(1, "r1", false), mk(2, "r2", false), mk(3, "r3", false), mk(4, "r4", false), rejected},
+				InFlight: []live.Entry{mk(6, "r6", true)},
+			})
+		default:
+			cancel()
+			<-r.Context().Done()
+		}
+	}})
+
+	res := runCLI(ctx, srv.URL, "", "", "live", "--last", "1")
+	if res.code != exitOK {
+		t.Fatalf("code %d, stderr %q", res.code, res.errOut)
+	}
+	lines := strings.Split(strings.TrimSpace(res.out), "\n")
+	// Expected unique lines:
+	// 0: end (2) from conn1 snapshot (--last 1 skipped 1)
+	// 1: run (3) from conn1 snapshot
+	// 2: start (4) from conn1 stream
+	// 3: end (3) from conn1 stream
+	// 4: end (4) from conn2 snapshot (1..3 deduped!)
+	// 5: end (5) rejection with "- in (- cache)  - out"
+	// 6: run (6) from conn2 snapshot
+	if len(lines) != 7 {
+		t.Fatalf("want 7 deduplicated lines, got %d:\n%s", len(lines), res.out)
+	}
+	if !strings.Contains(lines[5], "429 rejected pool_saturated") ||
+		!strings.Contains(lines[5], "- in (- cache)  - out") {
+		t.Fatalf("rejection line = %q, want '- in (- cache)  - out'", lines[5])
+	}
+	if !strings.Contains(lines[6], "run") {
+		t.Fatalf("last line = %q, want run for id 6", lines[6])
+	}
+}
+
+func TestUnaryTimeout(t *testing.T) {
+	orig := unaryTimeout
+	unaryTimeout = 50 * time.Millisecond
+	t.Cleanup(func() { unaryTimeout = orig })
+
+	t.Run("unary command times out on stalled server", func(t *testing.T) {
+		srv, _ := newFake(t, map[string]http.HandlerFunc{
+			"GET /api/overview": func(w http.ResponseWriter, r *http.Request) {
+				select {
+				case <-r.Context().Done():
+				case <-time.After(time.Second):
+				}
+			},
+		})
+		res := runCLI(context.Background(), srv.URL, "", "", "status")
+		if res.code != exitError || !strings.Contains(res.errOut, "deadline exceeded") {
+			t.Fatalf("code %d, stderr %q", res.code, res.errOut)
+		}
+	})
+
+	t.Run("device-code login is not cut off by unaryTimeout", func(t *testing.T) {
+		srv, _ := newFake(t, map[string]http.HandlerFunc{
+			"POST /api/admin/logins": func(w http.ResponseWriter, r *http.Request) {
+				json.NewEncoder(w).Encode(web.LoginResponse{LoginID: "d1", Kind: "codex", URL: "https://auth.test/device", UserCode: "ABCD", ExpiresAt: time.Now().Add(time.Hour)})
+			},
+			"POST /api/admin/logins/d1": func(w http.ResponseWriter, r *http.Request) {
+				time.Sleep(120 * time.Millisecond)
+				enrolled("codex-1")(w, r)
+			},
+		})
+		res := runCLI(context.Background(), srv.URL, "tok", "", "accounts", "add", "codex")
+		if res.code != exitOK || !strings.Contains(res.out, "enrolled") {
+			t.Fatalf("code %d, out %q, stderr %q", res.code, res.out, res.errOut)
+		}
+	})
+
+	t.Run("live stream is not cut off by unaryTimeout", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		srv, _ := newFake(t, map[string]http.HandlerFunc{
+			"GET /api/live": func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				w.(http.Flusher).Flush()
+				time.Sleep(120 * time.Millisecond)
+				data, _ := json.Marshal(web.LiveSnapshot{Now: now})
+				fmt.Fprintf(w, "event: snapshot\ndata: %s\n\n", data)
+				w.(http.Flusher).Flush()
+				cancel()
+			},
+		})
+		res := runCLI(ctx, srv.URL, "", "", "live")
+		if res.code != exitOK {
+			t.Fatalf("code %d, stderr %q", res.code, res.errOut)
+		}
+	})
 }

@@ -1,6 +1,7 @@
 package live
 
 import (
+	"errors"
 	"testing"
 	"time"
 )
@@ -92,5 +93,89 @@ func TestSlowSubscriberIsDropped(t *testing.T) {
 	}
 	if n != 256 {
 		t.Errorf("received %d events before the channel closed, want the 256 buffered", n)
+	}
+}
+
+func TestPeakAcrossMidnight(t *testing.T) {
+	now := time.Date(2026, 11, 22, 23, 59, 0, 0, time.UTC)
+	f := New(func() time.Time { return now })
+	a := f.Start(Entry{RequestID: "r1"})
+	b := f.Start(Entry{RequestID: "r2"})
+	f.End(Entry{ID: a, RequestID: "r1"})
+
+	// Cross midnight while r2 is still in flight.
+	now = time.Date(2026, 11, 23, 0, 1, 0, 0, time.UTC)
+	peak, at := f.Peak()
+	wantMidnight := time.Date(2026, 11, 23, 0, 0, 0, 0, time.UTC)
+	if peak != 1 || !at.Equal(wantMidnight) {
+		t.Fatalf("after midnight with 1 active: peak=%d at=%v; want 1 at %v", peak, at, wantMidnight)
+	}
+
+	// Ending r2 does not erase today's peak.
+	now = time.Date(2026, 11, 23, 0, 2, 0, 0, time.UTC)
+	f.End(Entry{ID: b, RequestID: "r2"})
+	peak, at = f.Peak()
+	if peak != 1 || !at.Equal(wantMidnight) {
+		t.Errorf("after ending carried-over attempt: peak=%d at=%v; want 1 at %v", peak, at, wantMidnight)
+	}
+
+	// Cross another midnight with nothing in flight.
+	now = time.Date(2026, 11, 24, 0, 1, 0, 0, time.UTC)
+	peak, at = f.Peak()
+	if peak != 0 || !at.IsZero() {
+		t.Errorf("empty new day: peak=%d at=%v; want 0, zero", peak, at)
+	}
+}
+
+func TestCloseAndSubscriberCap(t *testing.T) {
+	f := New(time.Now)
+	cancels := make([]func(), 0, maxSubscribers)
+	var first <-chan Event
+	for i := range maxSubscribers {
+		ch, cancel, err := f.TrySubscribe()
+		if err != nil {
+			t.Fatalf("subscriber %d: %v", i, err)
+		}
+		if i == 0 {
+			first = ch
+		}
+		cancels = append(cancels, cancel)
+	}
+	if ch, cancel, err := f.TrySubscribe(); !errors.Is(err, ErrTooManySubscribers) {
+		t.Fatalf("over cap: err = %v, want ErrTooManySubscribers", err)
+	} else {
+		defer cancel()
+		if _, ok := <-ch; ok {
+			t.Error("over-cap channel should be closed")
+		}
+	}
+
+	// Free one slot, then subscribe again.
+	cancels[maxSubscribers-1]()
+	ch, cancel, err := f.TrySubscribe()
+	if err != nil {
+		t.Fatalf("after freeing slot: %v", err)
+	}
+	defer cancel()
+
+	f.Close()
+	f.Close() // idempotent
+	if _, ok := <-first; ok {
+		t.Error("active subscriber not closed by Close")
+	}
+	if _, ok := <-ch; ok {
+		t.Error("second subscriber not closed by Close")
+	}
+	if after, stop := f.Subscribe(); after != nil {
+		defer stop()
+		if _, ok := <-after; ok {
+			t.Error("Subscribe after Close should return closed channel")
+		}
+	}
+	if _, _, err := f.TrySubscribe(); !errors.Is(err, ErrClosed) {
+		t.Errorf("TrySubscribe after Close: err = %v, want ErrClosed", err)
+	}
+	for _, c := range cancels {
+		c()
 	}
 }

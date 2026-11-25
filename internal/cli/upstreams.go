@@ -59,32 +59,50 @@ Columns:
 }, {
 	path:    "upstreams add",
 	args:    []string{"NAME"},
-	flags:   "--url U [--auth bearer|x-api-key|none] [--formats chat,responses,messages] [--price-provider P]",
+	flags:   "--base-url U [--auth bearer|x-api-key|none] [--formats chat,responses,messages] [--price-provider P]",
 	summary: "add an API provider or local server",
 	help: `Adds a static upstream called NAME (lower-case letters, digits, '.', '_',
-'-') and fetches its model list from <url>/v1/models. Requests go to <url>
-plus the client's path (/v1/chat/completions, /v1/responses, /v1/messages),
-so --url is the part before /v1. Its models become callable as
-NAME/<model id> on the routes of its formats.
+'-') and fetches its model list from <base-url>/v1/models. Requests go to
+<base-url> plus the client's path (/v1/chat/completions, /v1/responses,
+/v1/messages), so --base-url is the part before /v1. Its models become
+callable as NAME/<model id> on the routes of its formats.
 
 The API key is read from stdin when --auth is not none, so it never shows
 up in the process list or shell history:
-  pass show groq | raidho upstreams add groq --url https://api.groq.com/openai \
+  pass show groq | raidho upstreams add groq --base-url https://api.groq.com/openai \
     --formats chat --price-provider groq
-  raidho upstreams add leviathan --url http://leviathan:8080 --auth none \
-    --price-provider free
-
-To change an upstream, use the admin page (or remove and add it again).
-Here --url is the upstream's address; the router's comes from
-RAIDHO_URL.`,
+  raidho upstreams add leviathan --base-url http://leviathan:8080 --auth none \
+    --price-provider free`,
 	admin: true,
 	setup: func(fs *flag.FlagSet, o *opts) {
-		fs.StringVar(&o.baseURL, "url", "", "the upstream's base `URL`")
+		fs.StringVar(&o.baseURL, "base-url", "", "the upstream's base `URL`")
 		fs.StringVar(&o.auth, "auth", "bearer", "how the key is sent: `MODE` bearer, x-api-key or none (default bearer)")
 		fs.StringVar(&o.formats, "formats", "chat", "comma-separated wire `FORMATS` it serves: chat, responses, messages (default chat)")
 		fs.StringVar(&o.price, "price-provider", "", "models.dev provider `P` to price its models by, or free; empty: the prices the upstream lists itself")
 	},
 	run: runAddUpstream,
+}, {
+	path:    "upstreams edit",
+	args:    []string{"NAME"},
+	flags:   "[--base-url U] [--auth bearer|x-api-key|none] [--formats chat,responses,messages] [--price-provider P] [--read-key]",
+	summary: "edit a static upstream (omitted flags keep their current values)",
+	help: `Updates the static upstream NAME and refreshes its model list. Any flag
+omitted keeps the upstream's current value; pass --price-provider "" to
+fall back to the prices the upstream lists itself.
+
+The stored API key is kept unless --read-key is passed (reading the new key
+from stdin) or --auth switches from none to bearer/x-api-key:
+  pass show groq | raidho upstreams edit groq --read-key
+  raidho upstreams edit groq --formats chat,responses`,
+	admin: true,
+	setup: func(fs *flag.FlagSet, o *opts) {
+		fs.StringVar(&o.baseURL, "base-url", "", "the upstream's base `URL`")
+		fs.StringVar(&o.auth, "auth", "", "how the key is sent: `MODE` bearer, x-api-key or none")
+		fs.StringVar(&o.formats, "formats", "", "comma-separated wire `FORMATS` it serves: chat, responses, messages")
+		fs.StringVar(&o.price, "price-provider", "", "models.dev provider `P` to price its models by, free, or empty for own list")
+		fs.BoolVar(&o.readKey, "read-key", false, "read a new API key from stdin")
+	},
+	run: runEditUpstream,
 }, {
 	path:    "upstreams remove",
 	args:    []string{"NAME"},
@@ -97,27 +115,48 @@ RAIDHO_URL.`,
 	},
 }}
 
+func parseFormats(s string) []upstream.Format {
+	var out []upstream.Format
+	for f := range strings.SplitSeq(s, ",") {
+		if f = strings.TrimSpace(f); f != "" {
+			out = append(out, upstream.Format(f))
+		}
+	}
+	return out
+}
+
+func readAPIKey(c *call, name string) (string, error) {
+	if c.interactive {
+		fmt.Fprintf(c.errw, "API key for %s (typing shows it; pipe it in to avoid that): ", name)
+	}
+	line, err := c.in.ReadString('\n')
+	if err != nil && !errors.Is(err, io.EOF) {
+		return "", err
+	}
+	key := strings.TrimSpace(line)
+	if key == "" {
+		return "", usageError("no API key on stdin (use --auth none for a server without one)")
+	}
+	return key, nil
+}
+
 func runAddUpstream(c *call) error {
 	if c.o.baseURL == "" {
-		return usageError("--url is required")
+		return usageError("--base-url is required")
 	}
-	req := web.UpstreamRequest{Name: c.args[0], BaseURL: c.o.baseURL, Auth: c.o.auth, PriceProvider: c.o.price}
-	for f := range strings.SplitSeq(c.o.formats, ",") {
-		if f = strings.TrimSpace(f); f != "" {
-			req.Formats = append(req.Formats, upstream.Format(f))
-		}
+	req := web.UpstreamRequest{
+		Name:          c.args[0],
+		BaseURL:       c.o.baseURL,
+		Auth:          c.o.auth,
+		Formats:       parseFormats(c.o.formats),
+		PriceProvider: c.o.price,
 	}
 	if c.o.auth != "none" {
-		if c.interactive {
-			fmt.Fprintf(c.errw, "API key for %s (typing shows it; pipe it in to avoid that): ", req.Name)
+		key, err := readAPIKey(c, req.Name)
+		if err != nil {
+			return err
 		}
-		line, err := c.in.ReadString('\n')
-		if req.APIKey = strings.TrimSpace(line); req.APIKey == "" {
-			if err != nil && !errors.Is(err, io.EOF) {
-				return err
-			}
-			return usageError("no API key on stdin (use --auth none for a server without one)")
-		}
+		req.APIKey = key
 	}
 	var res web.UpstreamResponse
 	raw, err := c.api.call(c.ctx, "POST", "/api/admin/upstreams", req, &res)
@@ -130,5 +169,66 @@ func runAddUpstream(c *call) error {
 		return nil
 	}
 	fmt.Fprintf(c.out, "added upstream %s: %d models, callable as %s/<model>\n", res.Upstream.Name, res.Models, res.Upstream.Name)
+	return nil
+}
+
+func runEditUpstream(c *call) error {
+	if !c.flagSet("base-url") && !c.flagSet("auth") && !c.flagSet("formats") && !c.flagSet("price-provider") && !c.o.readKey {
+		return usageError("nothing to change: pass at least one of --base-url, --auth, --formats, --price-provider or --read-key")
+	}
+	var list web.UpstreamsResponse
+	if _, err := c.api.call(c.ctx, "GET", "/api/upstreams", nil, &list); err != nil {
+		return err
+	}
+	var cur *web.Upstream
+	for i := range list.Upstreams {
+		if list.Upstreams[i].Name == c.args[0] {
+			cur = &list.Upstreams[i]
+			break
+		}
+	}
+	if cur == nil {
+		return fmt.Errorf("no static upstream %q", c.args[0])
+	}
+	req := web.UpstreamRequest{
+		Name:          cur.Name,
+		BaseURL:       cur.BaseURL,
+		Auth:          cur.Auth,
+		Formats:       cur.Formats,
+		PriceProvider: cur.PriceProvider,
+	}
+	if c.flagSet("base-url") {
+		req.BaseURL = c.o.baseURL
+	}
+	if c.flagSet("auth") {
+		req.Auth = c.o.auth
+	}
+	if c.flagSet("formats") {
+		req.Formats = parseFormats(c.o.formats)
+	}
+	if c.flagSet("price-provider") {
+		req.PriceProvider = c.o.price
+	}
+	if c.o.readKey && req.Auth == "none" {
+		return usageError("--read-key cannot be used with --auth none")
+	}
+	if c.o.readKey || (req.Auth != "none" && !cur.HasKey) {
+		key, err := readAPIKey(c, req.Name)
+		if err != nil {
+			return err
+		}
+		req.APIKey = key
+	}
+	var res web.UpstreamResponse
+	raw, err := c.api.call(c.ctx, "PUT", "/api/admin/upstreams/"+url.PathEscape(cur.Name), req, &res)
+	if err != nil || c.o.json {
+		c.maybeJSON(raw, err)
+		return err
+	}
+	if res.ModelsError != "" {
+		fmt.Fprintf(c.out, "updated upstream %s, but listing its models failed: %s\n", res.Upstream.Name, res.ModelsError)
+		return nil
+	}
+	fmt.Fprintf(c.out, "updated upstream %s: %d models, callable as %s/<model>\n", res.Upstream.Name, res.Models, res.Upstream.Name)
 	return nil
 }

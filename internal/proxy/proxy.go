@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/adeci/raidho/internal/catalog"
@@ -46,8 +47,14 @@ type Deps struct {
 func New(d Deps) *Proxy { return &Proxy{d} }
 
 func (p *Proxy) Routes(mux *http.ServeMux) {
+	logUnauthorized := func(r *http.Request) {
+		if p.Log != nil {
+			p.Log.Warn("unauthorized request", "path", r.URL.Path, "user_agent", truncateRunes(strings.TrimSpace(r.UserAgent()), 128))
+		}
+	}
 	handle := func(pattern string, route upstream.Route, path string) {
 		deny := func(w http.ResponseWriter, r *http.Request) {
+			logUnauthorized(r)
 			writeError(w, route.Format(), http.StatusUnauthorized, codeInvalidKey, "missing or unknown client key")
 		}
 		mux.Handle(pattern, p.Keys.Require(deny, p.handler(route, path)))
@@ -59,6 +66,7 @@ func (p *Proxy) Routes(mux *http.ServeMux) {
 	handle("POST /v1/responses", upstream.RouteResponses, "/v1/responses")
 	handle("POST /v1/chat/completions", upstream.RouteChat, "/v1/chat/completions")
 	denyModels := func(w http.ResponseWriter, r *http.Request) {
+		logUnauthorized(r)
 		f := upstream.Responses
 		if anthropicStyle(r) {
 			f = upstream.Messages
@@ -170,6 +178,9 @@ func (p *Proxy) serve(w http.ResponseWriter, r *http.Request, rq *request, targe
 	tried := map[pool.Key]bool{}
 	var last *response
 	for {
+		if r.Context().Err() != nil {
+			return
+		}
 		pick, err := p.Pool.Select(target, rq.session, rq.key.ID, tried)
 		if err != nil {
 			switch sat, saturated := errors.AsType[*pool.SaturatedError](err); {
@@ -189,8 +200,7 @@ func (p *Proxy) serve(w http.ResponseWriter, r *http.Request, rq *request, targe
 			return
 		}
 		tried[pick.Key] = true
-		done, failed := p.attempt(w, r, rq, pick, ureq)
-		p.Pool.Release(pick.Key)
+		done, failed := p.runAttempt(w, r, rq, pick, ureq)
 		if done {
 			return
 		}
@@ -198,6 +208,11 @@ func (p *Proxy) serve(w http.ResponseWriter, r *http.Request, rq *request, targe
 			last = failed
 		}
 	}
+}
+
+func (p *Proxy) runAttempt(w http.ResponseWriter, r *http.Request, rq *request, pick pool.Pick, ureq *upstream.Request) (bool, *response) {
+	defer p.Pool.Release(pick.Key)
+	return p.attempt(w, r, rq, pick, ureq)
 }
 
 // retryAfter is in whole seconds, at least 1.

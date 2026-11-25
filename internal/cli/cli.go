@@ -27,11 +27,12 @@ type opts struct {
 	json bool
 	help bool
 
-	since, by, key, model, account string
-	limit, last, cap               int
-	before                         int64
-	alias, allow                   string
-	baseURL, auth, formats, price  string
+	since, from, to, by, key, model, account, request string
+	limit, last, cap                                  int
+	before                                            int64
+	alias, allow                                      string
+	baseURL, auth, formats, price                     string
+	admin, readKey                                    bool
 }
 
 type cmd struct {
@@ -46,16 +47,27 @@ type cmd struct {
 }
 
 type call struct {
-	ctx  context.Context
-	in   *bufio.Reader
-	out  io.Writer
-	errw io.Writer
-	api  *client
-	o    *opts
-	args []string
-	now  func() time.Time
+	ctx    context.Context
+	in     *bufio.Reader
+	out    io.Writer
+	errw   io.Writer
+	api    *client
+	o      *opts
+	args   []string
+	set    map[string]bool
+	now    func() time.Time
+	getenv func(string) string
 	// stdin is a terminal, so a command may prompt.
 	interactive bool
+}
+
+func (c *call) flagSet(name string) bool { return c.set[name] }
+
+func (c *call) serverNow(t time.Time) time.Time {
+	if !t.IsZero() {
+		return t
+	}
+	return c.now()
 }
 
 func (c *call) printJSON(raw []byte) {
@@ -74,32 +86,50 @@ func Run(ctx context.Context, args []string) int {
 }
 
 func run(ctx context.Context, args []string, in io.Reader, out, errw io.Writer, getenv func(string) string) int {
-	words := leadingWords(args)
-	if len(words) == 0 || words[0] == "help" {
-		switch {
-		case len(words) > 1:
-			c := lookup(words[1:])
-			if c == nil {
-				fmt.Fprintf(errw, "raidho help: unknown command %q\n", strings.Join(words[1:], " "))
-				return exitUsage
-			}
-			writeHelp(out, c)
-		case len(words) == 0 && !slices.ContainsFunc(args, isHelpFlag):
-			writeTopHelp(errw)
-			return exitUsage
-		default:
-			writeTopHelp(out)
-		}
-		return exitOK
-	}
-	c := lookup(words)
-	if c == nil {
-		fmt.Fprintf(errw, "raidho: unknown command %q\nRun 'raidho --help' for the list of commands.\n", words[0])
+	o := &opts{}
+	gfs := globalFlagSet(o)
+	if err := gfs.Parse(args); err != nil {
+		fmt.Fprintf(errw, "raidho: %v\nRun 'raidho --help' for usage.\n", err)
 		return exitUsage
 	}
-	o := &opts{}
+	rest := gfs.Args()
+	if len(rest) == 0 {
+		if o.help {
+			writeTopHelp(out)
+			return exitOK
+		}
+		writeTopHelp(errw)
+		return exitUsage
+	}
+	if rest[0] == "help" {
+		if len(rest) == 1 {
+			writeTopHelp(out)
+			return exitOK
+		}
+		c := find(strings.Join(rest[1:], " "))
+		if c == nil {
+			fmt.Fprintf(errw, "raidho help: unknown command %q\n", strings.Join(rest[1:], " "))
+			return exitUsage
+		}
+		writeHelp(out, c)
+		return exitOK
+	}
+	var c *cmd
+	var cmdArgs []string
+	if len(rest) >= 2 {
+		if two := find(rest[0] + " " + rest[1]); two != nil {
+			c, cmdArgs = two, rest[2:]
+		}
+	}
+	if c == nil {
+		c, cmdArgs = find(rest[0]), rest[1:]
+	}
+	if c == nil {
+		fmt.Fprintf(errw, "raidho: unknown command %q\nRun 'raidho --help' for the list of commands.\n", rest[0])
+		return exitUsage
+	}
 	fs := flagSet(c, o)
-	pos, err := parse(fs, dropPath(args, c.path))
+	pos, err := parse(fs, cmdArgs)
 	if errors.Is(err, flag.ErrHelp) || o.help {
 		writeHelp(out, c)
 		return exitOK
@@ -114,6 +144,8 @@ func run(ctx context.Context, args []string, in io.Reader, out, errw io.Writer, 
 		fmt.Fprintf(errw, "raidho %s: %v\nRun 'raidho %s --help' for usage.\n", c.path, err, c.path)
 		return exitUsage
 	}
+	set := map[string]bool{}
+	fs.Visit(func(f *flag.Flag) { set[f.Name] = true })
 	base := cmp.Or(o.url, getenv("RAIDHO_URL"), defaultURL)
 	token := ""
 	if c.admin {
@@ -122,7 +154,11 @@ func run(ctx context.Context, args []string, in io.Reader, out, errw io.Writer, 
 			return exitUsage
 		}
 	}
-	err = c.run(&call{ctx: ctx, in: bufio.NewReader(in), out: out, errw: errw, api: newClient(base, token), o: o, args: pos, now: time.Now, interactive: isTerminal(in)})
+	err = c.run(&call{
+		ctx: ctx, in: bufio.NewReader(in), out: out, errw: errw,
+		api: newClient(base, token), o: o, args: pos, set: set,
+		now: time.Now, getenv: getenv, interactive: isTerminal(in),
+	})
 	switch _, bad := errors.AsType[usageError](err); {
 	case err == nil, errors.Is(err, context.Canceled) && ctx.Err() != nil:
 		return exitOK
@@ -139,8 +175,6 @@ type usageError string
 
 func (e usageError) Error() string { return string(e) }
 
-func isHelpFlag(a string) bool { return a == "-h" || a == "--help" || a == "-help" }
-
 func isTerminal(r io.Reader) bool {
 	f, ok := r.(*os.File)
 	if !ok {
@@ -148,35 +182,6 @@ func isTerminal(r io.Reader) bool {
 	}
 	st, err := f.Stat()
 	return err == nil && st.Mode()&os.ModeCharDevice != 0
-}
-
-// leadingWords returns up to three non-flag arguments, skipping the value of
-// a global --url: "help", a noun and a verb at most.
-func leadingWords(args []string) []string {
-	var words []string
-	for i := 0; i < len(args) && len(words) < 3; i++ {
-		a := args[i]
-		switch {
-		case a == "--url" || a == "-url":
-			i++
-		case strings.HasPrefix(a, "-"):
-			if len(words) > 0 {
-				return words
-			}
-		default:
-			words = append(words, a)
-		}
-	}
-	return words
-}
-
-func lookup(words []string) *cmd {
-	if len(words) > 1 {
-		if c := find(words[0] + " " + words[1]); c != nil {
-			return c
-		}
-	}
-	return find(words[0])
 }
 
 func find(path string) *cmd {
@@ -188,17 +193,18 @@ func find(path string) *cmd {
 	return nil
 }
 
-func dropPath(args []string, path string) []string {
-	rest := slices.Clone(args)
-	for w := range strings.FieldsSeq(path) {
-		for i, a := range rest {
-			if a == w {
-				rest = slices.Delete(rest, i, i+1)
-				break
-			}
-		}
-	}
-	return rest
+func globalFlagSet(o *opts) *flag.FlagSet {
+	fs := flag.NewFlagSet("raidho", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	addGlobalFlags(fs, o)
+	return fs
+}
+
+func addGlobalFlags(fs *flag.FlagSet, o *opts) {
+	fs.BoolVar(&o.json, "json", o.json, "print the server's JSON answer instead of a table")
+	fs.StringVar(&o.url, "url", o.url, "server `URL` (default $RAIDHO_URL, else "+defaultURL+")")
+	fs.BoolVar(&o.help, "help", o.help, "show this help")
+	fs.BoolVar(&o.help, "h", o.help, "show this help")
 }
 
 func flagSet(c *cmd, o *opts) *flag.FlagSet {
@@ -207,29 +213,61 @@ func flagSet(c *cmd, o *opts) *flag.FlagSet {
 	if c.setup != nil {
 		c.setup(fs, o)
 	}
-	fs.BoolVar(&o.json, "json", false, "print the server's JSON answer instead of a table")
-	if fs.Lookup("url") == nil { // upstreams add takes --url for the upstream
-		fs.StringVar(&o.url, "url", "", "server `URL` (default $RAIDHO_URL, else "+defaultURL+")")
-	}
-	fs.BoolVar(&o.help, "help", false, "show this help")
-	fs.BoolVar(&o.help, "h", false, "show this help")
+	addGlobalFlags(fs, o)
 	return fs
 }
 
-// parse also accepts flags after positional arguments; package flag stops at
-// the first one.
+type boolFlag interface {
+	IsBoolFlag() bool
+}
+
+// parse accepts flags interspersed with positional arguments, and stops flag
+// parsing strictly at "--".
 func parse(fs *flag.FlagSet, args []string) ([]string, error) {
 	var pos []string
-	for {
-		if err := fs.Parse(args); err != nil {
+	for len(args) > 0 {
+		a := args[0]
+		if a == "--" {
+			return append(pos, args[1:]...), nil
+		}
+		if !strings.HasPrefix(a, "-") || a == "-" {
+			pos = append(pos, a)
+			args = args[1:]
+			continue
+		}
+		spec := a[1:]
+		if strings.HasPrefix(spec, "-") {
+			spec = spec[1:]
+		}
+		name, _, hasEq := strings.Cut(spec, "=")
+		f := fs.Lookup(name)
+		if f == nil {
+			if err := fs.Parse(args[:1]); err != nil {
+				return nil, err
+			}
+			args = args[1:]
+			continue
+		}
+		isBool := false
+		if bf, ok := f.Value.(boolFlag); ok && bf.IsBoolFlag() {
+			isBool = true
+		}
+		n := 1
+		if !isBool && !hasEq {
+			if len(args) < 2 {
+				if err := fs.Parse(args[:1]); err != nil {
+					return nil, err
+				}
+				return nil, fmt.Errorf("flag needs an argument: %s", a)
+			}
+			n = 2
+		}
+		if err := fs.Parse(args[:n]); err != nil {
 			return nil, err
 		}
-		args = fs.Args()
-		if len(args) == 0 {
-			return pos, nil
-		}
-		pos, args = append(pos, args[0]), args[1:]
+		args = args[n:]
 	}
+	return pos, nil
 }
 
 func writeTopHelp(w io.Writer) {
@@ -238,7 +276,7 @@ one endpoint. Clients call it with their own raidho key; it records every
 upstream attempt with tokens and API-equivalent cost.
 
 Usage:
-  raidho <command> [arguments] [flags]
+  raidho [flags] <command> [arguments] [flags]
 
 Server commands:
   serve              run the router (raidho serve --help)
@@ -281,10 +319,7 @@ func writeHelp(w io.Writer, c *cmd) {
 	if c.flags != "" {
 		usage = append(usage, c.flags)
 	}
-	usage = append(usage, "[--json]")
-	if !strings.Contains(c.flags, "--url") {
-		usage = append(usage, "[--url URL]")
-	}
+	usage = append(usage, "[--json]", "[--url URL]")
 	fmt.Fprintf(w, "raidho %s - %s\n\nUsage:\n  raidho %s\n\n", c.path, c.summary, strings.Join(usage, " "))
 	fmt.Fprintln(w, strings.TrimSpace(c.help))
 	var subs []*cmd

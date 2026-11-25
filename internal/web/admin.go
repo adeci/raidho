@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"fmt"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -28,7 +29,7 @@ type AdminAccount struct {
 func (s *Server) adminAccounts(w http.ResponseWriter, r *http.Request) {
 	list, err := s.accountList(r)
 	if err != nil {
-		s.writeFailure(w, err)
+		s.writeFailure(w, r, err)
 		return
 	}
 	out := make([]AdminAccount, 0, len(list))
@@ -75,17 +76,20 @@ func (s *Server) createKey(w http.ResponseWriter, r *http.Request) {
 	}
 	secret, key, err := s.Keys.Create(r.Context(), req.Name, req.Cap, req.Allow)
 	if err != nil {
-		s.writeFailure(w, err)
+		s.writeFailure(w, r, err)
 		return
 	}
+	s.Log.Info("admin key created", "key", key.Name, "cap", key.Cap, "allow", key.Allow, "via", s.adminVia(r))
 	writeJSON(w, http.StatusCreated, CreateKeyResponse{Key: key, Secret: secret})
 }
 
 func (s *Server) revokeKey(w http.ResponseWriter, r *http.Request) {
-	if err := s.Keys.Revoke(r.Context(), r.PathValue("name")); err != nil {
-		s.writeFailure(w, err)
+	name := r.PathValue("name")
+	if err := s.Keys.Revoke(r.Context(), name); err != nil {
+		s.writeFailure(w, r, err)
 		return
 	}
+	s.Log.Info("admin key revoked", "key", name, "via", s.adminVia(r))
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -102,10 +106,12 @@ func (s *Server) capKey(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "inflight_cap must be at least 1")
 		return
 	}
-	if err := s.Keys.SetCap(r.Context(), r.PathValue("name"), req.Cap); err != nil {
-		s.writeFailure(w, err)
+	name := r.PathValue("name")
+	if err := s.Keys.SetCap(r.Context(), name, req.Cap); err != nil {
+		s.writeFailure(w, r, err)
 		return
 	}
+	s.Log.Info("admin key cap updated", "key", name, "cap", req.Cap, "via", s.adminVia(r))
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -122,10 +128,12 @@ func (s *Server) allowKey(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if err := s.Keys.SetAllow(r.Context(), r.PathValue("name"), req.Allow); err != nil {
-		s.writeFailure(w, err)
+	name := r.PathValue("name")
+	if err := s.Keys.SetAllow(r.Context(), name, req.Allow); err != nil {
+		s.writeFailure(w, r, err)
 		return
 	}
+	s.Log.Info("admin key allow updated", "key", name, "allow", req.Allow, "via", s.adminVia(r))
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -174,6 +182,10 @@ func (s *Server) startLogin(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	if msg := s.aliasConflict(req.Alias, 0); msg != "" {
+		writeError(w, http.StatusConflict, msg)
+		return
+	}
 	s.beginLogin(w, r, &pendingLogin{kind: req.Kind, alias: req.Alias})
 }
 
@@ -184,7 +196,7 @@ func (s *Server) relogin(w http.ResponseWriter, r *http.Request) {
 	}
 	k, err := s.Pool.AccountKey(id)
 	if err != nil {
-		s.writeFailure(w, err)
+		s.writeFailure(w, r, err)
 		return
 	}
 	s.beginLogin(w, r, &pendingLogin{kind: k.Upstream, account: id})
@@ -202,12 +214,23 @@ func (s *Server) beginLogin(w http.ResponseWriter, r *http.Request, p *pendingLo
 		return
 	}
 	now := s.Now()
-	p.login, p.expires = login, now.Add(loginTTL)
+	expires := login.ExpiresAt
+	if expires.IsZero() {
+		expires = now.Add(loginTTL)
+	}
+	p.login, p.expires = login, expires
 	id := strings.ToLower(rand.Text())
 	s.logins.mu.Lock()
 	for k, old := range s.logins.m {
 		if !old.expires.After(now) {
 			delete(s.logins.m, k)
+		}
+	}
+	if p.account == 0 {
+		if msg := s.aliasConflictLocked(p.alias, 0); msg != "" {
+			s.logins.mu.Unlock()
+			writeError(w, http.StatusConflict, msg)
+			return
 		}
 	}
 	s.logins.m[id] = p
@@ -257,21 +280,28 @@ func (s *Server) finishLogin(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadGateway, "finish login: "+err.Error())
 		return
 	}
+	// LoginFinish consumed the authorization/device code, so drop the pending
+	// entry regardless of whether saving to the pool succeeds.
+	s.logins.mu.Lock()
+	delete(s.logins.m, id)
+	s.logins.mu.Unlock()
+
 	ctx := context.WithoutCancel(r.Context())
 	var k pool.Key
 	if p.account != 0 {
 		if err := s.Pool.Relogin(ctx, p.account, enrolled); err != nil {
-			s.writeFailure(w, err)
+			s.writeFailure(w, r, err)
 			return
 		}
 		k = pool.Key{Upstream: p.kind, Account: p.account}
-	} else if k, err = s.Pool.AddAccount(ctx, p.kind, p.alias, enrolled); err != nil {
-		s.writeFailure(w, err)
-		return
+		s.Log.Info("admin account relogin", "account", k.Account, "kind", p.kind, "via", s.adminVia(r))
+	} else {
+		if k, err = s.Pool.AddAccount(ctx, p.kind, p.alias, enrolled); err != nil {
+			s.writeFailure(w, r, err)
+			return
+		}
+		s.Log.Info("admin account enrolled", "account", k.Account, "kind", p.kind, "alias", p.alias, "via", s.adminVia(r))
 	}
-	s.logins.mu.Lock()
-	delete(s.logins.m, id)
-	s.logins.mu.Unlock()
 	if err := s.Pool.RefreshQuota(ctx, k); err != nil {
 		s.Log.Warn("quota after login", "account", k.Account, "err", err)
 	}
@@ -284,18 +314,19 @@ func (s *Server) finishLogin(w http.ResponseWriter, r *http.Request) {
 }
 
 type AccountResponse struct {
+	Now     time.Time    `json:"now,omitzero"`
 	Account AdminAccount `json:"account"`
 }
 
 func (s *Server) respondAccount(w http.ResponseWriter, r *http.Request, k pool.Key) {
 	list, err := s.accountList(r)
 	if err != nil {
-		s.writeFailure(w, err)
+		s.writeFailure(w, r, err)
 		return
 	}
 	for _, a := range list {
 		if a.Key == k {
-			writeJSON(w, http.StatusOK, AccountResponse{Account: AdminAccount{Account: a, Label: a.Label}})
+			writeJSON(w, http.StatusOK, AccountResponse{Now: s.Now(), Account: AdminAccount{Account: a, Label: a.Label}})
 			return
 		}
 	}
@@ -307,11 +338,53 @@ func (s *Server) defaultAlias(kind string) string {
 	for _, v := range s.Pool.Views() {
 		taken[v.Alias] = true
 	}
+	for _, u := range s.Pool.Upstreams() {
+		taken[u.Name()] = true
+	}
+	now := s.Now()
+	s.logins.mu.Lock()
+	for _, p := range s.logins.m {
+		if p.account == 0 && p.expires.After(now) {
+			taken[p.alias] = true
+		}
+	}
+	s.logins.mu.Unlock()
 	for n := 1; ; n++ {
 		if alias := kind + "-" + strconv.Itoa(n); !taken[alias] {
 			return alias
 		}
 	}
+}
+
+func (s *Server) aliasConflict(alias string, ignoreAccount int64) string {
+	now := s.Now()
+	s.logins.mu.Lock()
+	defer s.logins.mu.Unlock()
+	for k, old := range s.logins.m {
+		if !old.expires.After(now) {
+			delete(s.logins.m, k)
+		}
+	}
+	return s.aliasConflictLocked(alias, ignoreAccount)
+}
+
+// aliasConflictLocked checks live accounts, static upstreams and unexpired
+// pending logins. Caller must hold s.logins.mu.
+func (s *Server) aliasConflictLocked(alias string, ignoreAccount int64) string {
+	if u, ok := s.Pool.Upstream(alias); ok && u.Kind() == upstream.KindStatic {
+		return fmt.Sprintf("alias %q conflicts with static upstream", alias)
+	}
+	for _, v := range s.Pool.Views() {
+		if v.Key.Account != ignoreAccount && v.Alias == alias {
+			return fmt.Sprintf("alias %q already exists", alias)
+		}
+	}
+	for _, p := range s.logins.m {
+		if p.account == 0 && p.alias == alias {
+			return fmt.Sprintf("alias %q already has a login in progress", alias)
+		}
+	}
+	return ""
 }
 
 func checkAlias(alias string) error {
@@ -347,22 +420,27 @@ func (s *Server) setAlias(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if err := s.Pool.SetAlias(r.Context(), id, req.Alias); err != nil {
-		s.writeFailure(w, err)
+	if msg := s.aliasConflict(req.Alias, id); msg != "" {
+		writeError(w, http.StatusConflict, msg)
 		return
 	}
+	if err := s.Pool.SetAlias(r.Context(), id, req.Alias); err != nil {
+		s.writeFailure(w, r, err)
+		return
+	}
+	s.Log.Info("admin account renamed", "account", id, "alias", req.Alias, "via", s.adminVia(r))
 	w.WriteHeader(http.StatusNoContent)
 }
 
 func (s *Server) enable(w http.ResponseWriter, r *http.Request) {
-	s.setStatus(w, r, s.Pool.Enable)
+	s.setStatus(w, r, "enabled", s.Pool.Enable)
 }
 
 func (s *Server) disable(w http.ResponseWriter, r *http.Request) {
-	s.setStatus(w, r, s.Pool.Disable)
+	s.setStatus(w, r, "disabled", s.Pool.Disable)
 }
 
-func (s *Server) setStatus(w http.ResponseWriter, r *http.Request, set func(pool.Key) error) {
+func (s *Server) setStatus(w http.ResponseWriter, r *http.Request, action string, set func(pool.Key) error) {
 	id, ok := accountID(w, r)
 	if !ok {
 		return
@@ -372,9 +450,10 @@ func (s *Server) setStatus(w http.ResponseWriter, r *http.Request, set func(pool
 		err = set(k)
 	}
 	if err != nil {
-		s.writeFailure(w, err)
+		s.writeFailure(w, r, err)
 		return
 	}
+	s.Log.Info("admin account "+action, "account", id, "via", s.adminVia(r))
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -385,7 +464,7 @@ func (s *Server) refreshQuota(w http.ResponseWriter, r *http.Request) {
 	}
 	k, err := s.Pool.AccountKey(id)
 	if err != nil {
-		s.writeFailure(w, err)
+		s.writeFailure(w, r, err)
 		return
 	}
 	if err := s.Pool.RefreshQuota(r.Context(), k); err != nil {
@@ -401,9 +480,10 @@ func (s *Server) removeAccount(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.Pool.Remove(r.Context(), id); err != nil {
-		s.writeFailure(w, err)
+		s.writeFailure(w, r, err)
 		return
 	}
+	s.Log.Info("admin account removed", "account", id, "via", s.adminVia(r))
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -440,10 +520,15 @@ func (s *Server) addUpstream(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusConflict, fmt.Sprintf("upstream %q already exists", cfg.Name))
 		return
 	}
-	if err := s.Store.InsertStaticUpstream(r.Context(), storeUpstream(cfg), s.Now()); err != nil {
-		s.writeFailure(w, err)
+	if msg := s.aliasConflict(cfg.Name, 0); msg != "" {
+		writeError(w, http.StatusConflict, msg)
 		return
 	}
+	if err := s.Store.InsertStaticUpstream(r.Context(), storeUpstream(cfg), s.Now()); err != nil {
+		s.writeFailure(w, r, err)
+		return
+	}
+	s.Log.Info("admin upstream added", "upstream", cfg.Name, "base_url", cfg.BaseURL, "auth", cfg.Auth, "formats", cfg.Formats, "via", s.adminVia(r))
 	s.putUpstream(w, r, cfg, http.StatusCreated)
 }
 
@@ -473,18 +558,29 @@ func (s *Server) editUpstream(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.Store.UpdateStaticUpstream(r.Context(), storeUpstream(cfg)); err != nil {
-		s.writeFailure(w, err)
+		s.writeFailure(w, r, err)
 		return
 	}
+	s.Log.Info("admin upstream updated", "upstream", cfg.Name, "base_url", cfg.BaseURL, "auth", cfg.Auth, "formats", cfg.Formats, "via", s.adminVia(r))
 	s.putUpstream(w, r, cfg, http.StatusOK)
 }
 
 func (s *Server) putUpstream(w http.ResponseWriter, r *http.Request, cfg static.Config, status int) {
+	provider := strings.ToLower(strings.TrimSpace(cfg.PriceProvider))
+	needPrices := provider != "" && provider != upstream.PriceFree &&
+		(s.Prices.Status().FetchedAt.IsZero() || !slices.Contains(s.Catalog.PriceProviders(), provider))
 	s.Pool.PutStatic(static.New(cfg, s.Env))
 	resp := UpstreamResponse{Upstream: upstreamInfo(cfg)}
 	ctx := context.WithoutCancel(r.Context())
 	if err := s.Catalog.Refresh(ctx, cfg.Name); err != nil {
 		resp.ModelsError = err.Error()
+	}
+	if needPrices {
+		pctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		if _, err := s.RefreshPrices(pctx); err != nil {
+			s.Log.Warn("prices after upstream update", "upstream", cfg.Name, "provider", provider, "err", err)
+		}
+		cancel()
 	}
 	for _, st := range s.Catalog.Status() {
 		if st.Upstream == cfg.Name {
@@ -501,11 +597,13 @@ func (s *Server) removeUpstream(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.Store.DeleteStaticUpstream(r.Context(), name); err != nil {
-		s.writeFailure(w, err)
+		s.writeFailure(w, r, err)
 		return
 	}
 	s.Pool.RemoveStatic(name)
 	s.Catalog.Forget(name)
+	s.Metrics.ForgetUpstream(name)
+	s.Log.Info("admin upstream removed", "upstream", name, "via", s.adminVia(r))
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -521,13 +619,14 @@ func storeUpstream(c static.Config) store.StaticUpstream {
 }
 
 type RefreshModelsResponse struct {
+	Now     time.Time        `json:"now,omitzero"`
 	Catalog []catalog.Status `json:"catalog"`
 	Error   string           `json:"error,omitempty"`
 }
 
 func (s *Server) refreshModels(w http.ResponseWriter, r *http.Request) {
 	ctx := context.WithoutCancel(r.Context())
-	var resp RefreshModelsResponse
+	resp := RefreshModelsResponse{Now: s.Now()}
 	if err := s.Catalog.Refresh(ctx); err != nil {
 		resp.Error = err.Error()
 	}
@@ -536,6 +635,7 @@ func (s *Server) refreshModels(w http.ResponseWriter, r *http.Request) {
 }
 
 type RefreshPricesResponse struct {
+	Now      time.Time     `json:"now,omitzero"`
 	Status   prices.Status `json:"status"`
 	Repriced int64         `json:"repriced"`
 	Error    string        `json:"error,omitempty"`
@@ -543,7 +643,7 @@ type RefreshPricesResponse struct {
 
 func (s *Server) refreshPrices(w http.ResponseWriter, r *http.Request) {
 	n, err := s.RefreshPrices(context.WithoutCancel(r.Context()))
-	resp := RefreshPricesResponse{Status: s.Prices.Status(), Repriced: n}
+	resp := RefreshPricesResponse{Now: s.Now(), Status: s.Prices.Status(), Repriced: n}
 	if err != nil {
 		resp.Error = err.Error()
 	}
@@ -551,7 +651,7 @@ func (s *Server) refreshPrices(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) RefreshPrices(ctx context.Context) (int64, error) {
-	if err := s.Prices.Refresh(ctx, s.Catalog.PriceKeys()); err != nil {
+	if err := s.Prices.Refresh(ctx, s.Catalog.PriceProviders()); err != nil {
 		return 0, err
 	}
 	n, err := s.Ledger.Reprice(ctx, s.Proxy.Cost)

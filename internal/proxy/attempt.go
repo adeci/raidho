@@ -3,6 +3,7 @@ package proxy
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"strings"
@@ -31,49 +32,71 @@ func (p *Proxy) attempt(w http.ResponseWriter, r *http.Request, rq *request, pic
 	up := pick.Upstream
 	_, oauth := up.(upstream.OAuth)
 	refreshed := false
+	var nextAcct *upstream.Account
 	for {
-		start, liveID := p.begin(rq, pick)
-		fail := func(outcome, code string) {
-			p.finish(rq, pick, start, liveID, result{report: usage.Report{Outcome: outcome, ErrorCode: code}})
+		if r.Context().Err() != nil {
+			return true, nil
 		}
-		acct, err := p.Pool.Account(r.Context(), pick.Key)
-		if err != nil {
-			fail(usage.UpstreamError, codeRefreshFailed)
-			return false, nil
+		start, liveID := p.begin(rq, pick)
+		fail := func(status int, outcome, code string) {
+			p.finish(rq, pick, start, liveID, result{status: status, report: usage.Report{Outcome: outcome, ErrorCode: code}})
+		}
+		var acct upstream.Account
+		if nextAcct != nil {
+			acct, nextAcct = *nextAcct, nil
+		} else {
+			var err error
+			acct, err = p.Pool.Account(r.Context(), pick.Key)
+			if err != nil {
+				fail(0, usage.UpstreamError, codeRefreshFailed)
+				return false, nil
+			}
 		}
 		ctx, cancel := context.WithCancel(r.Context())
 		out, err := up.Prepare(ctx, ureq, &acct)
 		if err != nil {
 			cancel()
 			p.Log.Error("prepare upstream request", "upstream", up.Name(), "err", err)
-			fail(usage.UpstreamError, codePrepareFailed)
+			fail(0, usage.UpstreamError, codePrepareFailed)
 			return false, nil
 		}
 		resp, err := p.Client.Do(out)
 		if err != nil {
 			cancel()
 			if r.Context().Err() != nil {
-				fail(usage.ClientClosed, "")
+				fail(0, usage.ClientClosed, "")
 				return true, nil
 			}
-			fail(usage.UpstreamError, codeNetwork)
+			fail(0, usage.UpstreamError, codeNetwork)
 			return false, nil
 		}
 		if q := up.Quota(resp.Header, p.Now()); q != nil {
 			p.Pool.ObserveQuota(pick.Key, q, false)
 		}
 		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+			p.Pool.CommitBinding(pick.Key, rq.session, rq.key.ID)
 			res := p.relay(w, r, rq, resp, start, liveID)
 			cancel()
-			if rep := res.report; rep.Outcome == usage.Failed && !rep.SawOutput && usage.IsOverloadCode(rep.ErrorCode) {
+			if rep := res.report; rep.Outcome == usage.Failed && !rep.SawOutput && isAvoidableStreamError(rep.ErrorCode) {
 				p.Pool.Avoid(pick.Key, rq.session, p.Now().Add(avoidFor))
 			}
 			p.finish(rq, pick, start, liveID, res)
 			return true, nil
 		}
 
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorBody))
-		outcome := up.Classify(resp.StatusCode, resp.Header, body, p.Now())
+		body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxErrorBody))
+		if readErr != nil {
+			resp.Body.Close()
+			cancel()
+			if r.Context().Err() != nil {
+				fail(resp.StatusCode, usage.ClientClosed, "")
+				return true, nil
+			}
+			fail(resp.StatusCode, usage.UpstreamError, codeNetwork)
+			return false, nil
+		}
+		now := p.Now()
+		outcome := up.Classify(resp.StatusCode, resp.Header, body, now)
 		res := result{status: resp.StatusCode, report: usage.Report{Outcome: usage.Failed, ErrorCode: usage.ErrorCode(body)}}
 		if outcome.Action == upstream.Return {
 			writeUpstream(w, resp.StatusCode, resp.Header, io.MultiReader(bytes.NewReader(body), resp.Body))
@@ -90,8 +113,12 @@ func (p *Proxy) attempt(w http.ResponseWriter, r *http.Request, rq *request, pic
 		switch outcome.Action {
 		case upstream.AuthRejected:
 			if oauth && !refreshed {
+				if r.Context().Err() != nil {
+					return true, nil
+				}
 				refreshed = true
-				if _, err := p.Pool.ForceRefresh(r.Context(), pick.Key, acct.AccessToken); err == nil {
+				if refreshedAcct, err := p.Pool.ForceRefresh(r.Context(), pick.Key, acct.AccessToken); err == nil {
+					nextAcct = &refreshedAcct
 					continue
 				}
 				// A failed refresh has already marked the account auth_error
@@ -103,7 +130,15 @@ func (p *Proxy) attempt(w http.ResponseWriter, r *http.Request, rq *request, pic
 			}
 			p.Pool.MarkAuthError(pick.Key)
 		case upstream.CoolAccount:
-			p.Pool.Cool(pick.Key, outcome.Until)
+			var retryAfter time.Time
+			if ra, ok := upstream.RetryAfter(resp.Header, now); ok {
+				if outcome.Until.After(ra) {
+					retryAfter = ra
+				} else {
+					retryAfter = outcome.Until
+				}
+			}
+			p.Pool.CoolAccount(pick.Key, outcome.Until, retryAfter)
 		case upstream.CoolModel:
 			p.Pool.CoolModel(pick.Key, ureq.Model, outcome.Until)
 		}
@@ -111,11 +146,22 @@ func (p *Proxy) attempt(w http.ResponseWriter, r *http.Request, rq *request, pic
 	}
 }
 
+func isAvoidableStreamError(code string) bool {
+	if usage.IsOverloadCode(code) {
+		return true
+	}
+	switch strings.ToLower(code) {
+	case "rate_limit_exceeded", "usage_limit_reached", "insufficient_quota", "server_error", "service_unavailable":
+		return true
+	}
+	return false
+}
+
 func (p *Proxy) relay(w http.ResponseWriter, r *http.Request, rq *request, resp *http.Response, start time.Time, liveID int64) result {
 	defer resp.Body.Close()
 	copyResponseHeaders(w.Header(), resp.Header)
 	// ChatGPT streams events as text/plain.
-	ct := resp.Header.Get("Content-Type")
+	ct := strings.ToLower(strings.TrimSpace(resp.Header.Get("Content-Type")))
 	stream := strings.HasPrefix(ct, "text/event-stream") || rq.stream && !strings.HasPrefix(ct, "application/json")
 	if stream {
 		w.Header().Set("X-Accel-Buffering", "no") // nginx must pass events on as they come
@@ -138,7 +184,12 @@ func (p *Proxy) relay(w http.ResponseWriter, r *http.Request, rq *request, resp 
 				end = usage.ClientGone
 				break
 			}
-			rc.Flush()
+			if stream {
+				if ferr := rc.Flush(); ferr != nil && !errors.Is(ferr, http.ErrNotSupported) {
+					end = usage.ClientGone
+					break
+				}
+			}
 		}
 		if err == io.EOF {
 			break

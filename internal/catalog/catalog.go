@@ -60,6 +60,11 @@ type Status struct {
 	ErrorAt     time.Time `json:"error_at,omitzero"`
 }
 
+type missState struct {
+	last time.Time
+	done chan struct{} // non-nil while a refresh for this format is running
+}
+
 type Catalog struct {
 	pool    *pool.Pool
 	prices  *prices.Prices
@@ -71,11 +76,9 @@ type Catalog struct {
 	mu     sync.RWMutex
 	lists  map[string][]upstream.Model
 	status map[string]*Status
-	keys   []string // price keys as of the last refresh
-	onKeys func()
 
-	miss     sync.Mutex
-	lastMiss map[upstream.Format]time.Time
+	miss      sync.Mutex
+	missByFmt map[upstream.Format]*missState
 }
 
 func New(ctx context.Context, st *store.Store, p *pool.Pool, pr *prices.Prices, m *metrics.Registry, log *slog.Logger, now func() time.Time) (*Catalog, error) {
@@ -83,53 +86,59 @@ func New(ctx context.Context, st *store.Store, p *pool.Pool, pr *prices.Prices, 
 	if err != nil {
 		return nil, err
 	}
-	c := &Catalog{
+	return &Catalog{
 		pool: p, prices: pr, store: st, metrics: m, log: log, now: now,
-		lists: lists, status: map[string]*Status{}, lastMiss: map[upstream.Format]time.Time{},
-	}
-	c.keys = c.PriceKeys()
-	return c, nil
+		lists: lists, status: map[string]*Status{}, missByFmt: map[upstream.Format]*missState{},
+	}, nil
 }
 
-// Refresh refreshes every upstream when no names are given.
+// Refresh refreshes every upstream when no names are given, concurrently across
+// upstreams.
 func (c *Catalog) Refresh(ctx context.Context, names ...string) error {
-	var errs []error
+	var targets []upstream.Upstream
 	for _, u := range c.pool.Upstreams() {
 		if len(names) > 0 && !slices.Contains(names, u.Name()) {
 			continue
 		}
-		if err := c.refresh(ctx, u); err != nil {
-			errs = append(errs, err)
-		}
+		targets = append(targets, u)
 	}
-	c.notePriceKeys()
+	if len(targets) == 0 {
+		return nil
+	}
+	if len(targets) == 1 {
+		return c.refresh(ctx, targets[0])
+	}
+	errs := make([]error, len(targets))
+	var wg sync.WaitGroup
+	for i, u := range targets {
+		wg.Go(func() {
+			errs[i] = c.refresh(ctx, u)
+		})
+	}
+	wg.Wait()
 	return errors.Join(errs...)
-}
-
-// OnPriceKeys sets f to run after a refresh changes the price keys, so new
-// models get prices before the next scheduled fetch.
-func (c *Catalog) OnPriceKeys(f func()) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.onKeys = f
-}
-
-func (c *Catalog) notePriceKeys() {
-	keys := c.PriceKeys()
-	c.mu.Lock()
-	changed, f := !slices.Equal(keys, c.keys), c.onKeys
-	c.keys = keys
-	c.mu.Unlock()
-	if changed && f != nil {
-		f()
-	}
 }
 
 func (c *Catalog) refresh(ctx context.Context, u upstream.Upstream) error {
 	name := u.Name()
 	keys := c.pool.Members(name)
 	if _, ok := u.(upstream.OAuth); ok && len(keys) == 0 {
-		return nil // no active account to ask; the last list stays
+		// Distinguish "0 accounts exist" (clear stale ghost models) from
+		// "accounts exist but temporarily disabled/auth_error" (keep cached list).
+		hasAny := slices.ContainsFunc(c.pool.Views(), func(v pool.View) bool { return v.Upstream == name })
+		if hasAny {
+			return nil
+		}
+		if err := c.store.ReplaceModels(ctx, name, nil); err != nil {
+			return fmt.Errorf("clear models of %s: %w", name, err)
+		}
+		c.mu.Lock()
+		delete(c.lists, name)
+		if st := c.status[name]; st != nil {
+			st.Error, st.ErrorAt = "", time.Time{}
+		}
+		c.mu.Unlock()
+		return nil
 	}
 	ctx, cancel := context.WithTimeout(ctx, refreshTimeout)
 	defer cancel()
@@ -181,8 +190,14 @@ func (c *Catalog) fetch(ctx context.Context, u upstream.Upstream, keys []pool.Ke
 				m.ContextWindow = max(m.ContextWindow, old.ContextWindow)
 				m.MaxOutputTokens = max(m.MaxOutputTokens, old.MaxOutputTokens)
 				m.DisplayName = cmp.Or(old.DisplayName, m.DisplayName)
+				if m.Released.IsZero() {
+					m.Released = old.Released
+				}
 				m.Hidden = m.Hidden && old.Hidden
 				m.Reasoning, m.Images, m.Rates = cmp.Or(old.Reasoning, m.Reasoning), cmp.Or(old.Images, m.Images), cmp.Or(old.Rates, m.Rates)
+				if len(old.Tiers) > 0 {
+					m.Tiers = old.Tiers
+				}
 			}
 			union[m.ID] = m
 		}
@@ -194,25 +209,57 @@ func (c *Catalog) fetch(ctx context.Context, u upstream.Upstream, keys []pool.Ke
 }
 
 // RefreshMiss runs after a request names a model no list has. Concurrent
-// misses share one refresh, at most once a minute per format.
+// misses for the same format share one concurrent refresh, at most once a
+// minute per format, without blocking other formats or ignoring caller ctx.
 func (c *Catalog) RefreshMiss(ctx context.Context, f upstream.Format) {
 	c.miss.Lock()
-	defer c.miss.Unlock()
-	now := c.now()
-	if last, ok := c.lastMiss[f]; ok && now.Sub(last) < missInterval {
-		return
+	st := c.missByFmt[f]
+	if st == nil {
+		st = &missState{}
+		c.missByFmt[f] = st
 	}
-	c.lastMiss[f] = now
-	var names []string
-	for _, u := range c.pool.Upstreams() {
-		if slices.Contains(u.Formats(), f) {
-			names = append(names, u.Name())
+	done := st.done
+	if done == nil {
+		now := c.now()
+		if !st.last.IsZero() && now.Sub(st.last) < missInterval {
+			c.miss.Unlock()
+			return
 		}
+		var names []string
+		for _, u := range c.pool.Upstreams() {
+			if slices.Contains(u.Formats(), f) {
+				names = append(names, u.Name())
+			}
+		}
+		if len(names) == 0 {
+			c.miss.Unlock()
+			return
+		}
+		st.last = now
+		done = make(chan struct{})
+		st.done = done
+		c.miss.Unlock()
+
+		go func() {
+			defer func() {
+				c.miss.Lock()
+				st.done = nil
+				c.miss.Unlock()
+				close(done)
+			}()
+			// Waiting requests share this refresh, so one client leaving must
+			// not cancel it, while the bounded timeout caps hung upstreams.
+			rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), refreshTimeout)
+			defer cancel()
+			_ = c.Refresh(rctx, names...)
+		}()
+	} else {
+		c.miss.Unlock()
 	}
-	if len(names) > 0 {
-		// Waiting requests share this refresh, so one client leaving must
-		// not cancel it.
-		c.Refresh(context.WithoutCancel(ctx), names...)
+
+	select {
+	case <-done:
+	case <-ctx.Done():
 	}
 }
 
@@ -262,7 +309,7 @@ func (c *Catalog) price(u upstream.Upstream, m upstream.Model) (prices.Price, bo
 		return p, true
 	}
 	if m.Rates != nil {
-		return prices.Price{Rates: *m.Rates}, true
+		return prices.Price{Rates: *m.Rates, Provider: u.PriceProvider(), Tiers: m.Tiers}, true
 	}
 	return prices.Price{}, false
 }
@@ -341,20 +388,19 @@ func (c *Catalog) Entries() []Entry {
 	return out
 }
 
-func (c *Catalog) PriceKeys() []string {
+// PriceProviders returns the sorted unique models.dev provider IDs configured
+// across registered upstreams (excluding empty and upstream.PriceFree).
+func (c *Catalog) PriceProviders() []string {
 	ups := c.pool.Upstreams()
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	var keys []string
+	var providers []string
 	for _, u := range ups {
-		if u.PriceProvider() == "" || u.PriceProvider() == upstream.PriceFree {
+		p := strings.ToLower(strings.TrimSpace(u.PriceProvider()))
+		if p == "" || p == upstream.PriceFree {
 			continue
 		}
-		for _, m := range c.lists[u.Name()] {
-			keys = append(keys, prices.Key(u.PriceProvider(), m.ID))
-		}
+		providers = append(providers, p)
 	}
-	return slices.Compact(slices.Sorted(slices.Values(keys)))
+	return slices.Compact(slices.Sorted(slices.Values(providers)))
 }
 
 func (c *Catalog) Status() []Status {

@@ -15,6 +15,10 @@ import (
 	"time"
 )
 
+// unaryTimeout bounds normal request/response CLI commands. Streaming (live)
+// and device-code login approval stay untimed.
+var unaryTimeout = 60 * time.Second
+
 type client struct {
 	base  string
 	token string // empty unless the command is an admin one
@@ -26,7 +30,13 @@ func newClient(base, token string) *client {
 	return &client{
 		base:  strings.TrimRight(base, "/"),
 		token: token,
-		http:  &http.Client{Transport: &http.Transport{DialContext: dial.DialContext, Proxy: http.ProxyFromEnvironment}},
+		http: &http.Client{
+			Transport: &http.Transport{
+				DialContext:         dial.DialContext,
+				TLSHandshakeTimeout: 10 * time.Second,
+				Proxy:               http.ProxyFromEnvironment,
+			},
+		},
 	}
 }
 
@@ -37,7 +47,7 @@ type apiError struct {
 
 func (e *apiError) Error() string { return e.msg }
 
-func (c *client) send(ctx context.Context, method, path string, body any, accept string) (*http.Response, error) {
+func (c *client) send(parentCtx, reqCtx context.Context, method, path string, body any, accept string) (*http.Response, error) {
 	var rd io.Reader
 	if body != nil {
 		b, err := json.Marshal(body)
@@ -46,7 +56,7 @@ func (c *client) send(ctx context.Context, method, path string, body any, accept
 		}
 		rd = bytes.NewReader(b)
 	}
-	req, err := http.NewRequestWithContext(ctx, method, c.base+path, rd)
+	req, err := http.NewRequestWithContext(reqCtx, method, c.base+path, rd)
 	if err != nil {
 		return nil, fmt.Errorf("bad server URL %q: %w", c.base, err)
 	}
@@ -62,8 +72,8 @@ func (c *client) send(ctx context.Context, method, path string, body any, accept
 		if ue, ok := errors.AsType[*url.Error](err); ok {
 			err = ue.Err
 		}
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
+		if parentCtx.Err() != nil {
+			return nil, parentCtx.Err()
 		}
 		return nil, fmt.Errorf("cannot reach %s: %w", c.base, err)
 	}
@@ -92,13 +102,32 @@ func readError(resp *http.Response) error {
 }
 
 func (c *client) call(ctx context.Context, method, path string, body, out any) (json.RawMessage, error) {
-	resp, err := c.send(ctx, method, path, body, "application/json")
+	reqCtx := ctx
+	if unaryTimeout > 0 {
+		var cancel context.CancelFunc
+		reqCtx, cancel = context.WithTimeout(ctx, unaryTimeout)
+		defer cancel()
+	}
+	return c.doCall(ctx, reqCtx, method, path, body, out)
+}
+
+// callLong skips unaryTimeout for long-blocking endpoints such as device-code
+// login approval.
+func (c *client) callLong(ctx context.Context, method, path string, body, out any) (json.RawMessage, error) {
+	return c.doCall(ctx, ctx, method, path, body, out)
+}
+
+func (c *client) doCall(parentCtx, reqCtx context.Context, method, path string, body, out any) (json.RawMessage, error) {
+	resp, err := c.send(parentCtx, reqCtx, method, path, body, "application/json")
 	if err != nil {
 		return nil, err
 	}
 	defer resp.Body.Close()
 	data, err := io.ReadAll(resp.Body)
 	if err != nil {
+		if parentCtx.Err() != nil {
+			return nil, parentCtx.Err()
+		}
 		return nil, fmt.Errorf("read answer of %s %s: %w", method, path, err)
 	}
 	if out != nil && len(data) > 0 {
@@ -115,7 +144,7 @@ type event struct {
 }
 
 func (c *client) stream(ctx context.Context, path string, fn func(event) error) error {
-	resp, err := c.send(ctx, http.MethodGet, path, nil, "text/event-stream")
+	resp, err := c.send(ctx, ctx, http.MethodGet, path, nil, "text/event-stream")
 	if err != nil {
 		return err
 	}

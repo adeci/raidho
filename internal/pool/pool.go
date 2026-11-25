@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"slices"
 	"sync"
 	"time"
@@ -44,25 +45,63 @@ type member struct {
 	plan  string
 	// Cooling is tracked by until, separately from status, and outlives
 	// disabled and auth_error.
-	status     string
-	until      time.Time
-	avoid      time.Time            // after a capacity error before output
-	models     map[string]time.Time // per-model cooldowns
-	inflight   int
-	used       time.Time // the last attempt's start
-	quota      *upstream.Quota
-	polled     time.Time
-	created    time.Time
-	quotaSaved time.Time
+	status         string
+	until          time.Time
+	cooledAt       time.Time
+	coolReason     coolReason
+	coolKnownReset bool
+	retryAfter     time.Time            // hard floor from Retry-After; never shortened by polls
+	avoid          time.Time            // after a capacity error before output or transient refresh failure
+	models         map[string]time.Time // per-model cooldowns
+	inflight       int
+	used           time.Time // the last attempt's start
+	quota          *upstream.Quota
+	polled         time.Time
+	created        time.Time
+	quotaSaved     time.Time
 
 	// refresh serializes credential refreshes. attempts and refreshErr keep
-	// the last result for the requests queued behind it; waiting counts them.
-	refresh    sync.Mutex
-	creds      upstream.Credentials
-	unsaved    bool
-	attempts   int
-	refreshErr error
-	waiting    int
+	// the last result for the requests queued behind it.
+	refresh        sync.Mutex
+	creds          upstream.Credentials
+	unsaved        bool
+	attempts       int
+	refreshErr     error
+	refreshBackoff time.Time
+}
+
+func (m *member) accountState() store.AccountState {
+	st := store.AccountState{Status: m.status, CoolingUntil: m.until, Plan: m.plan}
+	if m.quota != nil {
+		st.Quota, _ = json.Marshal(m.quota)
+	}
+	return st
+}
+
+// headroom returns the minimum remaining fraction [0, 1] across active shared
+// windows, or 1 when no shared window is known yet.
+func (m *member) headroom(now time.Time) float64 {
+	q := m.quota
+	if q == nil {
+		return 1
+	}
+	minRoom := 1.0
+	for _, w := range q.Windows {
+		if !w.Shared || math.IsNaN(w.Used) {
+			continue
+		}
+		used := w.Used
+		if !w.ResetsAt.IsZero() && !w.ResetsAt.After(now) {
+			used = 0
+		} else if w.Status == "rejected" {
+			used = 1
+		}
+		room := max(0.0, 1.0-used)
+		if room < minRoom {
+			minRoom = room
+		}
+	}
+	return minRoom
 }
 
 func (m *member) state(now time.Time) State {
@@ -107,6 +146,11 @@ type binding struct {
 	at  time.Time
 }
 
+type sessionKey struct {
+	session  string
+	upstream string
+}
+
 type affinity struct {
 	client   int64
 	upstream string
@@ -122,11 +166,15 @@ type Pool struct {
 	mu       sync.Mutex
 	ups      map[string]upstream.Upstream
 	members  map[Key]*member
-	sessions map[string]binding
+	sessions map[sessionKey]binding
 	affinity map[affinity]binding
 
 	saving sync.Mutex
 	writes sync.WaitGroup
+
+	// onRefreshQueue, when set in tests, is called just before waiting on
+	// member.refresh after capturing member.attempts.
+	onRefreshQueue func()
 }
 
 // Wait waits for background state writes.
@@ -139,7 +187,7 @@ func New(ctx context.Context, st *store.Store, m *metrics.Registry, log *slog.Lo
 		store: st, metrics: m, log: log, now: now,
 		ups:      map[string]upstream.Upstream{},
 		members:  map[Key]*member{},
-		sessions: map[string]binding{},
+		sessions: map[sessionKey]binding{},
 		affinity: map[affinity]binding{},
 	}
 	for _, k := range kinds {
@@ -159,6 +207,9 @@ func New(ctx context.Context, st *store.Store, m *metrics.Registry, log *slog.Lo
 			key: Key{Upstream: a.Kind, Account: a.ID}, up: up,
 			alias: a.Alias, label: a.Label, plan: a.Plan, status: a.Status, until: a.CoolingUntil,
 			models: map[string]time.Time{}, creds: a.Credentials, created: a.CreatedAt,
+		}
+		if !a.CoolingUntil.IsZero() {
+			m.coolReason = coolQuotaWindow
 		}
 		if a.Quota != nil {
 			var q upstream.Quota
@@ -292,12 +343,18 @@ func (p *Pool) Relogin(ctx context.Context, id int64, e *upstream.Enrollment) er
 	}
 	m.refresh.Lock()
 	defer m.refresh.Unlock()
+	p.saving.Lock()
+	defer p.saving.Unlock()
 	if err := p.store.SaveLogin(ctx, id, e.Credentials, e.Label, e.Plan); err != nil {
 		return err
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	m.creds, m.unsaved, m.refreshErr, m.label = e.Credentials, false, nil, e.Label
+	m.creds, m.unsaved, m.refreshErr = e.Credentials, false, nil
+	m.refreshBackoff, m.avoid = time.Time{}, time.Time{}
+	if e.Label != "" {
+		m.label = e.Label
+	}
 	if e.Plan != "" {
 		m.plan = e.Plan
 	}

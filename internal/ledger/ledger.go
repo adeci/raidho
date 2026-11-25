@@ -111,45 +111,72 @@ func (l *Ledger) unpricedModels(ctx context.Context) ([][2]string, error) {
 	return out, rows.Err()
 }
 
+var repriceBatch = 5000
+
 func (l *Ledger) repriceModel(ctx context.Context, upstreamName, model string, cost CostFunc) (int64, error) {
-	rows, err := l.db.QueryContext(ctx, `
-		SELECT id, route, COALESCE(tier, ''), input, cache_read, cache_write, cache_write_long, output, reasoning
-		FROM attempts a WHERE upstream = ? AND model = ? AND `+unpricedCond, upstreamName, model)
-	if err != nil {
-		return 0, fmt.Errorf("reprice %s %s: %w", upstreamName, model, err)
-	}
 	type update struct {
 		id   int64
 		cost int64
 	}
-	var updates []update
-	for rows.Next() {
-		var id int64
-		var route, tier string
-		var t usage.Tokens
-		if err := rows.Scan(&id, &route, &tier, &t.Input, &t.CacheRead, &t.CacheWrite, &t.CacheWriteLong, &t.Output, &t.Reasoning); err != nil {
-			rows.Close()
-			return 0, fmt.Errorf("reprice %s %s: %w", upstreamName, model, err)
+	var total, afterID int64
+	for {
+		rows, err := l.db.QueryContext(ctx, `
+			SELECT id, route, COALESCE(tier, ''), input, cache_read, cache_write, cache_write_long, output, reasoning
+			FROM attempts a WHERE upstream = ? AND model = ? AND id > ? AND `+unpricedCond+`
+			ORDER BY id LIMIT ?`, upstreamName, model, afterID, repriceBatch)
+		if err != nil {
+			return total, fmt.Errorf("reprice %s %s: %w", upstreamName, model, err)
 		}
-		c := cost(upstreamName, model, upstream.Route(route), tier, t)
-		if c == nil {
-			break // still no price for this model
+		var updates []update
+		fetched := 0
+		stopped := false
+		for rows.Next() {
+			var id int64
+			var route, tier string
+			var t usage.Tokens
+			if err := rows.Scan(&id, &route, &tier, &t.Input, &t.CacheRead, &t.CacheWrite, &t.CacheWriteLong, &t.Output, &t.Reasoning); err != nil {
+				rows.Close()
+				return total, fmt.Errorf("reprice %s %s: %w", upstreamName, model, err)
+			}
+			fetched++
+			afterID = id
+			c := cost(upstreamName, model, upstream.Route(route), tier, t)
+			if c == nil {
+				stopped = true
+				break // still no price for this model
+			}
+			updates = append(updates, update{id, *c})
 		}
-		updates = append(updates, update{id, *c})
-	}
-	rows.Close()
-	if len(updates) == 0 {
-		return 0, rows.Err()
-	}
-	tx, err := l.db.BeginTx(ctx, nil)
-	if err != nil {
-		return 0, err
-	}
-	defer tx.Rollback()
-	for _, u := range updates {
-		if _, err := tx.ExecContext(ctx, `UPDATE attempts SET cost_micros = ? WHERE id = ?`, u.cost, u.id); err != nil {
-			return 0, fmt.Errorf("reprice %s %s: %w", upstreamName, model, err)
+		rerr := rows.Err()
+		rows.Close()
+		if rerr != nil {
+			return total, fmt.Errorf("reprice %s %s: %w", upstreamName, model, rerr)
+		}
+		if len(updates) > 0 {
+			tx, err := l.db.BeginTx(ctx, nil)
+			if err != nil {
+				return total, err
+			}
+			stmt, err := tx.PrepareContext(ctx, `UPDATE attempts SET cost_micros = ? WHERE id = ?`)
+			if err != nil {
+				tx.Rollback()
+				return total, fmt.Errorf("reprice %s %s: %w", upstreamName, model, err)
+			}
+			for _, u := range updates {
+				if _, err := stmt.ExecContext(ctx, u.cost, u.id); err != nil {
+					stmt.Close()
+					tx.Rollback()
+					return total, fmt.Errorf("reprice %s %s: %w", upstreamName, model, err)
+				}
+			}
+			stmt.Close()
+			if err := tx.Commit(); err != nil {
+				return total, fmt.Errorf("reprice %s %s: %w", upstreamName, model, err)
+			}
+			total += int64(len(updates))
+		}
+		if stopped || fetched < repriceBatch {
+			return total, nil
 		}
 	}
-	return int64(len(updates)), tx.Commit()
 }

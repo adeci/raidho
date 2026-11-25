@@ -37,12 +37,10 @@ const maxSession = 200
 
 func (r *request) parseBody(h http.Header) error {
 	var b struct {
-		Model          string `json:"model"`
-		Stream         bool   `json:"stream"`
-		PromptCacheKey string `json:"prompt_cache_key"`
-		Metadata       struct {
-			UserID string `json:"user_id"`
-		} `json:"metadata"`
+		Model          string          `json:"model"`
+		Stream         bool            `json:"stream"`
+		PromptCacheKey string          `json:"prompt_cache_key"`
+		Metadata       json.RawMessage `json:"metadata"`
 	}
 	if err := json.Unmarshal(r.body, &b); err != nil {
 		return errors.New("request body must be a JSON object with the route's fields")
@@ -50,16 +48,37 @@ func (r *request) parseBody(h http.Header) error {
 	r.model, r.stream = b.Model, b.Stream
 	for _, s := range []string{
 		h.Get("X-Claude-Code-Session-Id"),
-		userIDSession(b.Metadata.UserID),
+		metadataSession(b.Metadata),
 		b.PromptCacheKey,
 		h.Get("Session-Id"),
+		h.Get("Session_id"),
 	} {
 		if s = strings.TrimSpace(s); s != "" {
-			r.session = s[:min(len(s), maxSession)]
+			r.session = truncateRunes(s, maxSession)
 			break
 		}
 	}
 	return nil
+}
+
+// metadataSession best-effort extracts a session ID from metadata.user_id when
+// metadata is a JSON object with a string user_id. Non-object metadata or
+// non-string user_id values are ignored so valid requests are never rejected.
+func metadataSession(raw json.RawMessage) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	var m struct {
+		UserID json.RawMessage `json:"user_id"`
+	}
+	if json.Unmarshal(raw, &m) != nil || len(m.UserID) == 0 {
+		return ""
+	}
+	var userID string
+	if json.Unmarshal(m.UserID, &userID) != nil {
+		return ""
+	}
+	return userIDSession(userID)
 }
 
 // metadata.user_id is a JSON object with session_id, or in older Claude Code
@@ -77,5 +96,19 @@ func userIDSession(userID string) string {
 
 func clientName(ua string) string {
 	name, _, _ := strings.Cut(strings.TrimSpace(ua), " ")
-	return name[:min(len(name), 64)]
+	return truncateRunes(name, 64)
+}
+
+func truncateRunes(s string, maxRunes int) string {
+	if maxRunes <= 0 {
+		return ""
+	}
+	n := 0
+	for i := range s {
+		if n == maxRunes {
+			return s[:i]
+		}
+		n++
+	}
+	return s
 }

@@ -40,7 +40,9 @@ export RAIDHO_ADMIN_TOKEN_HASH=$(printf %s "$TOKEN" | sha256sum | cut -d' ' -f1)
 raidho serve
 ```
 
-It listens on `127.0.0.1:8484` and keeps `router.db` in `$XDG_STATE_HOME/raidho`, else `~/.local/state/raidho`; `raidho serve --help` lists the flags. Put a TLS reverse proxy in front of it for other machines, then open `/admin` to add accounts and upstreams and create a key per client.
+It listens on `127.0.0.1:8484` and keeps `router.db` in `$XDG_STATE_HOME/raidho`, else `~/.local/state/raidho`; `raidho serve --help` lists the flags. Secrets can also be passed via `RAIDHO_ADMIN_PASSWORD_HASH_FILE` / `RAIDHO_ADMIN_TOKEN_HASH_FILE` or systemd `LoadCredential` (`admin_password_hash`, `admin_token_hash`).
+
+Put a TLS reverse proxy in front of it for other machines, then open `/admin` to add accounts and upstreams and create a key per client. Disable response buffering (e.g. nginx `proxy_buffering off`) so streamed model responses and `/api/live` flush immediately, and raise read timeouts (e.g. `proxy_read_timeout 10m`) so long turns, `/api/live`, and device-code logins are not cut short.
 
 ## Clients
 
@@ -48,7 +50,7 @@ It listens on `127.0.0.1:8484` and keeps `router.db` in `$XDG_STATE_HOME/raidho`
 |---|---|
 | claude-code | `ANTHROPIC_BASE_URL=https://raidho.example.com ANTHROPIC_AUTH_TOKEN=raidho_… claude`; `CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY=1` fills `/model` from the key's models |
 | codex | a `model_providers.raidho` with `base_url = "https://raidho.example.com/v1"`, `env_key = "RAIDHO_KEY"`, `wire_api = "responses"` |
-| pi, omp | link [`clients/pi/raidho.ts`](clients/pi/raidho.ts) into `~/.pi/agent/extensions/` or `~/.omp/agent/extensions/`, and put the URL in `~/.config/raidho/url` and a key in `~/.config/raidho/key`; the key's models appear under the provider `raidho` |
+| pi, omp | link [`clients/pi/raidho.ts`](clients/pi/raidho.ts) into `~/.pi/agent/extensions/` or `~/.omp/agent/extensions/`, and put the URL in `~/.config/raidho/url` and a key in `~/.config/raidho/key`; the key's models appear under `raidho` (Codex, Grok, static) and `raidho-claude` (OAuth Claude) |
 | OpenAI-compatible | `https://raidho.example.com/v1` with key `raidho_…` |
 
 ## CLI
@@ -58,6 +60,7 @@ The same binary talks to a running router at `RAIDHO_URL` (default `http://127.0
 ```sh
 raidho status
 raidho usage --since 7d --by key
+raidho upstreams add local --base-url http://127.0.0.1:8080 --auth none --price-provider free
 raidho live
 ```
 

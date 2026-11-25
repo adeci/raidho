@@ -16,6 +16,8 @@ import (
 const sinceHelp = "window: a duration (`D`) like 90m, 24h or 7d, 'today', 'month' or an RFC 3339 time"
 
 func filterFlags(fs *flag.FlagSet, o *opts) {
+	fs.StringVar(&o.from, "from", "", "start of window as an RFC 3339 `TIME` (overrides --since)")
+	fs.StringVar(&o.to, "to", "", "end of window as an RFC 3339 `TIME` (default now)")
 	fs.StringVar(&o.key, "key", "", "only requests made with the client key called `K`")
 	fs.StringVar(&o.model, "model", "", "only model `M`, as clients call it (static upstreams: <upstream>/<id>)")
 	fs.StringVar(&o.account, "account", "", "only account alias or static upstream `A`")
@@ -23,7 +25,11 @@ func filterFlags(fs *flag.FlagSet, o *opts) {
 
 func filterQuery(o *opts) url.Values {
 	q := url.Values{}
-	for k, v := range map[string]string{"since": o.since, "key": o.key, "model": o.model, "account": o.account, "by": o.by} {
+	for k, v := range map[string]string{
+		"since": o.since, "from": o.from, "to": o.to,
+		"key": o.key, "model": o.model, "account": o.account,
+		"request": o.request, "by": o.by,
+	} {
 		if v != "" {
 			q.Set(k, v)
 		}
@@ -33,7 +39,7 @@ func filterQuery(o *opts) url.Values {
 
 var usageCmds = []*cmd{{
 	path:    "usage",
-	flags:   "[--since 24h] [--by key|model|account|day] [--key K] [--model M] [--account A]",
+	flags:   "[--since 24h] [--from T] [--to T] [--by key|model|account|day] [--key K] [--model M] [--account A]",
 	summary: "tokens and API-equivalent cost, grouped by key, model, account or day",
 	help: `Sums the ledger, one row per group, busiest first (days in order), and a
 total. The ledger has one row per upstream attempt and per router
@@ -81,7 +87,7 @@ Columns:
 	},
 }, {
 	path:    "requests",
-	flags:   "[--since 1h] [--key K] [--model M] [--account A] [--limit 50] [--before ID]",
+	flags:   "[--since 1h] [--from T] [--to T] [--key K] [--model M] [--account A] [--request ID] [--limit 50] [--before ID]",
 	summary: "upstream attempts, newest first",
 	help: `Lists ledger rows newest first: one per upstream attempt (a request that
 failed over has several, sharing its REQUEST id) and one per router
@@ -114,6 +120,7 @@ for the next page.`,
 	setup: func(fs *flag.FlagSet, o *opts) {
 		fs.StringVar(&o.since, "since", "", sinceHelp+" (default 1h)")
 		filterFlags(fs, o)
+		fs.StringVar(&o.request, "request", "", "only attempts of request `ID` (within --since / --from..--to)")
 		fs.IntVar(&o.limit, "limit", 50, "print at most `N` rows (1-1000)")
 		fs.Int64Var(&o.before, "before", 0, "continue below attempt `ID` (from the previous page)")
 	},

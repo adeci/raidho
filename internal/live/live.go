@@ -2,6 +2,7 @@ package live
 
 import (
 	"cmp"
+	"errors"
 	"maps"
 	"slices"
 	"sync"
@@ -10,7 +11,15 @@ import (
 	"github.com/adeci/raidho/internal/usage"
 )
 
-const recentSize = 80
+const (
+	recentSize     = 80
+	maxSubscribers = 32
+)
+
+var (
+	ErrClosed             = errors.New("live feed closed")
+	ErrTooManySubscribers = errors.New("too many live subscribers")
+)
 
 // Entry must never hold request or response content.
 type Entry struct {
@@ -53,6 +62,7 @@ type Feed struct {
 	active   map[int64]Entry
 	recent   []Entry // oldest first
 	subs     map[chan Event]struct{}
+	closed   bool
 	peak     int
 	peakDay  time.Time
 	peakTime time.Time
@@ -65,10 +75,14 @@ func New(now func() time.Time) *Feed {
 func (f *Feed) Start(e Entry) int64 {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	now := f.now()
+	f.rollPeak(now)
 	f.seq++
 	e.ID, e.InFlight = f.seq, true
 	f.active[e.ID] = e
-	f.notePeak()
+	if n := len(f.active); n > f.peak {
+		f.peak, f.peakTime = n, now
+	}
 	f.publish(Event{Type: "start", Entry: e})
 	return e.ID
 }
@@ -92,6 +106,7 @@ func (f *Feed) Output(id int64, ttft time.Duration) {
 func (f *Feed) End(e Entry) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.rollPeak(f.now())
 	if e.ID == 0 {
 		f.seq++
 		e.ID = f.seq
@@ -123,35 +138,75 @@ func (f *Feed) InFlight() int {
 func (f *Feed) Peak() (int, time.Time) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if !sameDay(f.peakDay, f.now()) {
-		return len(f.active), time.Time{}
-	}
+	f.rollPeak(f.now())
 	return f.peak, f.peakTime
 }
 
-func (f *Feed) notePeak() {
-	now := f.now()
-	if !sameDay(f.peakDay, now) {
-		f.peak, f.peakDay = 0, now
+func (f *Feed) rollPeak(now time.Time) {
+	if sameDay(f.peakDay, now) {
+		return
 	}
-	if n := len(f.active); n > f.peak {
-		f.peak, f.peakTime = n, now
+	f.peakDay = now
+	if n := len(f.active); n > 0 {
+		f.peak, f.peakTime = n, startOfDay(now)
+	} else {
+		f.peak, f.peakTime = 0, time.Time{}
 	}
 }
 
 func sameDay(a, b time.Time) bool {
-	ay, am, ad := a.Date()
+	if a.IsZero() || b.IsZero() {
+		return false
+	}
+	ay, am, ad := a.In(b.Location()).Date()
 	by, bm, bd := b.Date()
 	return ay == by && am == bm && ad == bd
+}
+
+func startOfDay(t time.Time) time.Time {
+	y, m, d := t.Date()
+	return time.Date(y, m, d, 0, 0, 0, 0, t.Location())
+}
+
+// Close closes every active subscriber channel and causes future Subscribe
+// calls to return closed immediately so SSE handlers can exit on shutdown.
+func (f *Feed) Close() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.closed {
+		return
+	}
+	f.closed = true
+	for ch := range f.subs {
+		delete(f.subs, ch)
+		close(ch)
+	}
 }
 
 // A subscriber that falls behind is dropped and its channel closed; it should
 // reconnect and take a new snapshot. Call cancel when done.
 func (f *Feed) Subscribe() (events <-chan Event, cancel func()) {
-	ch := make(chan Event, 256)
+	events, cancel, _ = f.TrySubscribe()
+	return events, cancel
+}
+
+// TrySubscribe behaves like Subscribe but reports ErrClosed after Close or
+// ErrTooManySubscribers when the concurrent subscriber limit is reached.
+func (f *Feed) TrySubscribe() (events <-chan Event, cancel func(), err error) {
 	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.closed {
+		ch := make(chan Event)
+		close(ch)
+		return ch, func() {}, ErrClosed
+	}
+	if len(f.subs) >= maxSubscribers {
+		ch := make(chan Event)
+		close(ch)
+		return ch, func() {}, ErrTooManySubscribers
+	}
+	ch := make(chan Event, 256)
 	f.subs[ch] = struct{}{}
-	f.mu.Unlock()
 	return ch, func() {
 		f.mu.Lock()
 		defer f.mu.Unlock()
@@ -159,7 +214,7 @@ func (f *Feed) Subscribe() (events <-chan Event, cancel func()) {
 			delete(f.subs, ch)
 			close(ch)
 		}
-	}
+	}, nil
 }
 
 // publish must be called with f.mu held.

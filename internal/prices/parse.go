@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"time"
@@ -49,47 +50,55 @@ type mdModel struct {
 	} `json:"experimental"`
 }
 
-// parse cuts api.json down to the wanted keys. Providers and models that do
-// not decode are skipped, so one odd entry cannot cost the whole table.
-func parse(body []byte, wanted []string) (map[string]Price, error) {
+// parse cuts api.json down to the configured providers. Providers and models
+// that do not decode are skipped, so one odd entry cannot cost the whole table.
+// When both a base model ID and a "[...]" suffixed variant exist, the base ID
+// deterministically wins.
+func parse(body []byte, wantedProviders []string) (map[string]Price, error) {
 	var providers map[string]json.RawMessage
 	if err := json.Unmarshal(body, &providers); err != nil {
 		return nil, fmt.Errorf("parse prices: %w", err)
 	}
-	byProvider := map[string]map[string]bool{}
-	for _, key := range wanted {
-		provider, id, ok := strings.Cut(key, "/")
-		if !ok {
-			continue
+	want := make(map[string]bool, len(wantedProviders))
+	for _, p := range wantedProviders {
+		if p = strings.ToLower(strings.TrimSpace(p)); p != "" {
+			want[p] = true
 		}
-		if byProvider[provider] == nil {
-			byProvider[provider] = map[string]bool{}
-		}
-		byProvider[provider][id] = true
 	}
 	table := map[string]Price{}
-	for name, raw := range providers {
-		ids := byProvider[strings.ToLower(name)]
-		if ids == nil {
+	exact := map[string]bool{}
+	for _, name := range slices.Sorted(maps.Keys(providers)) {
+		prov := strings.ToLower(name)
+		if !want[prov] {
 			continue
 		}
 		var provider struct {
 			Models map[string]json.RawMessage `json:"models"`
 		}
-		if json.Unmarshal(raw, &provider) != nil {
+		if json.Unmarshal(providers[name], &provider) != nil {
 			continue
 		}
-		for id, raw := range provider.Models {
-			if !ids[Normalize(id)] {
+		for _, id := range slices.Sorted(maps.Keys(provider.Models)) {
+			norm := Normalize(id)
+			key := prov + "/" + norm
+			isExact := strings.ToLower(strings.TrimSpace(id)) == norm
+			if exact[key] && !isExact {
 				continue
 			}
-			key := Key(name, id)
 			var m mdModel
-			if json.Unmarshal(raw, &m) != nil {
+			if json.Unmarshal(provider.Models[id], &m) != nil {
 				continue
 			}
 			if price, ok := m.price(); ok {
-				table[key] = price
+				price.Provider = prov
+				if isExact || !exact[key] {
+					if _, exists := table[key]; !exists || isExact {
+						table[key] = price
+						if isExact {
+							exact[key] = true
+						}
+					}
+				}
 			}
 		}
 	}

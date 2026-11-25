@@ -18,9 +18,11 @@ var hopByHop = []string{
 // through the reverse proxy, not the client's request.
 func forwardHeaders(in http.Header) http.Header {
 	out := in.Clone()
-	for name := range strings.SplitSeq(in.Get("Connection"), ",") {
-		if name = strings.TrimSpace(name); name != "" {
-			out.Del(name)
+	for _, v := range in.Values("Connection") {
+		for name := range strings.SplitSeq(v, ",") {
+			if name = strings.TrimSpace(name); name != "" {
+				out.Del(name)
+			}
 		}
 	}
 	for _, name := range hopByHop {
@@ -37,11 +39,18 @@ func forwardHeaders(in http.Header) http.Header {
 	return out
 }
 
-// Content-Length is left to the server, which recomputes it.
+// Content-Length is dropped so net/http manages response framing (computing it
+// for small buffered bodies and using chunked encoding for streams and large
+// bodies). X-Raidho-Request-Id is skipped so an upstream cannot overwrite the
+// router's request ID.
 func copyResponseHeaders(dst, src http.Header) {
-	skip := []string{"Set-Cookie", "Content-Length"}
-	for name := range strings.SplitSeq(src.Get("Connection"), ",") {
-		skip = append(skip, http.CanonicalHeaderKey(strings.TrimSpace(name)))
+	skip := []string{"Set-Cookie", "Content-Length", "X-Raidho-Request-Id"}
+	for _, v := range src.Values("Connection") {
+		for name := range strings.SplitSeq(v, ",") {
+			if name = strings.TrimSpace(name); name != "" {
+				skip = append(skip, http.CanonicalHeaderKey(name))
+			}
+		}
 	}
 	for name, values := range src {
 		if slices.Contains(hopByHop, name) || slices.Contains(skip, name) {

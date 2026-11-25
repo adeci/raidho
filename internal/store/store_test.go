@@ -131,6 +131,7 @@ func TestModelFacts(t *testing.T) {
 			ID: "a", DisplayName: "A", ContextWindow: 262144, MaxOutputTokens: 65536, Released: fromMS(1790000000000),
 			Hidden: true, Reasoning: new(false), Images: new(true),
 			Rates: &upstream.Rates{Input: 0.24, Output: 0.96, CacheRead: 0.084, CacheWrite: 0.24},
+			Tiers: []upstream.Tier{{Size: 128000, Rates: upstream.Rates{Input: 0.48, Output: 1.92}}},
 		},
 		{ID: "b"},
 	}
@@ -140,6 +141,25 @@ func TestModelFacts(t *testing.T) {
 	got, err := st.Models(ctx)
 	if err != nil || !reflect.DeepEqual(got["unlid"], want) {
 		t.Errorf("models = %+v, %v\nwant %+v", got["unlid"], err, want)
+	}
+}
+
+func TestOpenSpecialPath(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "state?a=1#frag%20space.db")
+	st, err := Open(ctx, path)
+	if err != nil {
+		t.Fatalf("open special path: %v", err)
+	}
+	var autoVacuum int
+	if err := st.DB().QueryRowContext(ctx, "PRAGMA auto_vacuum").Scan(&autoVacuum); err != nil {
+		t.Fatal(err)
+	}
+	if autoVacuum != 2 {
+		t.Errorf("auto_vacuum = %d; want 2 (INCREMENTAL)", autoVacuum)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatalf("close special path: %v", err)
 	}
 }
 
@@ -156,12 +176,16 @@ func TestAccounts(t *testing.T) {
 		t.Errorf("duplicate alias: %v", err)
 	}
 	quota := []byte(`{"windows":[]}`)
-	state := AccountState{Status: StatusAuthError, CoolingUntil: now.Add(time.Hour), Plan: "pro", Quota: quota, QuotaAt: now}
+	state := AccountState{Status: StatusAuthError, CoolingUntil: now.Add(time.Hour), Plan: "pro", Quota: quota}
 	if err := st.SaveAccountState(ctx, id, state); err != nil {
 		t.Fatal(err)
 	}
 	rotated := upstream.Credentials{AccessToken: "at2", RefreshToken: "rt2", ExpiresAt: now.Add(2 * time.Hour), AccountID: "acct-1"}
 	if err := st.SaveLogin(ctx, id, rotated, "b@example.com", ""); err != nil {
+		t.Fatal(err)
+	}
+	// Empty label on re-login preserves the stored e-mail.
+	if err := st.SaveLogin(ctx, id, rotated, "", ""); err != nil {
 		t.Fatal(err)
 	}
 	list, err := st.Accounts(ctx)
@@ -175,6 +199,15 @@ func TestAccounts(t *testing.T) {
 	}
 	if err := st.DeleteAccount(ctx, id, now); err != nil {
 		t.Fatal(err)
+	}
+	var alias, label, upID, at, rt string
+	if err := st.DB().QueryRowContext(ctx,
+		`SELECT alias, label, upstream_account_id, access_token, refresh_token FROM accounts WHERE id = ?`, id).
+		Scan(&alias, &label, &upID, &at, &rt); err != nil {
+		t.Fatal(err)
+	}
+	if alias != "one" || label != "" || upID != "" || at != "" || rt != "" {
+		t.Errorf("after delete: alias=%q label=%q upstream_account_id=%q at=%q rt=%q", alias, label, upID, at, rt)
 	}
 	if list, _ := st.Accounts(ctx); len(list) != 0 {
 		t.Errorf("removed account listed: %+v", list)

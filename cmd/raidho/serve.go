@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -31,6 +32,8 @@ import (
 	"github.com/adeci/raidho/internal/web"
 )
 
+const shutdownGrace = time.Minute
+
 type config struct {
 	listen        string
 	hostname      string
@@ -49,8 +52,18 @@ type config struct {
 }
 
 func parseConfig(args []string) (config, error) {
+	return parseConfigEnv(args, os.Getenv)
+}
+
+func parseConfigEnv(args []string, getenv func(string) string) (config, error) {
+	envOr := func(name, fallback string) string {
+		if v := getenv(name); v != "" {
+			return v
+		}
+		return fallback
+	}
 	retention := 730
-	if v := os.Getenv("RAIDHO_RETENTION_DAYS"); v != "" {
+	if v := getenv("RAIDHO_RETENTION_DAYS"); v != "" {
 		n, err := strconv.Atoi(v)
 		if err != nil {
 			return config{}, fmt.Errorf("RAIDHO_RETENTION_DAYS=%q: want a number of days", v)
@@ -61,9 +74,9 @@ func parseConfig(args []string) (config, error) {
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 	fs.StringVar(&c.listen, "listen", envOr("RAIDHO_LISTEN", "127.0.0.1:8484"),
 		"address to listen on (env RAIDHO_LISTEN)")
-	fs.StringVar(&c.hostname, "hostname", os.Getenv("RAIDHO_HOSTNAME"),
-		"if set, refuse requests for any other host except localhost and 127.0.0.1; unset accepts any (env RAIDHO_HOSTNAME)")
-	fs.StringVar(&c.stateDir, "state-dir", envOr("RAIDHO_STATE_DIR", defaultStateDir()),
+	fs.StringVar(&c.hostname, "hostname", getenv("RAIDHO_HOSTNAME"),
+		"if set, refuse requests for any other host except localhost, 127.0.0.1 and ::1; unset accepts any (env RAIDHO_HOSTNAME)")
+	fs.StringVar(&c.stateDir, "state-dir", envOr("RAIDHO_STATE_DIR", defaultStateDir(getenv)),
 		"directory holding router.db (env RAIDHO_STATE_DIR)")
 	fs.IntVar(&c.retentionDays, "retention-days", retention,
 		"days of ledger rows to keep (env RAIDHO_RETENTION_DAYS)")
@@ -72,12 +85,14 @@ func parseConfig(args []string) (config, error) {
 		fs.PrintDefaults()
 		fmt.Fprintln(fs.Output(), `
 Environment only:
-  RAIDHO_ADMIN_PASSWORD_HASH  argon2id PHC string of the admin password (raidho hash-password)
-  RAIDHO_ADMIN_TOKEN_HASH     hex SHA-256 of the CLI's admin token
+  RAIDHO_ADMIN_PASSWORD_HASH       argon2id PHC string of the admin password (raidho hash-password)
+  RAIDHO_ADMIN_PASSWORD_HASH_FILE  file containing the admin password hash (or $CREDENTIALS_DIRECTORY/admin_password_hash)
+  RAIDHO_ADMIN_TOKEN_HASH          hex SHA-256 of the CLI's admin token
+  RAIDHO_ADMIN_TOKEN_HASH_FILE     file containing the admin token hash (or $CREDENTIALS_DIRECTORY/admin_token_hash)
   RAIDHO_CLAUDE_API_URL, RAIDHO_CLAUDE_AUTH_URL,
   RAIDHO_CODEX_API_URL, RAIDHO_CODEX_AUTH_URL,
   RAIDHO_GROK_API_URL, RAIDHO_GROK_AUTH_URL,
-  RAIDHO_MODELS_DEV_URL       upstream overrides for tests`)
+  RAIDHO_MODELS_DEV_URL            upstream overrides for tests`)
 	}
 	if err := fs.Parse(args); err != nil {
 		return config{}, err
@@ -88,27 +103,60 @@ Environment only:
 	if c.retentionDays < 1 {
 		return config{}, errors.New("retention must be at least one day")
 	}
-	c.adminPasswordHash = os.Getenv("RAIDHO_ADMIN_PASSWORD_HASH")
-	c.adminTokenHash = os.Getenv("RAIDHO_ADMIN_TOKEN_HASH")
-	c.claudeAPIURL = os.Getenv("RAIDHO_CLAUDE_API_URL")
-	c.claudeAuthURL = os.Getenv("RAIDHO_CLAUDE_AUTH_URL")
-	c.codexAPIURL = os.Getenv("RAIDHO_CODEX_API_URL")
-	c.codexAuthURL = os.Getenv("RAIDHO_CODEX_AUTH_URL")
-	c.grokAPIURL = os.Getenv("RAIDHO_GROK_API_URL")
-	c.grokAuthURL = os.Getenv("RAIDHO_GROK_AUTH_URL")
+	var err error
+	if c.adminPasswordHash, err = loadSecret(getenv, "RAIDHO_ADMIN_PASSWORD_HASH", "admin_password_hash"); err != nil {
+		return config{}, err
+	}
+	if c.adminTokenHash, err = loadSecret(getenv, "RAIDHO_ADMIN_TOKEN_HASH", "admin_token_hash"); err != nil {
+		return config{}, err
+	}
+	c.claudeAPIURL = getenv("RAIDHO_CLAUDE_API_URL")
+	c.claudeAuthURL = getenv("RAIDHO_CLAUDE_AUTH_URL")
+	c.codexAPIURL = getenv("RAIDHO_CODEX_API_URL")
+	c.codexAuthURL = getenv("RAIDHO_CODEX_AUTH_URL")
+	c.grokAPIURL = getenv("RAIDHO_GROK_API_URL")
+	c.grokAuthURL = getenv("RAIDHO_GROK_AUTH_URL")
 	c.modelsDevURL = envOr("RAIDHO_MODELS_DEV_URL", prices.DefaultURL)
 	return c, nil
 }
 
-func envOr(name, fallback string) string {
-	if v := os.Getenv(name); v != "" {
-		return v
+// loadSecret resolves a secret from envName, else from the path in
+// envName+"_FILE", else from $CREDENTIALS_DIRECTORY/credName (systemd
+// LoadCredential).
+func loadSecret(getenv func(string) string, envName, credName string) (string, error) {
+	if v := strings.TrimSpace(getenv(envName)); v != "" {
+		return v, nil
 	}
-	return fallback
+	if path := strings.TrimSpace(getenv(envName + "_FILE")); path != "" {
+		b, err := os.ReadFile(path)
+		if err != nil {
+			return "", fmt.Errorf("%s: %w", envName+"_FILE", err)
+		}
+		v := strings.TrimSpace(string(b))
+		if v == "" {
+			return "", fmt.Errorf("%s: empty file", envName+"_FILE")
+		}
+		return v, nil
+	}
+	if dir := strings.TrimSpace(getenv("CREDENTIALS_DIRECTORY")); dir != "" {
+		b, err := os.ReadFile(filepath.Join(dir, credName))
+		if errors.Is(err, os.ErrNotExist) {
+			return "", nil
+		}
+		if err != nil {
+			return "", fmt.Errorf("credential %s: %w", credName, err)
+		}
+		v := strings.TrimSpace(string(b))
+		if v == "" {
+			return "", fmt.Errorf("credential %s: empty file", credName)
+		}
+		return v, nil
+	}
+	return "", nil
 }
 
-func defaultStateDir() string {
-	if dir := os.Getenv("XDG_STATE_HOME"); dir != "" {
+func defaultStateDir(getenv func(string) string) string {
+	if dir := getenv("XDG_STATE_HOME"); dir != "" {
 		return filepath.Join(dir, "raidho")
 	}
 	home, err := os.UserHomeDir()
@@ -138,7 +186,9 @@ func serve(ctx context.Context, args []string) error {
 
 	now := time.Now
 	reg := metrics.New()
-	env := upstream.Env{Client: upstreamClient(), Now: now, Log: log, Drift: reg.Drift}
+	proxyClient := upstreamClient()
+	ctrlClient := controlClient()
+	env := upstream.Env{Client: ctrlClient, Now: now, Log: log, Drift: reg.Drift}
 	pl, err := pool.New(ctx, st, reg, log, now,
 		claude.New(env, cfg.claudeAPIURL, cfg.claudeAuthURL),
 		codex.New(env, cfg.codexAPIURL, cfg.codexAuthURL),
@@ -162,7 +212,7 @@ func serve(ctx context.Context, args []string) error {
 		}
 		pl.PutStatic(static.New(c, env))
 	}
-	pr, err := prices.New(ctx, st, env.Client, cfg.modelsDevURL, reg, log, now)
+	pr, err := prices.New(ctx, st, ctrlClient, cfg.modelsDevURL, reg, now)
 	if err != nil {
 		return err
 	}
@@ -178,7 +228,7 @@ func serve(ctx context.Context, args []string) error {
 	feed := live.New(now)
 	px := proxy.New(proxy.Deps{
 		Pool: pl, Catalog: cat, Ledger: led, Live: feed, Keys: ks, Metrics: reg,
-		Client: env.Client, Log: log, Now: now,
+		Client: proxyClient, Log: log, Now: now,
 	})
 	site, err := web.New(web.Deps{
 		Hostname: cfg.hostname, AdminPasswordHash: cfg.adminPasswordHash, AdminTokenHash: cfg.adminTokenHash,
@@ -196,44 +246,99 @@ func serve(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	srv := &http.Server{
-		Handler:           site.Handler(),
-		ReadHeaderTimeout: 30 * time.Second,
-		IdleTimeout:       2 * time.Minute,
-		ErrorLog:          slog.NewLogLogger(log.Handler(), slog.LevelWarn),
-		// Streams end with the process and are recorded as client_closed.
-		BaseContext: func(net.Listener) context.Context { return ctx },
-	}
+
+	var closeFeedOnce sync.Once
+	closeFeed := func() { closeFeedOnce.Do(feed.Close) }
+
 	loopCtx, stopLoops := context.WithCancel(ctx)
 	var loops sync.WaitGroup
-	loops.Go(func() { refreshLoop(loopCtx, log, cat, site) })
-	loops.Go(func() { upkeepLoop(loopCtx, log, st, pl, cfg.retentionDays) })
-	// The store must outlive pending state writes: one may be committing a
-	// rotated refresh token, the only valid one.
+	loops.Go(func() { refreshLoop(loopCtx, log, cat, pr, led, px.Cost) })
+	loops.Go(func() { upkeepLoop(loopCtx, log, st, pl, cfg.retentionDays, now) })
+	// The store must outlive active handlers, background loops, and pending
+	// pool state writes (one may be committing a rotated refresh token).
 	defer func() {
+		closeFeed()
 		stopLoops()
 		loops.Wait()
 		pl.Wait()
 	}()
 	log.Info("listening", "addr", ln.Addr().String(), "hostname", cfg.hostname, "state_dir", cfg.stateDir)
 
-	errc := make(chan error, 1)
-	go func() { errc <- srv.Serve(ln) }()
-	select {
-	case err := <-errc:
+	err = runServer(ctx, log, ln, site.Handler(), func() {
+		stopLoops()
+		closeFeed()
+	}, shutdownGrace)
+	if err != nil {
 		return err
-	case <-ctx.Done():
-	}
-	shutdown, cancel := context.WithTimeout(context.Background(), time.Minute)
-	defer cancel()
-	if err := srv.Shutdown(shutdown); err != nil {
-		srv.Close()
 	}
 	log.Info("stopped")
 	return nil
 }
 
-// Responses pass through exactly as sent: no redirects, no transparent gzip.
+// runServer serves until ln fails or ctx ends. On ctx cancellation it runs
+// onShutdown (to unblock long-lived SSE listeners) and drains active requests
+// for up to grace without canceling their contexts; only if the drain times
+// out does it cancel request contexts and force-close connections.
+func runServer(ctx context.Context, log *slog.Logger, ln net.Listener, h http.Handler, onShutdown func(), grace time.Duration) error {
+	reqCtx, cancelReqs := context.WithCancel(context.Background())
+	defer cancelReqs()
+
+	var handlers sync.WaitGroup
+	wrapped := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		handlers.Add(1)
+		defer handlers.Done()
+		h.ServeHTTP(w, r)
+	})
+	srv := &http.Server{
+		Handler:           wrapped,
+		ReadHeaderTimeout: 30 * time.Second,
+		IdleTimeout:       2 * time.Minute,
+		ErrorLog:          slog.NewLogLogger(log.Handler(), slog.LevelWarn),
+		BaseContext:       func(net.Listener) context.Context { return reqCtx },
+	}
+
+	errc := make(chan error, 1)
+	go func() { errc <- srv.Serve(ln) }()
+	select {
+	case err := <-errc:
+		if errors.Is(err, http.ErrServerClosed) {
+			return nil
+		}
+		return err
+	case <-ctx.Done():
+	}
+
+	if onShutdown != nil {
+		onShutdown()
+	}
+	drainCtx, cancelDrain := context.WithTimeout(context.Background(), grace)
+	defer cancelDrain()
+	if err := srv.Shutdown(drainCtx); err != nil {
+		log.Warn("shutdown drain timed out; closing active requests", "err", err)
+		cancelReqs()
+		srv.Close()
+		waitGroupTimeout(&handlers, 5*time.Second)
+	} else {
+		handlers.Wait()
+	}
+	<-errc
+	return nil
+}
+
+func waitGroupTimeout(wg *sync.WaitGroup, d time.Duration) {
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(d):
+	}
+}
+
+// upstreamClient is used strictly for proxied LLM traffic: responses pass
+// through exactly as sent, with no redirects and no transparent gzip.
 func upstreamClient() *http.Client {
 	dialer := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
 	return &http.Client{
@@ -251,27 +356,56 @@ func upstreamClient() *http.Client {
 	}
 }
 
-func refreshLoop(ctx context.Context, log *slog.Logger, cat *catalog.Catalog, site *web.Server) {
+// controlClient is used for the router's own JSON fetches (models.dev, model
+// lists, OAuth token and quota endpoints): compression and redirects stay on,
+// with auth headers stripped on cross-host or cross-scheme redirects.
+func controlClient() *http.Client {
+	dialer := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
+	return &http.Client{
+		Transport: &http.Transport{
+			Proxy:                 http.ProxyFromEnvironment,
+			DialContext:           dialer.DialContext,
+			TLSHandshakeTimeout:   10 * time.Second,
+			ResponseHeaderTimeout: 60 * time.Second,
+			ForceAttemptHTTP2:     true,
+			MaxIdleConns:          32,
+			MaxIdleConnsPerHost:   8,
+			IdleConnTimeout:       90 * time.Second,
+		},
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 10 {
+				return errors.New("stopped after 10 redirects")
+			}
+			if len(via) > 0 && (req.URL.Host != via[0].URL.Host || req.URL.Scheme != via[0].URL.Scheme) {
+				req.Header.Del("Authorization")
+				req.Header.Del("X-Api-Key")
+			}
+			return nil
+		},
+	}
+}
+
+func refreshLoop(ctx context.Context, log *slog.Logger, cat *catalog.Catalog, pr *prices.Prices, led *ledger.Ledger, cost ledger.CostFunc) {
 	models := func() {
 		if err := cat.Refresh(ctx); err != nil {
 			log.Warn("model refresh", "err", err)
 		}
 	}
 	pricing := func() {
-		if _, err := site.RefreshPrices(ctx); err != nil {
+		if err := pr.Refresh(ctx, cat.PriceProviders()); err != nil {
 			log.Warn("price refresh", "err", err)
+			return
+		}
+		if n, err := led.Reprice(ctx, cost); err != nil {
+			log.Error("reprice ledger", "err", err)
+		} else if n > 0 {
+			log.Info("repriced ledger", "rows", n)
 		}
 	}
-	// Enrolling an account or adding an upstream brings models that need
-	// prices now, not at the next tick.
-	changed := make(chan struct{}, 1)
-	cat.OnPriceKeys(func() {
-		select {
-		case changed <- struct{}{}:
-		default:
-		}
-	})
 	models()
+	if ctx.Err() != nil {
+		return
+	}
 	pricing()
 	tick := time.NewTicker(time.Hour)
 	defer tick.Stop()
@@ -280,11 +414,12 @@ func refreshLoop(ctx context.Context, log *slog.Logger, cat *catalog.Catalog, si
 		select {
 		case <-ctx.Done():
 			return
-		case <-changed:
-			pricing()
 		case <-tick.C:
 			ticks++
 			models()
+			if ctx.Err() != nil {
+				return
+			}
 			if ticks%6 == 0 {
 				pricing()
 			}
@@ -292,9 +427,9 @@ func refreshLoop(ctx context.Context, log *slog.Logger, cat *catalog.Catalog, si
 	}
 }
 
-func upkeepLoop(ctx context.Context, log *slog.Logger, st *store.Store, pl *pool.Pool, retentionDays int) {
+func upkeepLoop(ctx context.Context, log *slog.Logger, st *store.Store, pl *pool.Pool, retentionDays int, now func() time.Time) {
 	prune := func() {
-		n, err := st.Prune(ctx, time.Now().AddDate(0, 0, -retentionDays))
+		n, err := st.Prune(ctx, now().AddDate(0, 0, -retentionDays))
 		if err != nil {
 			log.Error("prune ledger", "err", err)
 		} else if n > 0 {
@@ -302,7 +437,7 @@ func upkeepLoop(ctx context.Context, log *slog.Logger, st *store.Store, pl *pool
 		}
 	}
 	prune()
-	lastPrune := time.Now()
+	lastPrune := now()
 	minute := time.NewTicker(time.Minute)
 	defer minute.Stop()
 	for {
@@ -312,9 +447,9 @@ func upkeepLoop(ctx context.Context, log *slog.Logger, st *store.Store, pl *pool
 		case <-minute.C:
 			pl.PollQuotas(ctx)
 			pl.Sweep()
-			if time.Since(lastPrune) >= 24*time.Hour {
+			if now().Sub(lastPrune) >= 24*time.Hour {
 				prune()
-				lastPrune = time.Now()
+				lastPrune = now()
 			}
 		}
 	}

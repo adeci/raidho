@@ -16,6 +16,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/adeci/raidho/internal/catalog"
 	"github.com/adeci/raidho/internal/keys"
@@ -114,7 +115,7 @@ func newEnv(t *testing.T, accounts int) *env {
 	if e.pool, err = pool.New(ctx, st, e.reg, log, e.clock.Now, e.kind); err != nil {
 		t.Fatal(err)
 	}
-	if e.prices, err = prices.New(ctx, st, http.DefaultClient, md.URL, e.reg, log, e.clock.Now); err != nil {
+	if e.prices, err = prices.New(ctx, st, http.DefaultClient, md.URL, e.reg, e.clock.Now); err != nil {
 		t.Fatal(err)
 	}
 	if e.catalog, err = catalog.New(ctx, st, e.pool, e.prices, e.reg, log, e.clock.Now); err != nil {
@@ -173,7 +174,7 @@ func (e *env) refresh(t *testing.T) {
 	if err := e.catalog.Refresh(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if err := e.prices.Refresh(context.Background(), e.catalog.PriceKeys()); err != nil {
+	if err := e.prices.Refresh(context.Background(), e.catalog.PriceProviders()); err != nil {
 		t.Fatal(err)
 	}
 	e.setHandler(old)
@@ -284,8 +285,8 @@ func TestStaticEndToEnd(t *testing.T) {
 			body:     `{"model":"local/gpt-6-sol","stream":true,"messages":[]}`,
 			wantBody: `{"model":"gpt-6-sol","stream":true,"messages":[]}`,
 			reply:    recorded("anthropic_stream.sse"),
-			// 12×2 + 30000×0.2 + 512×2.5 + 1536×(2×2) + 87×10
-			cost: 14318,
+			// local is priced as openai: 12×2 + 30000×0.2 + 512×2.5 + 1536×(2.5×2) + 87×10
+			cost: 15854,
 		},
 		{
 			name: "messages", path: "/v1/messages",
@@ -662,13 +663,15 @@ func TestStickySessionAndKey(t *testing.T) {
 	e := newEnv(t, 2)
 	read(t, e.post(t, "/v1/messages", message("claude-x"), "X-Claude-Code-Session-Id", "s1"))
 	read(t, e.post(t, "/v1/messages", message("claude-x"), "X-Claude-Code-Session-Id", "s1"))
+	// Fresh keyed session picks fresh (not ByKey), while a sessionless request uses ByKey.
 	read(t, e.post(t, "/v1/messages", `{"model":"claude-x","metadata":{"user_id":"{\"session_id\":\"s2\"}"}}`))
+	read(t, e.post(t, "/v1/messages", `{"model":"claude-x"}`))
 	list, _ := e.ledger.Attempts(context.Background(), ledger.Filter{}, 0, 10)
 	var got []string
 	for _, a := range slices.Backward(list) {
-		got = append(got, a.Account+" "+a.Sticky+" "+a.Session)
+		got = append(got, strings.TrimSpace(a.Account+" "+a.Sticky+" "+a.Session))
 	}
-	want := []string{"a1 new s1", "a1 bound s1", "a1 key s2"}
+	want := []string{"a1 new s1", "a1 bound s1", "a1 new s2", "a1 key"}
 	if !slices.Equal(got, want) {
 		t.Errorf("got %q, want %q", got, want)
 	}
@@ -1000,3 +1003,296 @@ func TestModelsAndKeys(t *testing.T) {
 		t.Errorf("cost without tokens = %d", *c)
 	}
 }
+
+func TestRequestParsingEdgeCases(t *testing.T) {
+	// Non-string metadata.user_id and non-object metadata must not 400.
+	for _, body := range []string{
+		`{"model":"claude-x","metadata":{"user_id":12345}}`,
+		`{"model":"claude-x","metadata":{"user_id":{"nested":true}}}`,
+		`{"model":"claude-x","metadata":null}`,
+		`{"model":"claude-x","metadata":"opaque"}`,
+	} {
+		rq := &request{body: []byte(body)}
+		if err := rq.parseBody(http.Header{}); err != nil {
+			t.Errorf("parseBody(%s) failed: %v", body, err)
+		}
+		if rq.model != "claude-x" || rq.session != "" {
+			t.Errorf("parseBody(%s) = model=%q session=%q", body, rq.model, rq.session)
+		}
+	}
+
+	// Session_id (underscore) fallback for codex-rs.
+	h := http.Header{}
+	h.Set("Session_id", "codex-sess-42")
+	rq := &request{body: []byte(`{"model":"gpt-5"}`)}
+	if err := rq.parseBody(h); err != nil || rq.session != "codex-sess-42" {
+		t.Fatalf("Session_id fallback = %q, %v", rq.session, err)
+	}
+
+	// UTF-8 rune-boundary truncation for session and clientName.
+	longEmoji := strings.Repeat("🚀", maxSession+20)
+	h2 := http.Header{}
+	h2.Set("X-Claude-Code-Session-Id", longEmoji)
+	rq2 := &request{body: []byte(`{"model":"claude-x"}`)}
+	if err := rq2.parseBody(h2); err != nil {
+		t.Fatal(err)
+	}
+	if !utf8.ValidString(rq2.session) || utf8.RuneCountInString(rq2.session) != maxSession {
+		t.Errorf("session valid=%v runes=%d", utf8.ValidString(rq2.session), utf8.RuneCountInString(rq2.session))
+	}
+	longUA := strings.Repeat("α", 80) + " extra"
+	gotClient := clientName(longUA)
+	if !utf8.ValidString(gotClient) || utf8.RuneCountInString(gotClient) != 64 {
+		t.Errorf("clientName valid=%v runes=%d", utf8.ValidString(gotClient), utf8.RuneCountInString(gotClient))
+	}
+}
+
+func TestHeaderHopByHopMultipleConnectionAndRequestIDProtection(t *testing.T) {
+	in := http.Header{
+		"Connection": []string{"keep-alive, X-Hop-1", "X-Hop-2"},
+		"X-Hop-1":    []string{"a"},
+		"X-Hop-2":    []string{"b"},
+		"X-Keep":     []string{"yes"},
+	}
+	fwd := forwardHeaders(in)
+	for _, gone := range []string{"Connection", "X-Hop-1", "X-Hop-2"} {
+		if fwd.Get(gone) != "" {
+			t.Errorf("forwardHeaders kept %s = %q", gone, fwd.Get(gone))
+		}
+	}
+	if fwd.Get("X-Keep") != "yes" {
+		t.Errorf("forwardHeaders dropped X-Keep")
+	}
+
+	dst := http.Header{"X-Raidho-Request-Id": []string{"router-id-123"}}
+	src := http.Header{
+		"Connection":          []string{"X-Resp-1", "X-Resp-2"},
+		"X-Resp-1":            []string{"1"},
+		"X-Resp-2":            []string{"2"},
+		"X-Raidho-Request-Id": []string{"spoofed-id"},
+		"X-Upstream":          []string{"ok"},
+	}
+	copyResponseHeaders(dst, src)
+	if dst.Get("X-Raidho-Request-Id") != "router-id-123" {
+		t.Errorf("X-Raidho-Request-Id overwritten: %q", dst.Get("X-Raidho-Request-Id"))
+	}
+	for _, gone := range []string{"Connection", "X-Resp-1", "X-Resp-2"} {
+		if dst.Get(gone) != "" {
+			t.Errorf("copyResponseHeaders kept %s = %q", gone, dst.Get(gone))
+		}
+	}
+	if dst.Get("X-Upstream") != "ok" {
+		t.Errorf("copyResponseHeaders dropped X-Upstream")
+	}
+}
+
+func TestErrorBodyReadFailureFailsOver(t *testing.T) {
+	e := newEnv(t, 2)
+	e.setHandler(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") == "Bearer at-1" {
+			// Write 400 headers claiming 100 bytes, then drop the TCP connection mid-body.
+			// If io.ReadAll error were ignored, 400 would be classified as Return instead of failing over!
+			conn, bufw, err := w.(http.Hijacker).Hijack()
+			if err != nil {
+				t.Errorf("hijack: %v", err)
+				return
+			}
+			bufw.WriteString("HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{\"error\":")
+			bufw.Flush()
+			conn.Close()
+			return
+		}
+		anthropicOK(w)
+	})
+	resp := e.post(t, "/v1/messages", message("claude-x"))
+	read(t, resp)
+	if resp.StatusCode != 200 {
+		t.Fatalf("status = %d, want 200 after failover", resp.StatusCode)
+	}
+	want := []string{"a1 400 upstream_error network_error", "a2 200 completed"}
+	if got := e.rows(t); !slices.Equal(got, want) {
+		t.Errorf("rows = %q, want %q", got, want)
+	}
+}
+
+func TestCanceledClientDoesNotFailOver(t *testing.T) {
+	e := newEnv(t, 2)
+	ctx, cancel := context.WithCancel(context.Background())
+	e.setHandler(func(w http.ResponseWriter, r *http.Request) {
+		cancel()
+		w.WriteHeader(500)
+	})
+	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, e.router.URL+"/v1/messages", strings.NewReader(message("claude-x")))
+	req.Header.Set("Authorization", "Bearer "+e.secret)
+	req.Header.Set("Content-Type", "application/json")
+	if resp, err := http.DefaultClient.Do(req); err == nil {
+		resp.Body.Close()
+	}
+	// Give server handler a moment to finish if still unwinding.
+	for deadline := time.Now().Add(2 * time.Second); len(e.rows(t)) == 0 && time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+	}
+	if len(e.seen) > 1 {
+		t.Errorf("canceled client triggered failover: %d upstream requests", len(e.seen))
+	}
+}
+
+func TestPanicInAttemptReleasesInFlight(t *testing.T) {
+	e := newEnv(t, 1)
+	e.proxy.Client = &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		panic("boom")
+	})}
+	req := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(message("claude-x")))
+	req.Header.Set("Authorization", "Bearer "+e.secret)
+	w := httptest.NewRecorder()
+	mux := http.NewServeMux()
+	e.proxy.Routes(mux)
+	func() {
+		defer func() { _ = recover() }()
+		mux.ServeHTTP(w, req)
+	}()
+	if v := view(e, e.accounts[0]); v.InFlight != 0 {
+		t.Errorf("inflight leaked after panic: %d", v.InFlight)
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestAvoidableInStreamErrorsMoveSession(t *testing.T) {
+	for _, code := range []string{"rate_limit_exceeded", "usage_limit_reached", "insufficient_quota", "server_error", "service_unavailable"} {
+		t.Run(code, func(t *testing.T) {
+			e := newEnv(t, 2)
+			e.setHandler(func(w http.ResponseWriter, r *http.Request) {
+				if r.Header.Get("Authorization") == "Bearer at-1" {
+					w.Header().Set("Content-Type", "TEXT/EVENT-STREAM; charset=utf-8")
+					fmt.Fprintf(w, "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"%s\"}}\n\n", code)
+					return
+				}
+				anthropicOK(w)
+			})
+			sess := []string{"X-Claude-Code-Session-Id", "s-" + code}
+			resp := e.post(t, "/v1/messages", message("claude-x"), sess...)
+			read(t, resp)
+			if resp.Header.Get("X-Accel-Buffering") != "no" {
+				t.Errorf("case-insensitive Content-Type missed streaming: headers=%v", resp.Header)
+			}
+			read(t, e.post(t, "/v1/messages", message("claude-x"), sess...))
+			want := []string{"a1 200 failed " + code, "a2 200 completed"}
+			if got := e.rows(t); !slices.Equal(got, want) {
+				t.Errorf("rows = %q, want %q", got, want)
+			}
+		})
+	}
+}
+
+func TestUnauthorizedLogsWithoutKey(t *testing.T) {
+	e := newEnv(t, 1)
+	var logs bytes.Buffer
+	e.proxy.Log = slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	mux := http.NewServeMux()
+	e.proxy.Routes(mux)
+
+	badSecret := "raidho_super_secret_should_never_appear"
+	req := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(message("claude-x")))
+	req.Header.Set("Authorization", "Bearer "+badSecret)
+	req.Header.Set("User-Agent", "test-harness/1.0")
+	w := httptest.NewRecorder()
+	mux.ServeHTTP(w, req)
+	if w.Code != http.StatusUnauthorized {
+		t.Fatalf("status = %d, want 401", w.Code)
+	}
+	out := logs.String()
+	if !strings.Contains(out, "level=WARN") || !strings.Contains(out, "/v1/messages") || !strings.Contains(out, "test-harness/1.0") {
+		t.Errorf("unexpected 401 log: %s", out)
+	}
+	if strings.Contains(out, badSecret) {
+		t.Errorf("401 log leaked client key: %s", out)
+	}
+}
+
+func TestFailedAttemptDoesNotClobberBindingAndRetryAfterSurvivesPoll(t *testing.T) {
+	e := newEnv(t, 2)
+	// First bind s1 to a1 via a 2xx response.
+	read(t, e.post(t, "/v1/messages", message("claude-x"), "X-Claude-Code-Session-Id", "s1"))
+	// Both accounts return 500 on the next request -> neither succeeds -> s1 stays bound to a1.
+	e.setHandler(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(500) })
+	resp := e.post(t, "/v1/messages", message("claude-x"), "X-Claude-Code-Session-Id", "s1")
+	read(t, resp)
+	if resp.StatusCode != 500 {
+		t.Fatalf("status = %d, want 500", resp.StatusCode)
+	}
+	e.setHandler(func(w http.ResponseWriter, r *http.Request) { anthropicOK(w) })
+	read(t, e.post(t, "/v1/messages", message("claude-x"), "X-Claude-Code-Session-Id", "s1"))
+	list, _ := e.ledger.Attempts(context.Background(), ledger.Filter{}, 0, 10)
+	if list[0].Account != "a1" || list[0].Sticky != "bound" {
+		t.Errorf("after failed failover, next attempt = %s %s; want a1 bound", list[0].Account, list[0].Sticky)
+	}
+
+	// Retry-After 429 cooldown from proxy must NOT be cleared by quota polls.
+	e.setHandler(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") == "Bearer at-1" {
+			w.Header().Set("Retry-After", "90")
+			w.WriteHeader(429)
+			return
+		}
+		anthropicOK(w)
+	})
+	read(t, e.post(t, "/v1/messages", message("claude-x"), "X-Claude-Code-Session-Id", "s1"))
+	e.kind.OnFetchQuota = func(*upstream.Account) (*upstream.Quota, error) {
+		return &upstream.Quota{ObservedAt: e.clock.Now(), Windows: []upstream.Window{{Name: "5h", Used: 0.1, Shared: true}}}, nil
+	}
+	e.pool.PollQuotas(context.Background())
+	if v := view(e, e.accounts[0]); v.State != pool.Cooling {
+		t.Errorf("Retry-After cooldown cleared by poll: %+v", v)
+	}
+}
+
+func TestRelayFlushOnlyWhenStreamingAndChecksFlushError(t *testing.T) {
+	e := newEnv(t, 1)
+
+	// Non-streaming JSON response must NOT call Flush.
+	e.setHandler(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "Application/JSON")
+		io.WriteString(w, `{"type":"message","stop_reason":"end_turn","usage":{"input_tokens":10,"output_tokens":5}}`)
+	})
+	nw := &flushCountingWriter{ResponseRecorder: httptest.NewRecorder()}
+	req := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(`{"model":"claude-x","messages":[]}`))
+	req.Header.Set("Authorization", "Bearer "+e.secret)
+	mux := http.NewServeMux()
+	e.proxy.Routes(mux)
+	mux.ServeHTTP(nw, req)
+	if nw.Code != 200 || nw.flushes != 0 {
+		t.Errorf("non-stream: status=%d flushes=%d, want 200 and 0 flushes", nw.Code, nw.flushes)
+	}
+
+	// Streaming response calls Flush and treats a Flush error as client_closed.
+	e.setHandler(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		io.WriteString(w, "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":10}}}\n\n")
+		w.(http.Flusher).Flush()
+		io.WriteString(w, "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"hi\"}}\n\n")
+	})
+	fw := &flushErrWriter{ResponseRecorder: httptest.NewRecorder(), err: io.ErrClosedPipe}
+	req2 := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(message("claude-x")))
+	req2.Header.Set("Authorization", "Bearer "+e.secret)
+	mux.ServeHTTP(fw, req2)
+	list, _ := e.ledger.Attempts(context.Background(), ledger.Filter{}, 0, 10)
+	if len(list) == 0 || list[0].Outcome != usage.ClientClosed {
+		t.Errorf("stream flush error outcome = %+v, want client_closed", list)
+	}
+}
+
+type flushCountingWriter struct {
+	*httptest.ResponseRecorder
+	flushes int
+}
+
+func (w *flushCountingWriter) Flush() { w.flushes++ }
+
+type flushErrWriter struct {
+	*httptest.ResponseRecorder
+	err error
+}
+
+func (w *flushErrWriter) FlushError() error { return w.err }

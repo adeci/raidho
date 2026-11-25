@@ -63,6 +63,9 @@ type throttle struct {
 func (s *Server) admin(h http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if s.adminVia(r) == "" {
+			if r.Header.Get("Authorization") != "" {
+				s.Log.Warn("admin auth failed", "path", r.URL.Path, "remote", r.RemoteAddr)
+			}
 			writeError(w, http.StatusUnauthorized, "admin login required")
 			return
 		}
@@ -95,18 +98,22 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if s.password == nil {
+		s.Log.Warn("admin login rejected", "reason", "unconfigured", "remote", r.RemoteAddr)
 		writeError(w, http.StatusForbidden, "password login is not configured")
 		return
 	}
 	if wait, ok := s.checkPassword(req.Password); !ok {
 		if wait > 0 {
+			s.Log.Warn("admin login throttled", "remote", r.RemoteAddr, "retry_after", wait)
 			w.Header().Set("Retry-After", strconv.Itoa(int(wait.Seconds())))
 			writeError(w, http.StatusTooManyRequests, fmt.Sprintf("too many failed logins; try again in %s", wait))
 			return
 		}
+		s.Log.Warn("admin login failed", "remote", r.RemoteAddr)
 		writeError(w, http.StatusForbidden, "wrong password")
 		return
 	}
+	s.Log.Info("admin login", "via", "password", "remote", r.RemoteAddr)
 	token, expires := s.sessions.create(s.Now())
 	http.SetCookie(w, &http.Cookie{
 		Name: sessionCookie, Value: token, Path: "/", Expires: expires, MaxAge: int(sessionTTL.Seconds()),
@@ -138,6 +145,7 @@ func (s *Server) checkPassword(password string) (wait time.Duration, ok bool) {
 func (s *Server) logout(w http.ResponseWriter, r *http.Request) {
 	if c, err := r.Cookie(sessionCookie); err == nil {
 		s.sessions.drop(c.Value)
+		s.Log.Info("admin logout", "remote", r.RemoteAddr)
 	}
 	http.SetCookie(w, &http.Cookie{
 		Name: sessionCookie, Value: "", Path: "/", MaxAge: -1,

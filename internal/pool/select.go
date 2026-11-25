@@ -45,10 +45,12 @@ func (e *SaturatedError) Error() string {
 	return fmt.Sprintf("every eligible account is cooling until %s", e.Until.Format(time.RFC3339))
 }
 
-// Select prefers the session's bound account, then the account this client
-// key used last on the upstream, then the one with the fewest requests in
-// flight. Cooling and already tried accounts are skipped. Accounts avoided
-// after a capacity error are used only when nothing else is left.
+// Select prefers the session's bound account (per upstream) when session is
+// non-empty, or the client key's last account on the upstream when session is
+// empty. Otherwise it picks by (not avoided, fewest in flight, most shared-window
+// headroom, lowest account ID). Cooling and already tried accounts are skipped.
+// Accounts avoided after a capacity error are used only when nothing else is
+// left. Bindings are committed separately via CommitBinding once a 2xx starts.
 func (p *Pool) Select(t Target, session string, client int64, tried map[Key]bool) (Pick, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -67,14 +69,15 @@ func (p *Pool) Select(t Target, session string, client int64, tried map[Key]bool
 	}
 
 	if session != "" {
-		b, ok := p.sessions[session]
+		b, ok := p.sessions[sessionKey{session: session, upstream: t.Upstream}]
 		if m := preferred(b, ok); m != nil {
-			return p.take(m, Bound, session, client, now), nil
+			return p.take(m, Bound, now), nil
 		}
-	}
-	b, ok := p.affinity[affinity{client, t.Upstream}]
-	if m := preferred(b, ok); m != nil {
-		return p.take(m, ByKey, session, client, now), nil
+	} else {
+		b, ok := p.affinity[affinity{client, t.Upstream}]
+		if m := preferred(b, ok); m != nil {
+			return p.take(m, ByKey, now), nil
+		}
 	}
 	var best *member
 	for _, k := range p.sortedKeys() {
@@ -87,7 +90,7 @@ func (p *Pool) Select(t Target, session string, client int64, tried map[Key]bool
 		}
 	}
 	if best != nil {
-		return p.take(best, Fresh, session, client, now), nil
+		return p.take(best, Fresh, now), nil
 	}
 
 	var earliest time.Time
@@ -113,18 +116,32 @@ func less(a, b *member, now time.Time) bool {
 	if aa, ba := a.avoid.After(now), b.avoid.After(now); aa != ba {
 		return !aa
 	}
-	return a.inflight < b.inflight
+	if a.inflight != b.inflight {
+		return a.inflight < b.inflight
+	}
+	return a.headroom(now) > b.headroom(now)
 }
 
 // take must be called with p.mu held.
-func (p *Pool) take(m *member, sticky Sticky, session string, client int64, now time.Time) Pick {
+func (p *Pool) take(m *member, sticky Sticky, now time.Time) Pick {
 	m.inflight++
 	m.used = now
-	if session != "" {
-		p.sessions[session] = binding{key: m.key, at: now}
-	}
-	p.affinity[affinity{client, m.key.Upstream}] = binding{key: m.key, at: now}
 	return Pick{Key: m.key, Upstream: m.up, Alias: m.alias, Sticky: sticky}
+}
+
+// CommitBinding records session and client-key affinity for k once an upstream
+// begins a 2xx response.
+func (p *Pool) CommitBinding(k Key, session string, client int64) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.members[k] == nil {
+		return
+	}
+	now := p.now()
+	if session != "" {
+		p.sessions[sessionKey{session: session, upstream: k.Upstream}] = binding{key: k, at: now}
+	}
+	p.affinity[affinity{client, k.Upstream}] = binding{key: k, at: now}
 }
 
 func (p *Pool) Release(k Key) {

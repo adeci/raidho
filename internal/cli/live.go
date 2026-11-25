@@ -49,14 +49,75 @@ first output token.`,
 
 var reconnectDelay = time.Second
 
+const maxSeenEnded = 2048
+
+type attemptKey struct {
+	id        int64
+	requestID string
+}
+
+type liveState struct {
+	hasSnapshot bool
+	started     map[attemptKey]struct{}
+	ended       map[attemptKey]struct{}
+	endedOrder  []attemptKey
+}
+
+func newLiveState() *liveState {
+	return &liveState{
+		started: map[attemptKey]struct{}{},
+		ended:   map[attemptKey]struct{}{},
+	}
+}
+
+func keyOf(e live.Entry) attemptKey {
+	return attemptKey{id: e.ID, requestID: e.RequestID}
+}
+
+func (s *liveState) seeStart(e live.Entry) bool {
+	k := keyOf(e)
+	if _, ok := s.started[k]; ok {
+		return false
+	}
+	if _, ok := s.ended[k]; ok {
+		return false
+	}
+	s.started[k] = struct{}{}
+	return true
+}
+
+func (s *liveState) seeEnd(e live.Entry) bool {
+	k := keyOf(e)
+	if _, ok := s.ended[k]; ok {
+		return false
+	}
+	delete(s.started, k)
+	s.markEnded(k)
+	return true
+}
+
+func (s *liveState) markEnded(k attemptKey) {
+	if _, ok := s.ended[k]; ok {
+		return
+	}
+	s.ended[k] = struct{}{}
+	s.endedOrder = append(s.endedOrder, k)
+	if len(s.endedOrder) > maxSeenEnded {
+		drop := s.endedOrder[0]
+		s.endedOrder = s.endedOrder[1:]
+		delete(s.ended, drop)
+	}
+}
+
 // runLive fails when the first connection fails, and reconnects a feed that
 // drops later.
 func runLive(c *call) error {
 	delay, connected := reconnectDelay, false
+	st := newLiveState()
 	for {
 		err := c.api.stream(c.ctx, "/api/live", func(ev event) error {
 			connected, delay = true, reconnectDelay
-			return c.liveEvent(ev)
+			return c.liveEvent(st, ev)
 		})
 		if _, refused := errors.AsType[*apiError](err); c.ctx.Err() != nil || refused || !connected {
 			return err
@@ -71,7 +132,7 @@ func runLive(c *call) error {
 	}
 }
 
-func (c *call) liveEvent(ev event) error {
+func (c *call) liveEvent(st *liveState, ev event) error {
 	if c.o.json {
 		line, err := json.Marshal(struct {
 			Event string          `json:"event"`
@@ -89,22 +150,50 @@ func (c *call) liveEvent(ev event) error {
 		if err := json.Unmarshal(ev.data, &s); err != nil {
 			return fmt.Errorf("live snapshot: %w", err)
 		}
-		n := min(max(c.o.last, 0), len(s.Recent))
-		entries := append(slices.Clone(s.Recent[len(s.Recent)-n:]), s.InFlight...)
+		recent := s.Recent
+		if !st.hasSnapshot {
+			n := min(max(c.o.last, 0), len(s.Recent))
+			skip := len(s.Recent) - n
+			for _, e := range s.Recent[:skip] {
+				st.markEnded(keyOf(e))
+			}
+			recent = s.Recent[skip:]
+		}
+		entries := append(slices.Clone(recent), s.InFlight...)
 		slices.SortFunc(entries, func(a, b live.Entry) int { return cmp.Compare(a.ID, b.ID) })
 		for _, e := range entries {
-			name := "end"
 			if e.InFlight {
-				name = "run"
+				if st.seeStart(e) {
+					writeEntry(c.out, "run", e)
+				}
+			} else if st.seeEnd(e) {
+				writeEntry(c.out, "end", e)
 			}
-			writeEntry(c.out, name, e)
 		}
-	case "start", "end":
+		if st.hasSnapshot {
+			active := make(map[attemptKey]struct{}, len(s.InFlight))
+			for _, e := range s.InFlight {
+				active[keyOf(e)] = struct{}{}
+			}
+			st.started = active
+		}
+		st.hasSnapshot = true
+	case "start":
 		var e live.Entry
 		if err := json.Unmarshal(ev.data, &e); err != nil {
 			return fmt.Errorf("live %s event: %w", ev.name, err)
 		}
-		writeEntry(c.out, ev.name, e)
+		if st.seeStart(e) {
+			writeEntry(c.out, ev.name, e)
+		}
+	case "end":
+		var e live.Entry
+		if err := json.Unmarshal(ev.data, &e); err != nil {
+			return fmt.Errorf("live %s event: %w", ev.name, err)
+		}
+		if st.seeEnd(e) {
+			writeEntry(c.out, ev.name, e)
+		}
 	}
 	return nil
 }
@@ -115,11 +204,15 @@ func writeEntry(w io.Writer, event string, e live.Entry) {
 	switch {
 	case !e.InFlight:
 		status := statusText(e.Status, e.Outcome, e.ErrorCode)
-		in, cache := e.Prompt(), "-"
-		if in > 0 {
-			cache = pct(float64(usage.Val(e.CacheRead)) / float64(in))
+		inText, cache := "-", "-"
+		if e.Input != nil || e.CacheRead != nil || e.CacheWrite != nil || e.CacheWriteLong != nil {
+			in := e.Prompt()
+			inText = tokens(in)
+			if in > 0 {
+				cache = pct(float64(usage.Val(e.CacheRead)) / float64(in))
+			}
 		}
-		line += fmt.Sprintf("  %s  %s in (%s cache)  %s out  %s  %s", status, tokens(in), cache, optTokens(e.Output), usd(e.CostMicros), millis(e.DurationMS))
+		line += fmt.Sprintf("  %s  %s in (%s cache)  %s out  %s  %s", status, inText, cache, optTokens(e.Output), usd(e.CostMicros), millis(e.DurationMS))
 	case e.Stream:
 		line += "  streaming"
 	}

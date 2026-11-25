@@ -21,6 +21,7 @@ Columns:
   ID            the account id that the account commands take (static
                 upstreams have none: manage them with 'raidho upstreams')
   ACCOUNT       alias of the account, or the static upstream's name
+  LABEL         the account's e-mail (shown when using /api/admin/accounts)
   KIND          claude, codex or grok (subscription OAuth), static (base URL)
   PLAN          subscription plan as the upstream reports it
   STATE         healthy, cooling (time left), auth_error (run 'accounts
@@ -36,20 +37,16 @@ Columns:
 
 var accountCmds = []*cmd{{
 	path:    "accounts",
+	flags:   "[--admin]",
 	summary: "pool accounts and static upstreams with state and quota",
 	help: `Lists every pool member: the claude, codex and grok subscription
-accounts and the static upstreams. Accounts appear by alias; their e-mails
-are shown only on the admin page.` + accountColumns,
-	run: func(c *call) error {
-		var a web.AccountsResponse
-		raw, err := c.api.call(c.ctx, "GET", "/api/accounts", nil, &a)
-		if err != nil || c.o.json {
-			c.maybeJSON(raw, err)
-			return err
-		}
-		accountsTable(a).write(c.out)
-		return nil
+accounts and the static upstreams. When RAIDHO_ADMIN_TOKEN is set (or
+--admin is passed), queries /api/admin/accounts and includes the LABEL
+column with each account's e-mail.` + accountColumns,
+	setup: func(fs *flag.FlagSet, o *opts) {
+		fs.BoolVar(&o.admin, "admin", false, "query /api/admin/accounts to include account e-mails (requires RAIDHO_ADMIN_TOKEN)")
 	},
+	run: runAccounts,
 }, {
 	path:    "accounts add",
 	args:    []string{"KIND"},
@@ -149,10 +146,44 @@ The new account takes traffic right away. --alias names it on the dashboard
 			c.maybeJSON(raw, err)
 			return err
 		}
-		accountsTable(web.AccountsResponse{Now: c.now(), Accounts: []web.Account{res.Account.Account}}).write(c.out)
+		adminAccountsTable(web.AdminAccountsResponse{Now: c.serverNow(res.Now), Accounts: []web.AdminAccount{res.Account}}).write(c.out)
 		return nil
 	},
 }}
+
+func runAccounts(c *call) error {
+	tok := ""
+	if c.getenv != nil {
+		tok = c.getenv("RAIDHO_ADMIN_TOKEN")
+	}
+	if c.o.admin && tok == "" {
+		return usageError("set RAIDHO_ADMIN_TOKEN to the admin token")
+	}
+	if tok != "" {
+		var a web.AdminAccountsResponse
+		raw, err := newClient(c.api.base, tok).call(c.ctx, "GET", "/api/admin/accounts", nil, &a)
+		if err == nil {
+			if c.o.json {
+				c.printJSON(raw)
+				return nil
+			}
+			adminAccountsTable(a).write(c.out)
+			return nil
+		}
+		ae, isAPI := errors.AsType[*apiError](err)
+		if c.o.admin || !isAPI || (ae.status != http.StatusUnauthorized && ae.status != http.StatusForbidden) {
+			return err
+		}
+	}
+	var a web.AccountsResponse
+	raw, err := c.api.call(c.ctx, "GET", "/api/accounts", nil, &a)
+	if err != nil || c.o.json {
+		c.maybeJSON(raw, err)
+		return err
+	}
+	accountsTable(a).write(c.out)
+	return nil
+}
 
 func (c *call) maybeJSON(raw []byte, err error) {
 	if err == nil && c.o.json {
@@ -240,9 +271,9 @@ var retryDelay = 2 * time.Second
 // 409 still finishing or 504, are retried until the login expires.
 func (c *call) waitDevice(path string, expires time.Time, out any) ([]byte, error) {
 	for {
-		raw, err := c.api.call(c.ctx, "POST", path, web.FinishLoginRequest{}, out)
+		raw, err := c.api.callLong(c.ctx, "POST", path, web.FinishLoginRequest{}, out)
 		ae, isAPI := errors.AsType[*apiError](err)
-		retry := err != nil && c.ctx.Err() == nil && time.Now().Before(expires) &&
+		retry := err != nil && c.ctx.Err() == nil && c.now().Before(expires) &&
 			(!isAPI || slices.Contains([]int{http.StatusConflict, http.StatusGatewayTimeout}, ae.status))
 		if !retry {
 			return raw, err
@@ -256,27 +287,49 @@ func (c *call) waitDevice(path string, expires time.Time, out any) ([]byte, erro
 }
 
 func accountsTable(a web.AccountsResponse) *table {
-	t := (&table{}).nums("ID").text("ACCOUNT", "KIND", "PLAN", "STATE").nums("LIVE", "SESS").text("QUOTA LEFT", "CHECKED").
+	return buildAccountsTable(a.Now, a.Accounts, nil)
+}
+
+func adminAccountsTable(a web.AdminAccountsResponse) *table {
+	accts := make([]web.Account, len(a.Accounts))
+	labels := make([]string, len(a.Accounts))
+	for i, v := range a.Accounts {
+		accts[i], labels[i] = v.Account, v.Label
+	}
+	return buildAccountsTable(a.Now, accts, labels)
+}
+
+func buildAccountsTable(now time.Time, accounts []web.Account, labels []string) *table {
+	t := (&table{}).nums("ID").text("ACCOUNT")
+	if labels != nil {
+		t.text("LABEL")
+	}
+	t.text("KIND", "PLAN", "STATE").nums("LIVE", "SESS").text("QUOTA LEFT", "CHECKED").
 		nums("MONTH ATT", "MONTH IN/OUT", "MONTH COST")
-	for _, v := range a.Accounts {
+	for i, v := range accounts {
 		id := "-"
 		if v.Key.Account > 0 {
 			id = strconv.FormatInt(v.Key.Account, 10)
 		}
 		state := string(v.State)
-		if v.CoolingUntil.After(a.Now) {
-			state += " " + span(v.CoolingUntil.Sub(a.Now))
+		if v.CoolingUntil.After(now) {
+			state += " " + span(v.CoolingUntil.Sub(now))
 		}
 		for _, mc := range v.ModelCooldowns {
-			state += fmt.Sprintf(", %s cooling %s", mc.Model, span(mc.Until.Sub(a.Now)))
+			state += fmt.Sprintf(", %s cooling %s", mc.Model, span(mc.Until.Sub(now)))
 		}
 		checked := "-"
 		if v.Quota != nil {
-			checked = ago(v.Quota.ObservedAt, a.Now)
+			checked = ago(v.Quota.ObservedAt, now)
 		}
-		t.add(id, v.Alias, string(v.Kind), cmp.Or(v.Plan, "-"), state, strconv.Itoa(v.InFlight), strconv.Itoa(v.Sessions),
-			quotaText(v.Quota, a.Now), checked, count(v.Month.Attempts),
+		row := []string{id, v.Alias}
+		if labels != nil {
+			row = append(row, cmp.Or(labels[i], "-"))
+		}
+		row = append(row, string(v.Kind), cmp.Or(v.Plan, "-"), state, strconv.Itoa(v.InFlight), strconv.Itoa(v.Sessions),
+			quotaText(v.Quota, now), checked, count(v.Month.Attempts),
 			tokens(prompt(v.Month))+"/"+tokens(v.Month.Output), costText(v.Month.CostMicros, v.Month.Unpriced))
+		t.add(row...)
 	}
 	return t
 }

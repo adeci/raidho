@@ -2,6 +2,7 @@ package web
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
@@ -88,7 +89,7 @@ func newEnv(t *testing.T) *env {
 	if err != nil {
 		t.Fatal(err)
 	}
-	pr, err := prices.New(ctx, st, http.DefaultClient, md.URL, reg, log, now)
+	pr, err := prices.New(ctx, st, http.DefaultClient, md.URL, reg, now)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -155,7 +156,7 @@ func TestHostCheck(t *testing.T) {
 	e := newEnv(t)
 	for host, want := range map[string]int{
 		"raidho.test": 200, "RAIDHO.TEST": 200, "raidho.test.": 200, "localhost:8484": 200, "127.0.0.1:8484": 200,
-		"evil.example": 421, "raidho.test.evil.example": 421, "[::1]:8484": 421,
+		"[::1]:8484": 200, "[::1]": 200, "evil.example": 421, "raidho.test.evil.example": 421,
 	} {
 		req := httptest.NewRequest("GET", "/healthz", nil)
 		req.Host = host
@@ -166,6 +167,21 @@ func TestHostCheck(t *testing.T) {
 		}
 		if want == 421 && !strings.Contains(w.Body.String(), `"error"`) {
 			t.Errorf("Host %s: body %s", host, w.Body)
+		}
+	}
+
+	// Hostname configured with a port still matches requests with or without a port.
+	e.server.Hostname = "raidho.test:8484"
+	withPort := e.server.Handler()
+	for host, want := range map[string]int{
+		"raidho.test": 200, "raidho.test:8484": 200, "[::1]:8484": 200, "evil.example": 421,
+	} {
+		req := httptest.NewRequest("GET", "/healthz", nil)
+		req.Host = host
+		w := httptest.NewRecorder()
+		withPort.ServeHTTP(w, req)
+		if w.Code != want {
+			t.Errorf("Hostname with port, Host %s: %d, want %d", host, w.Code, want)
 		}
 	}
 
@@ -537,5 +553,299 @@ func TestLiveEvents(t *testing.T) {
 	e.server.Live.End(live.Entry{ID: id, RequestID: "r2", Outcome: "completed"})
 	if event, data := next(); event != "end" || !strings.Contains(data, `"completed"`) {
 		t.Errorf("got %s %s", event, data)
+	}
+}
+
+func TestAssetsSecurityAndCaching(t *testing.T) {
+	e := newEnv(t)
+	for _, page := range []string{"/", "/admin"} {
+		w := e.do(call{method: "GET", path: page})
+		if w.Code != 200 {
+			t.Fatalf("%s: %d", page, w.Code)
+		}
+		csp := w.Header().Get("Content-Security-Policy")
+		for _, want := range []string{"default-src 'self'", "frame-ancestors 'none'", "base-uri 'none'"} {
+			if !strings.Contains(csp, want) {
+				t.Errorf("%s CSP %q lacks %q", page, csp, want)
+			}
+		}
+		if got := w.Header().Get("X-Content-Type-Options"); got != "nosniff" {
+			t.Errorf("%s X-Content-Type-Options = %q", page, got)
+		}
+	}
+
+	for _, blocked := range []string{"/assets/", "/assets/index.html", "/assets/admin.html", "/assets/INDEX.HTML", "/assets/js/", "/assets/js"} {
+		if w := e.do(call{method: "GET", path: blocked}); w.Code != 404 {
+			t.Errorf("%s: got %d, want 404", blocked, w.Code)
+		}
+	}
+
+	w := e.do(call{method: "GET", path: "/assets/app.css"})
+	if w.Code != 200 {
+		t.Fatalf("/assets/app.css: %d", w.Code)
+	}
+	if got := w.Header().Get("X-Content-Type-Options"); got != "nosniff" {
+		t.Errorf("asset nosniff = %q", got)
+	}
+	etag := w.Header().Get("ETag")
+	if etag == "" || w.Header().Get("Cache-Control") == "" {
+		t.Errorf("asset headers: ETag=%q Cache-Control=%q", etag, w.Header().Get("Cache-Control"))
+	}
+	w304 := e.do(call{method: "GET", path: "/assets/app.css", header: map[string]string{"If-None-Match": etag}})
+	if w304.Code != http.StatusNotModified {
+		t.Errorf("If-None-Match %s: got %d, want 304", etag, w304.Code)
+	}
+}
+
+func TestRequestsExactLimitNextBefore(t *testing.T) {
+	e := newEnv(t)
+	e.admin("POST", "/api/admin/upstreams", `{"name":"local","base_url":"`+e.upstream.URL+`","auth":"none","formats":["chat"],"price_provider":"free"}`)
+	key := decode[CreateKeyResponse](t, e.admin("POST", "/api/admin/keys", `{"name":"k1"}`))
+	for range 2 {
+		if w := e.do(call{
+			method: "POST", path: "/v1/chat/completions", body: `{"model":"local/qwen3","messages":[]}`,
+			header: map[string]string{"Authorization": "Bearer " + key.Secret},
+		}); w.Code != 200 {
+			t.Fatalf("chat: %d %s", w.Code, w.Body)
+		}
+	}
+	exact := decode[RequestsResponse](t, e.do(call{method: "GET", path: "/api/requests?since=1h&limit=2"}))
+	if len(exact.Attempts) != 2 || exact.NextBefore != 0 {
+		t.Errorf("exact limit=2: len=%d next_before=%d; want 2, 0", len(exact.Attempts), exact.NextBefore)
+	}
+	page1 := decode[RequestsResponse](t, e.do(call{method: "GET", path: "/api/requests?since=1h&limit=1"}))
+	if len(page1.Attempts) != 1 || page1.NextBefore != page1.Attempts[0].ID {
+		t.Errorf("limit=1: len=%d next_before=%d", len(page1.Attempts), page1.NextBefore)
+	}
+	page2 := decode[RequestsResponse](t, e.do(call{method: "GET", path: fmt.Sprintf("/api/requests?since=1h&limit=1&before=%d", page1.NextBefore)}))
+	if len(page2.Attempts) != 1 || page2.NextBefore != 0 {
+		t.Errorf("page 2: len=%d next_before=%d; want 1, 0", len(page2.Attempts), page2.NextBefore)
+	}
+}
+
+func TestAliasCollisionsLoginExpiryAndNowTimestamps(t *testing.T) {
+	e := newEnv(t)
+
+	// Start pending login for default alias fake-1, then another default should pick fake-2.
+	l1 := decode[LoginResponse](t, e.admin("POST", "/api/admin/logins", `{"kind":"fake"}`))
+	if w := e.admin("POST", "/api/admin/logins", `{"kind":"fake","alias":"fake-1"}`); w.Code != 409 {
+		t.Errorf("duplicate pending alias: %d %s, want 409", w.Code, w.Body)
+	}
+	l2 := decode[LoginResponse](t, e.admin("POST", "/api/admin/logins", `{"kind":"fake"}`))
+
+	w := e.admin("POST", "/api/admin/logins/"+l1.LoginID, `{"code":"good#s1"}`)
+	if w.Code != 200 {
+		t.Fatalf("finish l1: %d %s", w.Code, w.Body)
+	}
+	acct1 := decode[AccountResponse](t, w)
+	if acct1.Now.IsZero() || acct1.Account.Alias != "fake-1" {
+		t.Errorf("acct1 = %+v", acct1)
+	}
+	w = e.admin("POST", "/api/admin/logins/"+l2.LoginID, `{"code":"good#s1"}`)
+	if w.Code != 200 {
+		t.Fatalf("finish l2: %d %s", w.Code, w.Body)
+	}
+	acct2 := decode[AccountResponse](t, w)
+	if acct2.Account.Alias != "fake-2" {
+		t.Errorf("second default alias while fake-1 was pending = %q, want fake-2", acct2.Account.Alias)
+	}
+
+	// Static upstream cannot collide with existing account alias.
+	if w := e.admin("POST", "/api/admin/upstreams", `{"name":"fake-1","base_url":"`+e.upstream.URL+`","auth":"none","formats":["chat"]}`); w.Code != 409 {
+		t.Errorf("static colliding with account alias: %d %s, want 409", w.Code, w.Body)
+	}
+
+	// Add static upstream "local", then verify accounts cannot take alias "local".
+	if w := e.admin("POST", "/api/admin/upstreams", `{"name":"local","base_url":"`+e.upstream.URL+`","auth":"none","formats":["chat"]}`); w.Code != 201 {
+		t.Fatalf("add local: %d %s", w.Code, w.Body)
+	}
+	if w := e.admin("POST", "/api/admin/logins", `{"kind":"fake","alias":"local"}`); w.Code != 409 {
+		t.Errorf("login alias colliding with static upstream: %d %s, want 409", w.Code, w.Body)
+	}
+	id := fmt.Sprint(acct1.Account.Key.Account)
+	if w := e.admin("POST", "/api/admin/accounts/"+id+"/alias", `{"alias":"local"}`); w.Code != 409 {
+		t.Errorf("rename colliding with static upstream: %d %s, want 409", w.Code, w.Body)
+	}
+
+	// Now timestamps on prices & refresh responses.
+	if p := decode[PricesResponse](t, e.do(call{method: "GET", path: "/api/prices"})); p.Now.IsZero() {
+		t.Error("PricesResponse.Now is zero")
+	}
+	if rm := decode[RefreshModelsResponse](t, e.admin("POST", "/api/admin/models/refresh", `{}`)); rm.Now.IsZero() {
+		t.Error("RefreshModelsResponse.Now is zero")
+	}
+	if rp := decode[RefreshPricesResponse](t, e.admin("POST", "/api/admin/prices/refresh", `{}`)); rp.Now.IsZero() {
+		t.Error("RefreshPricesResponse.Now is zero")
+	}
+
+	// Removing static upstream prunes its counter series from /metrics.
+	e.server.Metrics.Inc(metrics.Attempts, "upstream", "local", "outcome", "completed")
+	if w := e.admin("DELETE", "/api/admin/upstreams/local", ""); w.Code != 204 {
+		t.Fatalf("delete local: %d", w.Code)
+	}
+	if m := e.do(call{method: "GET", path: "/metrics"}).Body.String(); strings.Contains(m, `upstream="local"`) {
+		t.Errorf("deleted static upstream lingered in /metrics:\n%s", m)
+	}
+}
+
+func TestWriteFailureHidesInternalErrors(t *testing.T) {
+	e := newEnv(t)
+	e.server.Store.Close()
+	if w := e.do(call{method: "GET", path: "/healthz"}); w.Code != 503 {
+		t.Errorf("healthz on closed db: %d %s", w.Code, w.Body)
+	}
+	w := e.do(call{method: "GET", path: "/api/overview"})
+	if w.Code != 500 || strings.Contains(w.Body.String(), "closed") || !strings.Contains(w.Body.String(), "internal server error") {
+		t.Errorf("overview 500 leaked internal error: %d %s", w.Code, w.Body)
+	}
+}
+
+func TestLiveCloseAndCap(t *testing.T) {
+	e := newEnv(t)
+	var cancels []func()
+	for range 32 {
+		_, c, err := e.server.Live.TrySubscribe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		cancels = append(cancels, c)
+	}
+	w := e.do(call{method: "GET", path: "/api/live"})
+	if w.Code != 503 || !strings.Contains(w.Header().Get("Content-Type"), "application/json") {
+		t.Errorf("over cap /api/live: %d %q %s", w.Code, w.Header().Get("Content-Type"), w.Body)
+	}
+	for _, c := range cancels {
+		c()
+	}
+
+	e.server.Live.Close()
+	w = e.do(call{method: "GET", path: "/api/live"})
+	if w.Code != 503 {
+		t.Errorf("closed /api/live: %d %s", w.Code, w.Body)
+	}
+}
+
+type expiringKind struct {
+	upstream.OAuth
+	expiresAt time.Time
+}
+
+func (k *expiringKind) LoginStart(context.Context) (*upstream.Login, error) {
+	return &upstream.Login{URL: "https://login.test/device", UserCode: "ABCD-1234", State: "s1", ExpiresAt: k.expiresAt}, nil
+}
+
+func TestLoginExpiresAtAndConsumedDrop(t *testing.T) {
+	e := newEnv(t)
+	wantExp := e.clock.Now().Add(7 * time.Minute)
+	ek := &expiringKind{OAuth: &upstreamtest.Kind{KindName: "exp", Serves: []upstream.Format{upstream.Messages}}, expiresAt: wantExp}
+	pl, err := pool.New(t.Context(), e.server.Store, e.server.Metrics, e.server.Log, e.clock.Now, ek)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.server.Pool = pl
+
+	w := e.admin("POST", "/api/admin/logins", `{"kind":"exp","alias":"taken"}`)
+	if w.Code != 201 {
+		t.Fatalf("start: %d %s", w.Code, w.Body)
+	}
+	l := decode[LoginResponse](t, w)
+	if !l.ExpiresAt.Equal(wantExp) {
+		t.Errorf("ExpiresAt = %v, want %v", l.ExpiresAt, wantExp)
+	}
+
+	// Simulate the alias becoming taken before finishLogin saves the account.
+	if _, err := pl.AddAccount(t.Context(), "exp", "taken", &upstream.Enrollment{
+		Credentials: upstream.Credentials{AccessToken: "at", RefreshToken: "rt"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if w := e.admin("POST", "/api/admin/logins/"+l.LoginID, `{"code":"good#s1"}`); w.Code != 409 {
+		t.Fatalf("finish after alias conflict: %d %s, want 409", w.Code, w.Body)
+	}
+	// The consumed login must be dropped rather than left behind for retry.
+	if w := e.admin("POST", "/api/admin/logins/"+l.LoginID, `{"code":"good#s1"}`); w.Code != 404 {
+		t.Errorf("retry consumed login: %d %s, want 404", w.Code, w.Body)
+	}
+}
+
+func TestAuditLogsNeverLeakSecrets(t *testing.T) {
+	e := newEnv(t)
+	var buf bytes.Buffer
+	e.server.Log = slog.New(slog.NewJSONHandler(&buf, nil))
+
+	e.do(call{method: "POST", path: "/api/admin/login", body: `{"password":"wrong-secret-pw"}`})
+	e.do(call{method: "POST", path: "/api/admin/login", body: `{"password":"` + password + `"}`})
+	key := decode[CreateKeyResponse](t, e.admin("POST", "/api/admin/keys", `{"name":"auditkey"}`))
+	e.admin("POST", "/api/admin/upstreams", `{"name":"auditup","base_url":"`+e.upstream.URL+`","auth":"bearer","api_key":"sk-super-secret","formats":["chat"]}`)
+
+	logs := buf.String()
+	for _, want := range []string{"admin login failed", "admin login", "admin key created", "admin upstream added"} {
+		if !strings.Contains(logs, want) {
+			t.Errorf("audit logs missing %q:\n%s", want, logs)
+		}
+	}
+	for _, secret := range []string{"wrong-secret-pw", password, key.Secret, "sk-super-secret"} {
+		if strings.Contains(logs, secret) {
+			t.Errorf("audit logs leaked secret %q:\n%s", secret, logs)
+		}
+	}
+}
+
+func TestPutUpstreamRefreshesNewPriceProvider(t *testing.T) {
+	e := newEnv(t)
+	failFetch := false
+	md := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if failFetch {
+			http.Error(w, "boom", http.StatusInternalServerError)
+			return
+		}
+		io.WriteString(w, `{
+			"mockai": {"models": {"qwen3": {"cost": {"input": 1.5, "output": 3.0}}}},
+			"otherai": {"models": {"qwen3": {"cost": {"input": 4.0, "output": 8.0}}}}
+		}`)
+	}))
+	defer md.Close()
+
+	pr, err := prices.New(t.Context(), e.server.Store, http.DefaultClient, md.URL, e.server.Metrics, e.clock.Now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cat, err := catalog.New(t.Context(), e.server.Store, e.server.Pool, pr, e.server.Metrics, e.server.Log, e.clock.Now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.server.Prices = pr
+	e.server.Catalog = cat
+	e.server.Proxy = proxy.New(proxy.Deps{
+		Pool: e.server.Pool, Catalog: cat, Ledger: e.server.Ledger, Live: e.server.Live, Keys: e.server.Keys,
+		Metrics: e.server.Metrics, Client: http.DefaultClient, Log: e.server.Log, Now: e.clock.Now,
+	})
+	e.site = e.server.Handler()
+
+	// Adding a static upstream with a new price provider immediately fetches prices.
+	w := e.admin("POST", "/api/admin/upstreams", `{"name":"mock","base_url":"`+e.upstream.URL+`","auth":"none","formats":["chat"],"price_provider":"mockai"}`)
+	if w.Code != 201 {
+		t.Fatalf("add upstream: %d %s", w.Code, w.Body)
+	}
+	models := decode[ModelsResponse](t, e.do(call{method: "GET", path: "/api/models"}))
+	if len(models.Models) != 1 || models.Models[0].Price == nil || models.Models[0].Price.Input != 1.5 || models.Models[0].Price.Output != 3.0 {
+		t.Fatalf("models after add = %+v", models.Models)
+	}
+
+	// Editing the static upstream to a different price provider refreshes prices again.
+	w = e.admin("PUT", "/api/admin/upstreams/mock", `{"base_url":"`+e.upstream.URL+`","auth":"none","formats":["chat"],"price_provider":"otherai"}`)
+	if w.Code != 200 {
+		t.Fatalf("edit upstream: %d %s", w.Code, w.Body)
+	}
+	models = decode[ModelsResponse](t, e.do(call{method: "GET", path: "/api/models"}))
+	if len(models.Models) != 1 || models.Models[0].Price == nil || models.Models[0].Price.Input != 4.0 || models.Models[0].Price.Output != 8.0 {
+		t.Fatalf("models after edit = %+v", models.Models)
+	}
+
+	// A models.dev failure during putUpstream does not fail the upstream mutation.
+	failFetch = true
+	w = e.admin("PUT", "/api/admin/upstreams/mock", `{"base_url":"`+e.upstream.URL+`","auth":"none","formats":["chat"],"price_provider":"brokenai"}`)
+	if w.Code != 200 {
+		t.Errorf("edit upstream with failing models.dev: %d %s, want 200", w.Code, w.Body)
 	}
 }

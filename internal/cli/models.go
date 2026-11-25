@@ -87,7 +87,7 @@ last fetched and the last error. Exits 1 when a list could not be fetched.`,
 		if c.o.json {
 			c.printJSON(raw)
 		} else {
-			catalogTable(res.Catalog, c).write(c.out)
+			catalogTable(res.Catalog, c.serverNow(res.Now)).write(c.out)
 		}
 		if res.Error != "" {
 			return errors.New(res.Error)
@@ -96,8 +96,7 @@ last fetched and the last error. Exits 1 when a list could not be fetched.`,
 	},
 }}
 
-func catalogTable(list []catalog.Status, c *call) *table {
-	now := c.now()
+func catalogTable(list []catalog.Status, now time.Time) *table {
 	t := (&table{}).text("UPSTREAM").nums("MODELS").text("LISTED", "LAST ERROR")
 	for _, s := range list {
 		last := "-"
@@ -113,7 +112,7 @@ var priceCmds = []*cmd{{
 	path:    "prices",
 	summary: "the models.dev price table the router uses",
 	help: `Shows when prices were last fetched from models.dev (every 6 h, cut down to
-the catalog's models) and the table itself, one row per price key
+the configured price providers) and the table itself, one row per price key
 (<models.dev provider>/<model>).
 
 Columns:
@@ -135,7 +134,7 @@ Columns:
 			c.maybeJSON(raw, err)
 			return err
 		}
-		fmt.Fprintln(c.out, priceStatus(p.Status, c))
+		fmt.Fprintln(c.out, priceStatus(p.Status, c.serverNow(p.Now)))
 		fmt.Fprintln(c.out)
 		t := (&table{}).text("PRICE KEY").nums("IN/M", "OUT/M", "CACHE R/M", "CACHE W/M").text("TIERS", "MODES")
 		for _, key := range slices.Sorted(maps.Keys(p.Prices)) {
@@ -170,7 +169,7 @@ last table stays in use.`,
 		if c.o.json {
 			c.printJSON(raw)
 		} else {
-			fmt.Fprintf(c.out, "%s\nrepriced %s ledger rows\n", priceStatus(res.Status, c), count(res.Repriced))
+			fmt.Fprintf(c.out, "%s\nrepriced %s ledger rows\n", priceStatus(res.Status, c.serverNow(res.Now)), count(res.Repriced))
 		}
 		if res.Error != "" {
 			return errors.New(res.Error)
@@ -179,8 +178,7 @@ last table stays in use.`,
 	},
 }}
 
-func priceStatus(s prices.Status, c *call) string {
-	now := c.now()
+func priceStatus(s prices.Status, now time.Time) string {
 	line := fmt.Sprintf("prices: %d models from models.dev, fetched %s", s.Models, ago(s.FetchedAt, now))
 	if s.Error != "" {
 		line += fmt.Sprintf("; the last fetch failed %s: %s", ago(s.ErrorAt, now), s.Error)

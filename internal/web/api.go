@@ -43,7 +43,7 @@ type AccountCounts struct {
 func (s *Server) overview(w http.ResponseWriter, r *http.Request) {
 	o, err := s.Ledger.Overview(r.Context())
 	if err != nil {
-		s.writeFailure(w, err)
+		s.writeFailure(w, r, err)
 		return
 	}
 	var counts AccountCounts
@@ -82,7 +82,7 @@ type AccountsResponse struct {
 func (s *Server) accounts(w http.ResponseWriter, r *http.Request) {
 	list, err := s.accountList(r)
 	if err != nil {
-		s.writeFailure(w, err)
+		s.writeFailure(w, r, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, AccountsResponse{Now: s.Now(), Accounts: list})
@@ -124,9 +124,9 @@ type ModelsResponse struct {
 
 func (s *Server) models(w http.ResponseWriter, r *http.Request) {
 	now := s.Now()
-	groups, _, err := s.Ledger.Usage(r.Context(), ledger.Filter{Since: ledger.StartOfDay(now)}, "model")
+	groups, err := s.Ledger.ModelTotals(r.Context(), ledger.StartOfDay(now))
 	if err != nil {
-		s.writeFailure(w, err)
+		s.writeFailure(w, r, err)
 		return
 	}
 	today := map[string]ledger.Totals{}
@@ -182,7 +182,7 @@ func (s *Server) usage(w http.ResponseWriter, r *http.Request) {
 	}
 	groups, total, err := s.Ledger.Usage(r.Context(), f, by)
 	if err != nil {
-		s.writeFailure(w, err)
+		s.writeFailure(w, r, err)
 		return
 	}
 	if groups == nil {
@@ -219,15 +219,17 @@ func (s *Server) requests(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	list, err := s.Ledger.Attempts(r.Context(), f, before, limit)
+	list, err := s.Ledger.Attempts(r.Context(), f, before, limit+1)
 	if err != nil {
-		s.writeFailure(w, err)
+		s.writeFailure(w, r, err)
 		return
 	}
-	resp := RequestsResponse{Now: s.Now(), Attempts: list}
-	if len(list) == limit {
+	resp := RequestsResponse{Now: s.Now()}
+	if len(list) > limit {
+		list = list[:limit]
 		resp.NextBefore = list[len(list)-1].ID
 	}
+	resp.Attempts = list
 	writeJSON(w, http.StatusOK, resp)
 }
 
@@ -297,22 +299,22 @@ func (s *Server) keyList(w http.ResponseWriter, r *http.Request) {
 	now := s.Now()
 	list, err := s.Keys.List(ctx)
 	if err != nil {
-		s.writeFailure(w, err)
+		s.writeFailure(w, r, err)
 		return
 	}
 	lastUsed, err := s.Ledger.KeysLastUsed(ctx)
 	if err != nil {
-		s.writeFailure(w, err)
+		s.writeFailure(w, r, err)
 		return
 	}
 	today, err := s.Ledger.KeyTotals(ctx, ledger.StartOfDay(now))
 	if err != nil {
-		s.writeFailure(w, err)
+		s.writeFailure(w, r, err)
 		return
 	}
 	month, err := s.Ledger.KeyTotals(ctx, ledger.StartOfMonth(now))
 	if err != nil {
-		s.writeFailure(w, err)
+		s.writeFailure(w, r, err)
 		return
 	}
 	out := []KeyInfo{}
@@ -354,10 +356,11 @@ func upstreamInfo(c static.Config) Upstream {
 }
 
 type PricesResponse struct {
+	Now    time.Time               `json:"now,omitzero"`
 	Status prices.Status           `json:"status"`
 	Prices map[string]prices.Price `json:"prices"`
 }
 
 func (s *Server) priceTable(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, PricesResponse{Status: s.Prices.Status(), Prices: s.Prices.Table()})
+	writeJSON(w, http.StatusOK, PricesResponse{Now: s.Now(), Status: s.Prices.Status(), Prices: s.Prices.Table()})
 }

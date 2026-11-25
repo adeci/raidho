@@ -15,7 +15,7 @@ const allowHelp = `RULES is a comma-separated list of UPSTREAM or UPSTREAM/MODEL
 the id the upstream lists and * as a wildcard: claude allows every claude
 model, claude/claude-opus-* only Opus, unlid/glm-* unlid's GLM models, and *
 every model. The key's /v1/models lists only what it allows, and any other
-model gets 403.`
+model gets 404 model_not_found.`
 
 func allowText(allow []string) string {
 	if len(allow) == 1 && allow[0] == keys.AllowAll {

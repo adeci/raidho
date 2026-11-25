@@ -13,9 +13,10 @@ import (
 )
 
 const (
-	refreshAhead   = 5 * time.Minute
-	refreshTimeout = 30 * time.Second
-	saveTimeout    = 10 * time.Second
+	refreshAhead        = 5 * time.Minute
+	refreshTimeout      = 30 * time.Second
+	refreshRetryBackoff = time.Minute
+	saveTimeout         = 10 * time.Second
 )
 
 // Account refreshes credentials that expire within refreshAhead first.
@@ -38,37 +39,73 @@ func (p *Pool) credentials(ctx context.Context, k Key, rejected string) (upstrea
 		p.mu.Unlock()
 		return upstream.Account{}, errUnknown(k)
 	}
+	if m.status != store.StatusActive {
+		status := m.status
+		p.mu.Unlock()
+		return upstream.Account{}, fmt.Errorf("%s account %d is %s", k.Upstream, k.Account, status)
+	}
 	acct := m.account()
 	kind, ok := m.up.(upstream.OAuth)
-	if !ok || !m.unsaved && !p.due(acct, rejected) {
+	now := p.now()
+	if !ok || !m.unsaved && !p.due(acct, rejected, now) {
 		p.mu.Unlock()
 		return acct, nil
 	}
+	if !m.unsaved && now.Before(m.refreshBackoff) {
+		if rejected == "" && acct.ExpiresAt.After(now) {
+			p.mu.Unlock()
+			return acct, nil
+		}
+		if m.refreshErr != nil {
+			if m.refreshBackoff.After(m.avoid) {
+				m.avoid = m.refreshBackoff
+			}
+			err := m.refreshErr
+			p.mu.Unlock()
+			return upstream.Account{}, err
+		}
+	}
 	attempts := m.attempts
-	m.waiting++
+	hook := p.onRefreshQueue
 	p.mu.Unlock()
 
+	if hook != nil {
+		hook()
+	}
 	m.refresh.Lock()
 	defer m.refresh.Unlock()
-	p.mu.Lock()
-	m.waiting--
-	p.mu.Unlock()
 	if err := p.commit(ctx, m); err != nil {
 		return upstream.Account{}, err
 	}
 	p.mu.Lock()
+	now = p.now()
 	acct, status, lastErr := m.account(), m.status, m.refreshErr
-	current, finished := p.members[k] == m, m.attempts != attempts
+	current, finished, backoff := p.members[k] == m, m.attempts != attempts, m.refreshBackoff
+	if current && status == store.StatusActive && now.Before(backoff) && lastErr != nil && !(rejected == "" && acct.ExpiresAt.After(now)) {
+		if backoff.After(m.avoid) {
+			m.avoid = backoff
+		}
+	}
 	p.mu.Unlock()
 	switch {
 	case !current:
 		return upstream.Account{}, errUnknown(k)
 	case finished && lastErr != nil:
+		if _, oauthErr := errors.AsType[*upstream.OAuthError](lastErr); !oauthErr && status == store.StatusActive && rejected == "" && acct.ExpiresAt.After(now) {
+			return acct, nil
+		}
 		return upstream.Account{}, lastErr // repeating it would resend the same refresh token
-	case !p.due(acct, rejected):
-		return acct, nil
 	case status != store.StatusActive:
 		return upstream.Account{}, fmt.Errorf("%s account %d is %s", k.Upstream, k.Account, status)
+	case !p.due(acct, rejected, now):
+		return acct, nil
+	case now.Before(backoff):
+		if rejected == "" && acct.ExpiresAt.After(now) {
+			return acct, nil
+		}
+		if lastErr != nil {
+			return upstream.Account{}, lastErr
+		}
 	}
 
 	// A client going away must not abort a refresh: the issuer may already
@@ -81,19 +118,30 @@ func (p *Pool) credentials(ctx context.Context, k Key, rejected string) (upstrea
 	} else if creds.RefreshToken == "" {
 		creds.RefreshToken = acct.RefreshToken
 	}
+	now = p.now()
+	oe, isOAuthErr := errors.AsType[*upstream.OAuthError](err)
 	p.mu.Lock()
 	m.attempts++
 	m.refreshErr = err
 	if err == nil {
-		m.creds, m.unsaved = creds, true
+		m.creds, m.unsaved, m.refreshBackoff = creds, true, time.Time{}
+	} else if !isOAuthErr {
+		until := now.Add(refreshRetryBackoff)
+		m.refreshBackoff = until
+		if !acct.ExpiresAt.After(now) && until.After(m.avoid) {
+			m.avoid = until
+		}
 	}
 	p.mu.Unlock()
 	if err != nil {
-		if oe, ok := errors.AsType[*upstream.OAuthError](err); ok {
+		if isOAuthErr {
 			p.metrics.Inc(metrics.RefreshFailures, "upstream", k.Upstream, "error", usage.SanitizeCode(oe.Code))
 			p.MarkAuthError(k)
 		} else {
 			p.metrics.Inc(metrics.RefreshFailures, "upstream", k.Upstream, "error", "transient")
+			if rejected == "" && acct.ExpiresAt.After(now) {
+				return acct, nil
+			}
 		}
 		return upstream.Account{}, err
 	}
@@ -126,9 +174,9 @@ func (p *Pool) commit(ctx context.Context, m *member) error {
 	return nil
 }
 
-func (p *Pool) due(acct upstream.Account, rejected string) bool {
-	if rejected != "" {
-		return acct.AccessToken == rejected
+func (p *Pool) due(acct upstream.Account, rejected string, now time.Time) bool {
+	if rejected != "" && acct.AccessToken == rejected {
+		return true
 	}
-	return acct.ExpiresAt.Sub(p.now()) <= refreshAhead
+	return acct.ExpiresAt.Sub(now) <= refreshAhead
 }

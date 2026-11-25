@@ -131,10 +131,10 @@ func TestOverview(t *testing.T) {
 	if len(o.Quarters) != 48 || !o.Quarters[47].T.Equal(time.Date(2026, 11, 22, 10, 30, 0, 0, time.UTC)) {
 		t.Fatalf("last quarter starts at %v", o.Quarters[47].T)
 	}
-	if q := o.Quarters[47]; q.Attempts["claude"] != 1 || q.Tokens["claude"] != 1350 {
+	if q := o.Quarters[47]; q.Attempts["claude"] != 1 {
 		t.Errorf("quarter 47 = %+v", q)
 	}
-	if q := o.Quarters[46]; q.Attempts["claude"] != 3 || q.Tokens["claude"] != 15 {
+	if q := o.Quarters[46]; q.Attempts["claude"] != 3 {
 		t.Errorf("quarter 46 = %+v", q)
 	}
 	if q := o.Quarters[43]; q.Attempts["codex"] != 1 {
@@ -287,6 +287,191 @@ func TestReprice(t *testing.T) {
 	slices.Sort(asked)
 	if !slices.Equal(asked, []string{"claude claude-opus-5-5", "local local/mystery"}) {
 		t.Errorf("asked for %v", asked)
+	}
+}
+
+func TestRepriceBatched(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, filepath.Join(t.TempDir(), "router.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	led := New(st.DB(), func() time.Time { return now })
+	for i := range 10 {
+		if err := led.Insert(ctx, Row{
+			RequestID: "r" + string(rune('a'+i)), TS: now.Add(time.Duration(i) * time.Second),
+			Route: upstream.RouteChat, Upstream: "local", Model: "local/m",
+			Status: 200, Outcome: usage.Completed, Tokens: tokens(10, 0, 0, 5),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	orig := repriceBatch
+	repriceBatch = 3
+	t.Cleanup(func() { repriceBatch = orig })
+
+	n, err := led.Reprice(ctx, func(string, string, upstream.Route, string, usage.Tokens) *int64 {
+		return new(int64(42))
+	})
+	if err != nil || n != 10 {
+		t.Fatalf("repriced %d, %v; want 10", n, err)
+	}
+	tot, err := led.totals(ctx, Filter{Since: StartOfDay(now)})
+	if err != nil || tot.Unpriced != 0 || tot.CostMicros != 420 {
+		t.Errorf("after batched reprice = %+v, %v", tot, err)
+	}
+}
+
+func TestUsageDayDST(t *testing.T) {
+	loc, err := time.LoadLocation("America/New_York")
+	if err != nil {
+		t.Skip("America/New_York tzdata unavailable:", err)
+	}
+	ctx := context.Background()
+	st, err := store.Open(ctx, filepath.Join(t.TempDir(), "router.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	// Clock is in November EST (-05:00), after fall-back.
+	estNow := time.Date(2026, 11, 22, 12, 0, 0, 0, loc)
+	led := New(st.DB(), func() time.Time { return estNow })
+
+	// 2026-11-01 00:30 EDT is 2026-11-01T04:30Z (a static EST -5h offset would
+	// wrongly shift it to 2026-10-31 23:30).
+	// 2026-03-07 23:30 EST is 2026-03-08T04:30Z.
+	// 2026-03-08 00:30 EST is 2026-03-08T05:30Z.
+	// 2026-03-09 00:30 EDT is 2026-03-09T04:30Z (static EST -5h would wrongly
+	// shift it to 2026-03-08 23:30).
+	for i, ts := range []time.Time{
+		time.Date(2026, 3, 7, 23, 30, 0, 0, loc),
+		time.Date(2026, 3, 9, 0, 30, 0, 0, loc),
+		time.Date(2026, 11, 1, 0, 30, 0, 0, loc),
+		time.Date(2026, 11, 1, 23, 30, 0, 0, loc),
+	} {
+		if err := led.Insert(ctx, Row{
+			RequestID: "dst" + string(rune('0'+i)), TS: ts, Route: upstream.RouteChat,
+			Upstream: "local", Model: "local/m", Status: 200, Outcome: usage.Completed,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	groups, total, err := led.Usage(ctx, Filter{
+		Since: time.Date(2026, 3, 1, 0, 0, 0, 0, loc),
+		Until: time.Date(2026, 12, 1, 0, 0, 0, 0, loc),
+	}, "day")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if total.Attempts != 4 {
+		t.Fatalf("total attempts = %d, want 4", total.Attempts)
+	}
+	got := map[string]int64{}
+	for _, g := range groups {
+		got[g.Label] = g.Attempts
+	}
+	want := map[string]int64{"2026-03-07": 1, "2026-03-09": 1, "2026-11-01": 2}
+	if !mapsEqual(got, want) {
+		t.Errorf("DST daily buckets = %v; want %v", got, want)
+	}
+}
+
+func TestDisambiguatedLabels(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, filepath.Join(t.TempDir(), "router.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	led := New(st.DB(), func() time.Time { return now })
+
+	// Revoke "laptop" and reuse the name.
+	k1, err := st.InsertKey(ctx, store.Key{Name: "laptop", Hash: []byte("h1"), CreatedAt: now, Cap: 8, Allow: []string{"*"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.RevokeKey(ctx, "laptop", now.Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	k2, err := st.InsertKey(ctx, store.Key{Name: "laptop", Hash: []byte("h2"), CreatedAt: now.Add(2 * time.Minute), Cap: 8, Allow: []string{"*"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Delete "max-1" and reuse the alias; also add a static upstream "local"
+	// and a legacy account whose alias collides with "local".
+	a1, err := st.InsertAccount(ctx, store.Account{Kind: "claude", Alias: "max-1"}, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.DeleteAccount(ctx, a1, now.Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	a2, err := st.InsertAccount(ctx, store.Account{Kind: "claude", Alias: "max-1"}, now.Add(2*time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.InsertStaticUpstream(ctx, store.StaticUpstream{Name: "local", BaseURL: "http://local", Auth: "none", Formats: []string{"chat"}}, now); err != nil {
+		t.Fatal(err)
+	}
+	aCollide, err := st.InsertAccount(ctx, store.Account{Kind: "claude", Alias: "local"}, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, r := range []Row{
+		{RequestID: "r1", TS: now, KeyID: k1, Route: upstream.RouteMessages, Upstream: "claude", AccountID: a1, Model: "m", Status: 200, Outcome: usage.Completed},
+		{RequestID: "r2", TS: now.Add(time.Second), KeyID: k2, Route: upstream.RouteMessages, Upstream: "claude", AccountID: a2, Model: "m", Status: 200, Outcome: usage.Completed},
+		{RequestID: "r3", TS: now.Add(2 * time.Second), KeyID: k2, Route: upstream.RouteChat, Upstream: "local", Model: "local/q", Status: 200, Outcome: usage.Completed},
+		{RequestID: "r4", TS: now.Add(3 * time.Second), KeyID: k2, Route: upstream.RouteMessages, Upstream: "claude", AccountID: aCollide, Model: "m", Status: 200, Outcome: usage.Completed},
+	} {
+		if err := led.Insert(ctx, r); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	base := Filter{Since: StartOfDay(now)}
+	byKey, _, err := led.Usage(ctx, base, "key")
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyCounts := map[string]int64{}
+	for _, g := range byKey {
+		keyCounts[g.Label] = g.Attempts
+	}
+	if !mapsEqual(keyCounts, map[string]int64{"laptop": 3, "laptop (#1)": 1}) {
+		t.Errorf("by key = %v", keyCounts)
+	}
+	if tot, _ := led.totals(ctx, Filter{Since: base.Since, Key: "laptop"}); tot.Attempts != 3 {
+		t.Errorf("filter active laptop = %d, want 3", tot.Attempts)
+	}
+	if tot, _ := led.totals(ctx, Filter{Since: base.Since, Key: "laptop (#1)"}); tot.Attempts != 1 {
+		t.Errorf("filter revoked laptop = %d, want 1", tot.Attempts)
+	}
+
+	byAcct, _, err := led.Usage(ctx, base, "account")
+	if err != nil {
+		t.Fatal(err)
+	}
+	acctCounts := map[string]int64{}
+	for _, g := range byAcct {
+		acctCounts[g.Label] = g.Attempts
+	}
+	wantAcct := map[string]int64{"max-1": 1, "max-1 (#1)": 1, "local": 1, "local (#3)": 1}
+	if !mapsEqual(acctCounts, wantAcct) {
+		t.Errorf("by account = %v; want %v", acctCounts, wantAcct)
+	}
+	for label, want := range wantAcct {
+		list, err := led.Attempts(ctx, Filter{Since: base.Since, Account: label}, 0, 10)
+		if err != nil || int64(len(list)) != want || list[0].Account != label {
+			t.Errorf("filter account %q: got %+v, %v", label, list, err)
+		}
+	}
+
+	models, err := led.ModelTotals(ctx, base.Since)
+	if err != nil || len(models) != 2 {
+		t.Errorf("ModelTotals = %+v, %v", models, err)
 	}
 }
 

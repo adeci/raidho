@@ -5,6 +5,8 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"net/url"
+	"path/filepath"
 	"time"
 
 	"github.com/ncruces/go-sqlite3"
@@ -23,19 +25,24 @@ type Store struct {
 // Open uses synchronous=FULL so a rotated refresh token survives a crash once
 // the new access token is in use.
 func Open(ctx context.Context, path string) (*Store, error) {
-	dsn := "file:" + path +
-		"?_pragma=busy_timeout(10000)" +
-		"&_pragma=journal_mode(WAL)" +
-		"&_pragma=synchronous(FULL)" +
-		"&_pragma=foreign_keys(1)" +
-		"&_txlock=immediate"
-	db, err := sql.Open("sqlite3", dsn)
+	u := url.URL{
+		Scheme: "file",
+		Path:   filepath.ToSlash(path),
+		RawQuery: "_pragma=busy_timeout(10000)" +
+			"&_pragma=journal_mode(WAL)" +
+			"&_pragma=synchronous(FULL)" +
+			"&_pragma=foreign_keys(1)" +
+			"&_txlock=immediate",
+	}
+	db, err := sql.Open("sqlite3", u.String())
 	if err != nil {
 		return nil, fmt.Errorf("open %s: %w", path, err)
 	}
 	// WAL lets dashboard reads run beside ledger writes; writers queue on
-	// the busy timeout.
+	// the busy timeout. Matching max idle avoids closing/reopening connections
+	// and re-running connection PRAGMAs under normal traffic.
 	db.SetMaxOpenConns(4)
+	db.SetMaxIdleConns(4)
 	if err := migrate(ctx, db); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("migrate %s: %w", path, err)
@@ -43,7 +50,13 @@ func Open(ctx context.Context, path string) (*Store, error) {
 	return &Store{db: db}, nil
 }
 
-func (s *Store) Close() error { return s.db.Close() }
+func (s *Store) Close() error {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_, _ = s.db.ExecContext(ctx, "PRAGMA optimize")
+	_, _ = s.db.ExecContext(ctx, "PRAGMA wal_checkpoint(TRUNCATE)")
+	return s.db.Close()
+}
 
 // DB lets the ledger query its own table.
 func (s *Store) DB() *sql.DB { return s.db }
@@ -55,6 +68,15 @@ func migrate(ctx context.Context, db *sql.DB) error {
 	}
 	if version > len(migrations) {
 		return fmt.Errorf("schema version %d is newer than this binary (%d)", version, len(migrations))
+	}
+	if version == 0 {
+		// New databases opt into incremental vacuum so Prune can reclaim pages
+		// without blocking on a full VACUUM later. VACUUM on an empty database
+		// rewrites the initial WAL header so auto_vacuum takes effect; existing
+		// databases (version > 0) keep their setting untouched.
+		if _, err := db.ExecContext(ctx, "PRAGMA auto_vacuum = INCREMENTAL; VACUUM"); err != nil {
+			return fmt.Errorf("set auto_vacuum: %w", err)
+		}
 	}
 	for i := version; i < len(migrations); i++ {
 		tx, err := db.BeginTx(ctx, nil)
@@ -77,7 +99,7 @@ func migrate(ctx context.Context, db *sql.DB) error {
 }
 
 // Prune deletes in batches so a large backlog never holds the write lock for
-// long.
+// long, then runs routine SQLite maintenance.
 func (s *Store) Prune(ctx context.Context, before time.Time) (int64, error) {
 	var total int64
 	for {
@@ -90,9 +112,16 @@ func (s *Store) Prune(ctx context.Context, before time.Time) (int64, error) {
 		n, _ := res.RowsAffected()
 		total += n
 		if n < 5000 {
-			return total, nil
+			break
 		}
 	}
+	if total > 0 {
+		// Harmless no-op on existing DBs with auto_vacuum = NONE.
+		_, _ = s.db.ExecContext(ctx, "PRAGMA incremental_vacuum")
+		_, _ = s.db.ExecContext(ctx, "PRAGMA wal_checkpoint(TRUNCATE)")
+	}
+	_, _ = s.db.ExecContext(ctx, "PRAGMA optimize")
+	return total, nil
 }
 
 func ms(t time.Time) int64 {

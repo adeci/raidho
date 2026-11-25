@@ -16,6 +16,7 @@ type modelFacts struct {
 	Reasoning *bool           `json:"reasoning,omitempty"`
 	Images    *bool           `json:"images,omitempty"`
 	Rates     *upstream.Rates `json:"rates,omitempty"`
+	Tiers     []upstream.Tier `json:"tiers,omitempty"`
 }
 
 func (s *Store) Models(ctx context.Context) (map[string][]upstream.Model, error) {
@@ -40,7 +41,7 @@ func (s *Store) Models(ctx context.Context) (map[string][]upstream.Model, error)
 			if err := json.Unmarshal([]byte(facts), &f); err != nil {
 				return nil, fmt.Errorf("list models: facts of %s %s: %w", name, m.ID, err)
 			}
-			m.Hidden, m.Reasoning, m.Images, m.Rates = f.Hidden, f.Reasoning, f.Images, f.Rates
+			m.Hidden, m.Reasoning, m.Images, m.Rates, m.Tiers = f.Hidden, f.Reasoning, f.Images, f.Rates, f.Tiers
 		}
 		out[name] = append(out[name], m)
 	}
@@ -57,7 +58,7 @@ func (s *Store) ReplaceModels(ctx context.Context, name string, models []upstrea
 		return fmt.Errorf("replace models of %q: %w", name, err)
 	}
 	for _, m := range models {
-		facts, err := json.Marshal(modelFacts{Hidden: m.Hidden, Reasoning: m.Reasoning, Images: m.Images, Rates: m.Rates})
+		facts, err := json.Marshal(modelFacts{Hidden: m.Hidden, Reasoning: m.Reasoning, Images: m.Images, Rates: m.Rates, Tiers: m.Tiers})
 		if err != nil {
 			return fmt.Errorf("replace models of %q: %w", name, err)
 		}

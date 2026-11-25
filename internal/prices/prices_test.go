@@ -2,7 +2,6 @@ package prices
 
 import (
 	"context"
-	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -53,7 +52,7 @@ func newPrices(t *testing.T, url string) (*Prices, *store.Store, *metrics.Regist
 	}
 	t.Cleanup(func() { st.Close() })
 	reg := metrics.New()
-	p, err := New(context.Background(), st, http.DefaultClient, url, reg, slog.New(slog.DiscardHandler), now)
+	p, err := New(context.Background(), st, http.DefaultClient, url, reg, now)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -90,43 +89,62 @@ func TestRefresh(t *testing.T) {
 	defer srv.Close()
 	p, st, reg := newPrices(t, srv.URL)
 
-	wanted := []string{"openai/gpt-6-sol", "anthropic/claude-opus-5-5", "anthropic/claude-opus-5-5", "anthropic/no-such-model"}
-	if err := p.Refresh(ctx, wanted); err != nil {
+	// No configured providers: skip downloading models.dev completely.
+	if err := p.Refresh(ctx, []string{"", upstream.PriceFree}); err != nil {
+		t.Fatalf("empty refresh: %v", err)
+	}
+	if len(src.conditions) != 0 || len(p.Table()) != 0 {
+		t.Fatalf("empty refresh sent %d requests, table=%d", len(src.conditions), len(p.Table()))
+	}
+
+	providers := []string{"anthropic", "Anthropic", "no-such-provider"}
+	if err := p.Refresh(ctx, providers); err != nil {
 		t.Fatalf("first refresh: %v", err)
 	}
-	if got := len(p.Table()); got != 2 {
-		t.Fatalf("table has %d models, want only the 2 wanted ones that exist", got)
+	if got := len(p.Table()); got != 3 {
+		t.Fatalf("table has %d models, want all 3 anthropic models", got)
 	}
 	opus, ok := p.Lookup("anthropic", "claude-opus-5-5[1m]")
 	if !ok || opus.Input != 4 || opus.Output != 20 || opus.CacheRead != 0.2 || opus.CacheWrite != 5 ||
 		opus.ContextWindow != 1000000 || opus.MaxOutput != 128000 || !opus.Released.Equal(time.Date(2026, 9, 22, 0, 0, 0, 0, time.UTC)) {
 		t.Errorf("opus = %+v", opus)
 	}
-	sol, _ := p.Lookup("openai", "gpt-6-sol")
-	if len(sol.Tiers) != 1 || sol.Tiers[0].Size != 272000 || sol.Tiers[0].Input != 4 {
-		t.Errorf("gpt-6-sol tiers = %+v (tiers supersede context_over_200k)", sol.Tiers)
+	// Dated snapshot falls back to base model entry.
+	if snap, ok := p.Lookup("anthropic", "claude-sonnet-4-5-20250929"); !ok || snap.Input != 3 || snap.Output != 15 {
+		t.Errorf("dated snapshot lookup = %+v, %v", snap, ok)
+	}
+	if snap, ok := p.Lookup("anthropic", "claude-sonnet-4-5-20250929[1m]"); !ok || snap.Input != 3 {
+		t.Errorf("dated snapshot with [1m] lookup = %+v, %v", snap, ok)
 	}
 
-	// Same wanted keys: a conditional fetch, and the table stays.
-	if err := p.Refresh(ctx, wanted); err != nil || len(p.Table()) != 2 {
+	// Same providers: a conditional fetch, and the table stays.
+	if err := p.Refresh(ctx, providers); err != nil || len(p.Table()) != 3 {
 		t.Fatalf("conditional refresh: %v, %d models", err, len(p.Table()))
 	}
-	// New keys: the stored table was cut without them, so fetch in full.
-	if err := p.Refresh(ctx, append(wanted, "anthropic/claude-haiku-5-5")); err != nil {
+	// New provider: the stored table was cut without it, so fetch in full.
+	if err := p.Refresh(ctx, append(providers, "openai")); err != nil {
 		t.Fatal(err)
 	}
 	if got := src.conditions; len(got) != 3 || got[0] != "" || got[1] != `"v1"` || got[2] != "" {
 		t.Errorf("If-None-Match sent: %q", got)
 	}
-	if len(p.Table()) != 3 {
-		t.Errorf("table has %d models", len(p.Table()))
+	if len(p.Table()) != 5 {
+		t.Errorf("table has %d models, want 5", len(p.Table()))
+	}
+	sol, _ := p.Lookup("openai", "gpt-6-sol")
+	if len(sol.Tiers) != 1 || sol.Tiers[0].Size != 272000 || sol.Tiers[0].Input != 4 {
+		t.Errorf("gpt-6-sol tiers = %+v (tiers supersede context_over_200k)", sol.Tiers)
+	}
+	// OpenAI ISO-dated snapshot fallback.
+	if snap, ok := p.Lookup("openai", "gpt-4.1-2025-04-14"); !ok || snap.Input != 2 || snap.Output != 8 {
+		t.Errorf("gpt-4.1 dated snapshot = %+v, %v", snap, ok)
 	}
 
 	src.broken = true
-	if err := p.Refresh(ctx, wanted); err == nil {
+	if err := p.Refresh(ctx, providers); err == nil {
 		t.Fatal("broken fetch succeeded")
 	}
-	if s := p.Status(); s.Error == "" || s.ErrorAt.IsZero() || s.Models != 3 {
+	if s := p.Status(); s.Error == "" || s.ErrorAt.IsZero() || s.Models != 5 {
 		t.Errorf("status after failure = %+v", s)
 	}
 	var text strings.Builder
@@ -135,7 +153,7 @@ func TestRefresh(t *testing.T) {
 		t.Errorf("no drift counted:\n%s", text.String())
 	}
 
-	again, err := New(ctx, st, http.DefaultClient, srv.URL, reg, slog.New(slog.DiscardHandler), now)
+	again, err := New(ctx, st, http.DefaultClient, srv.URL, reg, now)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -151,9 +169,10 @@ func TestParseSkipsOddEntries(t *testing.T) {
 			"odd": {"cost": {"input": "free", "output": 2}},
 			"unpriced": {"name": "no cost at all"}
 		}},
+		"other": {"models": {"ignored": {"cost": {"input": 9, "output": 9}}}},
 		"broken": "not an object"
 	}`
-	table, err := parse([]byte(body), []string{"lab/good", "lab/odd", "lab/unpriced", "broken/x"})
+	table, err := parse([]byte(body), []string{"lab", "broken"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -165,11 +184,38 @@ func TestParseSkipsOddEntries(t *testing.T) {
 	}
 }
 
+func TestParseBaseBeatsVariantDeterministically(t *testing.T) {
+	body := `{
+		"anthropic": {"models": {
+			"Claude-X[1m]": {"cost": {"input": 99, "output": 99}, "limit": {"context": 1000000}},
+			"claude-x": {"cost": {"input": 3, "output": 15}, "limit": {"context": 200000}},
+			"claude-x[2m]": {"cost": {"input": 88, "output": 88}, "limit": {"context": 2000000}},
+			"claude-only-variant[1m]": {"cost": {"input": 5, "output": 25}, "limit": {"context": 1000000}}
+		}}
+	}`
+	for range 20 {
+		table, err := parse([]byte(body), []string{"anthropic"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := table["anthropic/claude-x"]; got.Input != 3 || got.ContextWindow != 200000 {
+			t.Fatalf("base entry lost to variant: %+v", got)
+		}
+		if got := table["anthropic/claude-only-variant"]; got.Input != 5 {
+			t.Fatalf("variant-only entry missing: %+v", got)
+		}
+	}
+}
+
 func TestCost(t *testing.T) {
 	body, _ := os.ReadFile("testdata/api.json")
-	table, err := parse(body, []string{"anthropic/claude-opus-5-5", "openai/gpt-6-sol", "openai/gpt-4.1"})
+	table, err := parse(body, []string{"anthropic", "openai"})
 	if err != nil {
 		t.Fatal(err)
+	}
+	table["xai/grok-4.7"] = Price{
+		Provider: "xai",
+		Rates:    Rates{Input: 2, Output: 6, CacheRead: 0.5, CacheWrite: 2},
 	}
 	p := &Prices{table: table}
 	tok := func(in, cr, cw, cwl, out int64) usage.Tokens {
@@ -218,6 +264,11 @@ func TestCost(t *testing.T) {
 		{
 			name: "missing cache-write price is the input price", provider: "openai", model: "gpt-4.1",
 			format: upstream.Chat, tokens: tok(0, 0, 1000, 0, 0), want: new(int64(2000)),
+		},
+		{
+			// Non-OpenAI Responses provider does not apply OpenAI's 2.5× multiplier.
+			name: "non-openai responses long write uses cache-write rate", provider: "xai", model: "grok-4.7",
+			format: upstream.Responses, tokens: tok(1000, 0, 0, 1000, 0), want: new(int64(4000)),
 		},
 		{
 			name: "unknown model is unpriced", provider: "openai", model: "gpt-9",

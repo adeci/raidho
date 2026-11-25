@@ -83,14 +83,15 @@ func (s *Store) SaveCredentials(ctx context.Context, id int64, c upstream.Creden
 }
 
 // SaveLogin clears auth_error but keeps disabled, the cooling deadline and,
-// when plan is empty, the old plan.
+// when label or plan is empty, the stored value.
 func (s *Store) SaveLogin(ctx context.Context, id int64, c upstream.Credentials, label, plan string) error {
 	return s.update(ctx, "save login", `
 		UPDATE accounts SET access_token = ?, refresh_token = ?, expires_at = ?, upstream_account_id = ?,
-		       label = ?, plan = CASE WHEN ? = '' THEN plan ELSE ? END,
+		       label = CASE WHEN ? = '' THEN label ELSE ? END,
+		       plan = CASE WHEN ? = '' THEN plan ELSE ? END,
 		       status = CASE WHEN status = 'auth_error' THEN 'active' ELSE status END
 		WHERE id = ? AND deleted_at IS NULL`,
-		c.AccessToken, c.RefreshToken, ms(c.ExpiresAt), c.AccountID, label, plan, plan, id)
+		c.AccessToken, c.RefreshToken, ms(c.ExpiresAt), c.AccountID, label, label, plan, plan, id)
 }
 
 type AccountState struct {
@@ -98,18 +99,17 @@ type AccountState struct {
 	CoolingUntil time.Time
 	Plan         string
 	Quota        []byte // JSON; nil when never observed
-	QuotaAt      time.Time
 }
 
 func (s *Store) SaveAccountState(ctx context.Context, id int64, st AccountState) error {
-	var quota, quotaAt any
+	var quota any
 	if st.Quota != nil {
-		quota, quotaAt = string(st.Quota), ms(st.QuotaAt)
+		quota = string(st.Quota)
 	}
 	return s.update(ctx, "save account state", `
-		UPDATE accounts SET status = ?, cooling_until = ?, plan = ?, quota = ?, quota_at = ?
+		UPDATE accounts SET status = ?, cooling_until = ?, plan = ?, quota = ?
 		WHERE id = ? AND deleted_at IS NULL`,
-		st.Status, ms(st.CoolingUntil), st.Plan, quota, quotaAt, id)
+		st.Status, ms(st.CoolingUntil), st.Plan, quota, id)
 }
 
 func (s *Store) SetAccountAlias(ctx context.Context, id int64, alias string) error {
@@ -121,10 +121,11 @@ func (s *Store) SetAccountAlias(ctx context.Context, id int64, alias string) err
 	return err
 }
 
-// DeleteAccount wipes the credentials but keeps the row so the ledger can
-// still name the account.
+// DeleteAccount wipes credentials and identifying details but keeps the row so
+// the ledger can still name the account.
 func (s *Store) DeleteAccount(ctx context.Context, id int64, now time.Time) error {
 	return s.update(ctx, "delete account", `
-		UPDATE accounts SET deleted_at = ?, access_token = '', refresh_token = '', quota = NULL
+		UPDATE accounts SET deleted_at = ?, access_token = '', refresh_token = '',
+		       label = '', upstream_account_id = '', quota = NULL
 		WHERE id = ? AND deleted_at IS NULL`, ms(now), id)
 }

@@ -61,10 +61,10 @@ func newEnv(t *testing.T) *env {
 		t.Fatal(err)
 	}
 	e.pool.PutStatic(upstreamtest.Static(e.local))
-	if e.prices, err = prices.New(ctx, st, http.DefaultClient, md.URL, e.reg, log, e.clock.Now); err != nil {
+	if e.prices, err = prices.New(ctx, st, http.DefaultClient, md.URL, e.reg, e.clock.Now); err != nil {
 		t.Fatal(err)
 	}
-	if err := e.prices.Refresh(ctx, []string{"anthropic/claude-x"}); err != nil {
+	if err := e.prices.Refresh(ctx, []string{"anthropic"}); err != nil {
 		t.Fatal(err)
 	}
 	if e.catalog, err = New(ctx, st, e.pool, e.prices, e.reg, log, e.clock.Now); err != nil {
@@ -76,9 +76,10 @@ func newEnv(t *testing.T) *env {
 func TestUnionAcrossAccounts(t *testing.T) {
 	ctx := context.Background()
 	e := newEnv(t)
+	rel := time.Date(2026, 4, 1, 0, 0, 0, 0, time.UTC)
 	e.kind.OnModels = func(a *upstream.Account) ([]upstream.Model, error) {
 		if a.AccessToken == "at-a1" {
-			return []upstream.Model{{ID: "claude-x", ContextWindow: 100000}}, nil
+			return []upstream.Model{{ID: "claude-x", ContextWindow: 100000, Released: rel}}, nil
 		}
 		return []upstream.Model{{ID: "claude-x", DisplayName: "Claude X", ContextWindow: 400000}, {ID: "claude-y"}}, nil
 	}
@@ -94,8 +95,8 @@ func TestUnionAcrossAccounts(t *testing.T) {
 		t.Fatalf("ids = %v", ids)
 	}
 	x := entries[0]
-	if *x.ContextWindow != 400000 || *x.MaxOutputTokens != 64000 || x.DisplayName != "Claude X" || x.OwnedBy != "fake" {
-		t.Errorf("claude-x = %+v (window from the upstream, output from models.dev)", x)
+	if *x.ContextWindow != 400000 || *x.MaxOutputTokens != 64000 || x.DisplayName != "Claude X" || x.OwnedBy != "fake" || x.CreatedAt != "2026-04-01T00:00:00Z" {
+		t.Errorf("claude-x = %+v (window/released from upstream union, output from models.dev)", x)
 	}
 	if entries[1].ContextWindow != nil {
 		t.Errorf("claude-y has a window nobody reported")
@@ -131,11 +132,9 @@ func TestUnionAcrossAccounts(t *testing.T) {
 	}
 }
 
-func TestNewestFirstAndPriceKeys(t *testing.T) {
+func TestNewestFirstAndPriceProviders(t *testing.T) {
 	ctx := context.Background()
 	e := newEnv(t)
-	fired := 0
-	e.catalog.OnPriceKeys(func() { fired++ })
 	list := []upstream.Model{
 		{ID: "claude-old", Released: time.Date(2025, 2, 1, 0, 0, 0, 0, time.UTC)},
 		{ID: "claude-undated"},
@@ -169,21 +168,8 @@ func TestNewestFirstAndPriceKeys(t *testing.T) {
 	}
 	check(again)
 
-	if fired != 1 {
-		t.Errorf("new models fired the price-key hook %d times, want 1", fired)
-	}
-	if err := e.catalog.Refresh(ctx); err != nil {
-		t.Fatal(err)
-	}
-	if fired != 1 {
-		t.Errorf("an unchanged list fired the hook")
-	}
-	list = list[:2]
-	if err := e.catalog.Refresh(ctx); err != nil {
-		t.Fatal(err)
-	}
-	if fired != 2 {
-		t.Errorf("a changed list fired the hook %d times in total, want 2", fired)
+	if providers := e.catalog.PriceProviders(); !slices.Equal(providers, []string{"anthropic"}) {
+		t.Errorf("price providers = %q, want [anthropic]", providers)
 	}
 }
 
@@ -255,8 +241,8 @@ func TestPricesAndFacts(t *testing.T) {
 	if p, _ := e.catalog.Price("local", "listed"); p.Rates != (prices.Rates{}) {
 		t.Errorf("free upstream charges its listed price %+v", p)
 	}
-	if keys := e.catalog.PriceKeys(); !slices.Equal(keys, []string{"anthropic/claude-internal", "anthropic/claude-new", "anthropic/claude-x"}) {
-		t.Errorf("price keys = %q", keys)
+	if providers := e.catalog.PriceProviders(); !slices.Equal(providers, []string{"anthropic"}) {
+		t.Errorf("price providers = %q", providers)
 	}
 }
 
@@ -286,9 +272,9 @@ func TestResolve(t *testing.T) {
 			t.Errorf("Resolve(%s, %q) = %v, %v; want %v", tt.format, tt.id, got, found, tt.want)
 		}
 	}
-	keys := e.catalog.PriceKeys()
-	if !slices.Equal(keys, []string{"anthropic/claude-x"}) {
-		t.Errorf("price keys = %v (a $0 upstream needs none)", keys)
+	providers := e.catalog.PriceProviders()
+	if !slices.Equal(providers, []string{"anthropic"}) {
+		t.Errorf("price providers = %v (a $0 upstream needs none)", providers)
 	}
 	var local Entry
 	for _, en := range e.catalog.Entries() {
@@ -318,4 +304,106 @@ func TestRefreshMissAtMostOnceAMinute(t *testing.T) {
 	if got := e.kind.ModelCalls() - before; got != 4 {
 		t.Errorf("%d model calls after a minute, want a second refresh", got)
 	}
+}
+
+func TestGhostOAuthModelsClearedOnlyWhenZeroAccounts(t *testing.T) {
+	ctx := context.Background()
+	e := newEnv(t)
+	e.kind.ModelList = []upstream.Model{{ID: "claude-x"}}
+	if err := e.catalog.Refresh(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if len(e.catalog.Entries()) != 1 {
+		t.Fatalf("entries = %d, want 1", len(e.catalog.Entries()))
+	}
+
+	// Disable every account of "fake": accounts still exist, so cached list stays.
+	members := e.pool.Members("fake")
+	for _, k := range members {
+		if err := e.pool.Disable(k); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := e.catalog.Refresh(ctx, "fake"); err != nil {
+		t.Fatal(err)
+	}
+	if len(e.catalog.Entries()) != 1 {
+		t.Fatalf("disabled accounts dropped cached models: %+v", e.catalog.Entries())
+	}
+
+	// Remove every account of "fake": 0 accounts exist, so stale models are cleared from memory and DB.
+	for _, k := range members {
+		if err := e.pool.Remove(ctx, k.Account); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := e.catalog.Refresh(ctx, "fake"); err != nil {
+		t.Fatal(err)
+	}
+	if len(e.catalog.Entries()) != 0 {
+		t.Fatalf("ghost models persisted after removing all accounts: %+v", e.catalog.Entries())
+	}
+	again, err := New(ctx, e.store, e.pool, e.prices, e.reg, slog.New(slog.DiscardHandler), e.clock.Now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(again.Entries()) != 0 {
+		t.Fatalf("ghost models persisted in DB after removing all accounts: %+v", again.Entries())
+	}
+}
+
+func TestRefreshMissIndependentFormatsAndCallerCancel(t *testing.T) {
+	ctx := context.Background()
+	e := newEnv(t)
+	started := make(chan struct{})
+	release := make(chan struct{})
+	e.kind.OnModels = func(a *upstream.Account) ([]upstream.Model, error) {
+		if a.AccessToken == "at-a1" {
+			close(started)
+			<-release
+		}
+		return []upstream.Model{{ID: "claude-x"}}, nil
+	}
+	e.local.ModelList = []upstream.Model{{ID: "local-1"}}
+
+	reqCtx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		e.catalog.RefreshMiss(reqCtx, upstream.Messages)
+	}()
+	<-started
+
+	// Chat format is not blocked while Messages is stuck.
+	chatDone := make(chan struct{})
+	go func() {
+		defer close(chatDone)
+		e.catalog.RefreshMiss(ctx, upstream.Chat)
+	}()
+	select {
+	case <-chatDone:
+	case <-time.After(2 * time.Second):
+		close(release)
+		t.Fatal("RefreshMiss on Chat blocked behind Messages")
+	}
+
+	// Cancelling caller ctx unblocks waiting RefreshMiss promptly.
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		close(release)
+		t.Fatal("RefreshMiss ignored caller ctx cancellation")
+	}
+
+	close(release)
+	// Wait briefly for the background shared refresh to settle before test cleanup closes SQLite.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, ok := e.catalog.Resolve(upstream.Messages, "claude-x"); ok {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("shared RefreshMiss did not complete after caller cancelled")
 }

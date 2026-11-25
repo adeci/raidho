@@ -9,16 +9,27 @@ import (
 	"github.com/adeci/raidho/internal/usage"
 )
 
-// Long-TTL cache writes cost a multiple of the input rate: Anthropic's 1 h
-// writes 2×, OpenAI's 12 h writes 2.5×. The wire format tells which.
-func longWriteFactor(f upstream.Format) float64 {
-	switch f {
-	case upstream.Messages:
-		return 2
-	case upstream.Responses:
-		return 2.5
+// longWriteRate returns the USD-per-million rate for long-TTL cache writes:
+// Anthropic's 1 h writes cost 2× input, OpenAI's 12 h writes cost 2.5× input.
+// Other providers (e.g. non-OpenAI Responses upstreams) fall back to their
+// regular cache-write rate rather than assuming OpenAI's 2.5× multiplier.
+func longWriteRate(provider string, f upstream.Format, r Rates) float64 {
+	switch provider {
+	case "anthropic":
+		return r.Input * 2
+	case "openai":
+		return r.Input * 2.5
+	case "":
+		// When Provider is unset (e.g. a hand-built Price literal), infer
+		// Anthropic or OpenAI from the wire format.
+		switch f {
+		case upstream.Messages:
+			return r.Input * 2
+		case upstream.Responses:
+			return r.Input * 2.5
+		}
 	}
-	return 0
+	return r.CacheWrite
 }
 
 // Cost is the API-equivalent cost in micro-USD. A service mode replaces the
@@ -39,7 +50,7 @@ func (pr Price) Cost(f upstream.Format, tier string, t usage.Tokens) int64 {
 	micros := float64(usage.Val(t.Input))*r.Input +
 		float64(usage.Val(t.CacheRead))*r.CacheRead +
 		float64(usage.Val(t.CacheWrite))*r.CacheWrite +
-		float64(usage.Val(t.CacheWriteLong))*r.Input*longWriteFactor(f) +
+		float64(usage.Val(t.CacheWriteLong))*longWriteRate(pr.Provider, f, r) +
 		float64(usage.Val(t.Output))*r.Output
 	return int64(math.Round(micros))
 }

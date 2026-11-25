@@ -87,21 +87,40 @@ func TestSelectOrder(t *testing.T) {
 	if p := pick("s1", 1, nil); p.Key != a1 || p.Sticky != Fresh {
 		t.Fatalf("first pick = %+v, want a1 by least in flight", p)
 	}
+	// Before CommitBinding, another request for s1 is still fresh (a2 has fewer in flight).
+	if p := pick("s1", 9, nil); p.Key != a2 || p.Sticky != Fresh {
+		t.Fatalf("uncommitted session = %+v, want a2 fresh", p)
+	}
+	e.pool.Release(a2)
+	e.pool.CommitBinding(a1, "s1", 1)
+
 	if p := pick("s1", 9, nil); p.Key != a1 || p.Sticky != Bound {
 		t.Fatalf("same session = %+v, want its bound account", p)
 	}
-	if p := pick("s2", 1, nil); p.Key != a1 || p.Sticky != ByKey {
-		t.Fatalf("same key = %+v, want the key's last account", p)
+	// Fresh keyed sessions do NOT inherit ByKey affinity; they spread by least in flight.
+	if p := pick("s2", 1, nil); p.Key != a2 || p.Sticky != Fresh {
+		t.Fatalf("fresh keyed session = %+v, want a2 fresh (not ByKey)", p)
 	}
-	if p := pick("", 2, nil); p.Key != a2 || p.Sticky != Fresh {
-		t.Fatalf("new key = %+v, want a2 (fewest in flight)", p)
+	// Sessionless requests DO use ByKey affinity.
+	if p := pick("", 1, nil); p.Key != a1 || p.Sticky != ByKey {
+		t.Fatalf("sessionless same key = %+v, want a1 ByKey", p)
 	}
-	// A tried account is skipped at every step, and the session rebinds.
+	if p := pick("", 2, nil); p.Key != a3 || p.Sticky != Fresh {
+		t.Fatalf("new key = %+v, want a3 (fewest in flight)", p)
+	}
+	e.pool.Release(a3)
+	// A tried account is skipped at every step; session only rebinds on CommitBinding.
 	if p := pick("s1", 1, map[Key]bool{a1: true}); p.Key != a3 || p.Sticky != Fresh {
 		t.Fatalf("a1 tried = %+v, want a3", p)
 	}
+	// Without CommitBinding, s1 is still bound to a1.
+	if p := pick("s1", 5, nil); p.Key != a1 || p.Sticky != Bound {
+		t.Fatalf("before commit rebinding = %+v, want a1 still bound", p)
+	}
+	e.pool.Release(a1)
+	e.pool.CommitBinding(a3, "s1", 1)
 	if p := pick("s1", 5, nil); p.Key != a3 || p.Sticky != Bound {
-		t.Fatalf("after rebinding = %+v, want a3 bound", p)
+		t.Fatalf("after committing rebind = %+v, want a3 bound", p)
 	}
 	for _, v := range e.pool.Views() {
 		want := map[Key]int{a1: 3, a2: 1, a3: 2}[v.Key]
@@ -122,6 +141,7 @@ func TestModelCooldownBeatsBinding(t *testing.T) {
 	e := newEnv(t, 2)
 	a1, a2 := e.keys[0], e.keys[1]
 	first, _ := e.pool.Select(fake, "s1", 1, nil)
+	e.pool.CommitBinding(first.Key, "s1", 1)
 	e.pool.Release(first.Key)
 	e.pool.CoolModel(a1, "m", t0.Add(time.Hour))
 	p, err := e.pool.Select(fake, "s1", 1, nil)
@@ -226,15 +246,23 @@ func TestQuotaObservations(t *testing.T) {
 		t.Errorf("a response readmitted a cooling account")
 	}
 
-	// The usage endpoint is polled for cooling accounts, at most every
-	// 10 minutes, and readmits on headroom.
+	// The usage endpoint is NOT polled for a freshly cooled account with a known
+	// reset until the settle delay (10m) has elapsed.
 	polls := 0
-	e.kind.OnFetchQuota = func(*upstream.Account) (*upstream.Quota, error) { polls++; return room, nil }
+	e.kind.OnFetchQuota = func(*upstream.Account) (*upstream.Quota, error) {
+		polls++
+		return &upstream.Quota{ObservedAt: e.clock.Now(), Windows: []upstream.Window{{Name: "5h", Used: 0.1, Shared: true}}}, nil
+	}
+	e.pool.PollQuotas(context.Background())
+	if s, _ := e.state(a1); s != Cooling || polls != 0 {
+		t.Errorf("polled/readmitted before settle delay: %s, %d polls", s, polls)
+	}
+	e.clock.Add(10 * time.Minute)
 	e.pool.PollQuotas(context.Background())
 	if s, _ := e.state(a1); s != Healthy || polls != 1 {
-		t.Errorf("after a poll with headroom: %s, %d polls", s, polls)
+		t.Errorf("after settle delay + poll with headroom: %s, %d polls", s, polls)
 	}
-	e.pool.Cool(a1, t0.Add(time.Hour))
+	e.pool.Cool(a1, e.clock.Now().Add(time.Hour))
 	e.clock.Add(time.Minute)
 	e.pool.PollQuotas(context.Background())
 	if polls != 1 {
@@ -303,6 +331,7 @@ func TestAvoidAfterCapacityError(t *testing.T) {
 	e := newEnv(t, 2)
 	a1, a2 := e.keys[0], e.keys[1]
 	p, _ := e.pool.Select(fake, "s1", 1, nil)
+	e.pool.CommitBinding(p.Key, "s1", 1)
 	e.pool.Release(p.Key)
 	e.pool.Avoid(a1, "s1", t0.Add(2*time.Minute))
 	p, _ = e.pool.Select(fake, "s1", 1, nil)
@@ -384,6 +413,8 @@ func TestQueuedRequestsShareAFailedRefresh(t *testing.T) {
 	e := newEnv(t, 1)
 	e.clock.Add(24 * time.Hour)
 	started, release := make(chan struct{}), make(chan struct{})
+	queued := make(chan struct{}, 8)
+	e.pool.onRefreshQueue = func() { queued <- struct{}{} }
 	e.kind.OnRefresh = func(upstream.Credentials) (upstream.Credentials, error) {
 		close(started)
 		<-release
@@ -396,14 +427,17 @@ func TestQueuedRequestsShareAFailedRefresh(t *testing.T) {
 		}
 	}
 	wg.Go(account)
+	<-queued // first request captured attempts
 	<-started
 	for range 4 {
 		wg.Go(account)
 	}
-	// Release the refresh only once all four are queued behind it.
-	for deadline := time.Now().Add(10 * time.Second); e.waiting(e.keys[0]) < 4; time.Sleep(time.Millisecond) {
-		if time.Now().After(deadline) {
-			t.Fatalf("%d of 4 requests queued", e.waiting(e.keys[0]))
+	// Release the refresh only once all four have captured attempts and are queued.
+	for range 4 {
+		select {
+		case <-queued:
+		case <-time.After(10 * time.Second):
+			t.Fatal("timed out waiting for queued requests")
 		}
 	}
 	close(release)
@@ -411,12 +445,6 @@ func TestQueuedRequestsShareAFailedRefresh(t *testing.T) {
 	if n := e.kind.Refreshes(); n != 1 {
 		t.Errorf("%d refreshes, want the queued requests to share the first", n)
 	}
-}
-
-func (e *env) waiting(k Key) int {
-	e.pool.mu.Lock()
-	defer e.pool.mu.Unlock()
-	return e.pool.members[k].waiting
 }
 
 func TestRotatedCredentialsAreCommittedBeforeUse(t *testing.T) {
@@ -489,6 +517,16 @@ func TestStaticMember(t *testing.T) {
 		t.Errorf("static account = %+v, %v", acct, err)
 	}
 	e.pool.MarkAuthError(p.Key)
+	if s, _ := e.state(p.Key); s != AuthError {
+		t.Fatalf("static member after auth_error = %s", s)
+	}
+	if err := e.pool.Enable(p.Key); err != nil {
+		t.Fatalf("enable static member: %v", err)
+	}
+	if s, _ := e.state(p.Key); s != Healthy {
+		t.Errorf("enabled static upstream = %s, want healthy", s)
+	}
+	e.pool.MarkAuthError(p.Key)
 	e.pool.PutStatic(upstreamtest.Static(local)) // an edit starts it over
 	if s, _ := e.state(p.Key); s != Healthy {
 		t.Errorf("edited static upstream = %s", s)
@@ -496,5 +534,302 @@ func TestStaticMember(t *testing.T) {
 	e.pool.RemoveStatic("local")
 	if _, ok := e.pool.Upstream("local"); ok {
 		t.Error("removed static upstream still registered")
+	}
+}
+
+func TestCooldownCancellationProtection(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("retry_after never cleared by poll", func(t *testing.T) {
+		e := newEnv(t, 1)
+		a1 := e.keys[0]
+		polls := 0
+		e.kind.OnFetchQuota = func(*upstream.Account) (*upstream.Quota, error) {
+			polls++
+			return &upstream.Quota{ObservedAt: e.clock.Now(), Windows: []upstream.Window{{Name: "5h", Used: 0.1, Shared: true}}}, nil
+		}
+		e.pool.CoolRetryAfter(a1, t0.Add(30*time.Minute))
+		// PollQuotas skips retry_after cooldowns even after settle delay.
+		e.clock.Add(15 * time.Minute)
+		e.pool.PollQuotas(ctx)
+		if polls != 0 {
+			t.Errorf("PollQuotas polled retry_after account %d times", polls)
+		}
+		// Direct ObserveQuota(..., poll=true) / manual RefreshQuota must also keep retry_after.
+		e.pool.ObserveQuota(a1, &upstream.Quota{ObservedAt: e.clock.Now(), Windows: []upstream.Window{{Name: "5h", Used: 0.1, Shared: true}}}, true)
+		if s, until := e.state(a1); s != Cooling || !until.Equal(t0.Add(30*time.Minute)) {
+			t.Errorf("retry_after modified by poll: %s until %v", s, until)
+		}
+	})
+
+	t.Run("unknown reset polls immediately to learn reset but enforces settle before clearing", func(t *testing.T) {
+		e := newEnv(t, 1)
+		a1 := e.keys[0]
+		e.pool.Cool(a1, t0.Add(30*time.Minute)) // unknown reset (m.quota == nil, like Grok)
+		polls := 0
+		e.kind.OnFetchQuota = func(*upstream.Account) (*upstream.Quota, error) {
+			polls++
+			// Lagging endpoint still shows headroom 1m after cooling.
+			return &upstream.Quota{ObservedAt: e.clock.Now(), Windows: []upstream.Window{{Name: "7d", Used: 0.8, Shared: true}}}, nil
+		}
+		e.clock.Add(time.Minute)
+		e.pool.PollQuotas(ctx)
+		if polls != 1 {
+			t.Fatalf("unknown-reset cooling account should be polled, got %d polls", polls)
+		}
+		if s, until := e.state(a1); s != Cooling || !until.Equal(t0.Add(30*time.Minute)) {
+			t.Fatalf("lagging poll cleared cooldown within settle delay: %s until %v", s, until)
+		}
+		// After settle + poll interval, headroom clears the cooldown.
+		e.clock.Add(10 * time.Minute)
+		e.pool.PollQuotas(ctx)
+		if s, _ := e.state(a1); s != Healthy || polls != 2 {
+			t.Fatalf("after settle delay: %s, %d polls", s, polls)
+		}
+	})
+
+	t.Run("unknown reset poll extends cooldown when exhausted", func(t *testing.T) {
+		e := newEnv(t, 1)
+		a1 := e.keys[0]
+		e.pool.Cool(a1, t0.Add(30*time.Minute))
+		realReset := t0.Add(5 * 24 * time.Hour)
+		e.kind.OnFetchQuota = func(*upstream.Account) (*upstream.Quota, error) {
+			return &upstream.Quota{ObservedAt: e.clock.Now(), Windows: []upstream.Window{{Name: "7d", Used: 1.0, ResetsAt: realReset, Shared: true}}}, nil
+		}
+		e.clock.Add(time.Minute)
+		e.pool.PollQuotas(ctx)
+		if s, until := e.state(a1); s != Cooling || !until.Equal(realReset) {
+			t.Fatalf("poll did not extend to real reset: %s until %v", s, until)
+		}
+	})
+
+	t.Run("quota cooldown with retry_after floor never shortens below floor", func(t *testing.T) {
+		e := newEnv(t, 1)
+		a1 := e.keys[0]
+		floor := t0.Add(20 * time.Minute)
+		e.pool.CoolAccount(a1, t0.Add(2*time.Hour), floor)
+		e.clock.Add(10 * time.Minute)
+		e.pool.ObserveQuota(a1, &upstream.Quota{ObservedAt: e.clock.Now(), Windows: []upstream.Window{{Name: "5h", Used: 0.1, Shared: true}}}, true)
+		if s, until := e.state(a1); s != Cooling || !until.Equal(floor) {
+			t.Fatalf("shortened below retry_after floor: %s until %v, want %v", s, until, floor)
+		}
+		// A second poll while floor is still active cannot clear it either.
+		e.clock.Add(5 * time.Minute)
+		e.pool.ObserveQuota(a1, &upstream.Quota{ObservedAt: e.clock.Now(), Windows: []upstream.Window{{Name: "5h", Used: 0.1, Shared: true}}}, true)
+		if s, until := e.state(a1); s != Cooling || !until.Equal(floor) {
+			t.Fatalf("cleared retry_after floor early: %s until %v", s, until)
+		}
+	})
+}
+
+func TestStaleQuotaIgnored(t *testing.T) {
+	e := newEnv(t, 1)
+	a1 := e.keys[0]
+	newer := &upstream.Quota{ObservedAt: t0.Add(5 * time.Minute), Windows: []upstream.Window{{Name: "5h", Used: 0.7, Shared: true}}}
+	older := &upstream.Quota{ObservedAt: t0.Add(2 * time.Minute), Windows: []upstream.Window{{Name: "5h", Used: 0.2, Shared: true}}}
+	e.pool.ObserveQuota(a1, newer, false)
+	e.pool.ObserveQuota(a1, older, false)
+	v := e.pool.Views()[0]
+	if v.Quota == nil || len(v.Quota.Windows) != 1 || v.Quota.Windows[0].Used != 0.7 {
+		t.Fatalf("stale quota overwrote newer snapshot: %+v", v.Quota)
+	}
+}
+
+func TestMultiUpstreamSessionScopingAndHeadroom(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, filepath.Join(t.TempDir(), "router.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	clock := upstreamtest.NewClock(t0)
+	kA := &upstreamtest.Kind{KindName: "upA", Serves: []upstream.Format{upstream.Messages}}
+	kB := &upstreamtest.Kind{KindName: "upB", Serves: []upstream.Format{upstream.Responses}}
+	var keysA, keysB []Key
+	for _, kind := range []string{"upA", "upB"} {
+		for i := range 2 {
+			id, err := st.InsertAccount(ctx, store.Account{
+				Kind: kind, Alias: kind + "-" + string(rune('1'+i)),
+				Credentials: upstream.Credentials{AccessToken: "at", RefreshToken: "rt", ExpiresAt: t0.Add(24 * time.Hour)},
+			}, t0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			k := Key{Upstream: kind, Account: id}
+			if kind == "upA" {
+				keysA = append(keysA, k)
+			} else {
+				keysB = append(keysB, k)
+			}
+		}
+	}
+	p, err := New(ctx, st, metrics.New(), slog.New(slog.DiscardHandler), clock.Now, kA, kB)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Same session on upA and upB maintains independent bindings.
+	pA, err := p.Select(Target{Upstream: "upA", Model: "m"}, "shared-sess", 1, nil)
+	if err != nil || pA.Key != keysA[0] {
+		t.Fatalf("upA pick = %+v, %v", pA, err)
+	}
+	p.CommitBinding(pA.Key, "shared-sess", 1)
+	p.Release(pA.Key)
+
+	pB, err := p.Select(Target{Upstream: "upB", Model: "m"}, "shared-sess", 1, nil)
+	if err != nil || pB.Key != keysB[0] {
+		t.Fatalf("upB pick = %+v, %v", pB, err)
+	}
+	p.CommitBinding(pB.Key, "shared-sess", 1)
+	p.Release(pB.Key)
+
+	// Re-selecting on upA must still hit Bound keysA[0] (not clobbered by upB).
+	pA2, err := p.Select(Target{Upstream: "upA", Model: "m"}, "shared-sess", 1, nil)
+	if err != nil || pA2.Key != keysA[0] || pA2.Sticky != Bound {
+		t.Fatalf("upA re-pick = %+v, %v; want keysA[0] bound", pA2, err)
+	}
+	p.Release(pA2.Key)
+
+	// Fresh keyed session picks the account with more shared-window headroom.
+	p.ObserveQuota(keysA[0], &upstream.Quota{ObservedAt: t0, Windows: []upstream.Window{{Name: "5h", Used: 0.85, Shared: true}}}, false)
+	p.ObserveQuota(keysA[1], &upstream.Quota{ObservedAt: t0, Windows: []upstream.Window{{Name: "5h", Used: 0.25, Shared: true}}}, false)
+	p.Wait()
+	pFresh, err := p.Select(Target{Upstream: "upA", Model: "m"}, "fresh-sess", 1, nil)
+	if err != nil || pFresh.Key != keysA[1] || pFresh.Sticky != Fresh {
+		t.Fatalf("fresh session = %+v, %v; want keysA[1] (more headroom)", pFresh, err)
+	}
+	p.Release(pFresh.Key)
+}
+
+func TestCredentialsFastPathStatusAndDue(t *testing.T) {
+	ctx := context.Background()
+	e := newEnv(t, 1)
+	a1 := e.keys[0]
+
+	// Fast path (token far from expiry) must reject disabled and auth_error accounts.
+	if err := e.pool.Disable(a1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.pool.Account(ctx, a1); err == nil {
+		t.Fatal("fast path returned credentials for disabled account")
+	}
+	if err := e.pool.Enable(a1); err != nil {
+		t.Fatal(err)
+	}
+	e.pool.MarkAuthError(a1)
+	if _, err := e.pool.Account(ctx, a1); err == nil {
+		t.Fatal("fast path returned credentials for auth_error account")
+	}
+	if err := e.pool.Enable(a1); err != nil {
+		t.Fatal(err)
+	}
+
+	// ForceRefresh with an already-replaced rejected token must STILL refresh if
+	// the current token is within refreshAhead.
+	e.clock.Add(24*time.Hour - 2*time.Minute)
+	acct, err := e.pool.ForceRefresh(ctx, a1, "old-token-already-replaced")
+	if err != nil || acct.AccessToken != "at+" || e.kind.Refreshes() != 1 {
+		t.Fatalf("ForceRefresh near expiry = %+v, %v, refreshes=%d; want refreshed at+", acct, err, e.kind.Refreshes())
+	}
+}
+
+func TestTransientRefreshFallbackAndBackoff(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("preemptive transient failure returns still-valid token with 60s backoff", func(t *testing.T) {
+		e := newEnv(t, 1)
+		a1 := e.keys[0]
+		e.clock.Add(24*time.Hour - 3*time.Minute) // within refreshAhead (5m), still valid for 3m
+		e.kind.OnRefresh = func(upstream.Credentials) (upstream.Credentials, error) {
+			return upstream.Credentials{}, errors.New("503 token endpoint")
+		}
+		acct, err := e.pool.Account(ctx, a1)
+		if err != nil || acct.AccessToken != "at" {
+			t.Fatalf("preemptive transient failure = %+v, %v; want still-valid at", acct, err)
+		}
+		if e.kind.Refreshes() != 1 {
+			t.Fatalf("refreshes = %d, want 1", e.kind.Refreshes())
+		}
+		// Calls during the 60s backoff reuse the still-valid token without hitting Refresh.
+		e.clock.Add(30 * time.Second)
+		acct, err = e.pool.Account(ctx, a1)
+		if err != nil || acct.AccessToken != "at" || e.kind.Refreshes() != 1 {
+			t.Fatalf("during backoff = %+v, %v, refreshes=%d", acct, err, e.kind.Refreshes())
+		}
+		// After 60s backoff, Refresh is retried and succeeds.
+		e.clock.Add(30 * time.Second)
+		e.kind.OnRefresh = nil
+		acct, err = e.pool.Account(ctx, a1)
+		if err != nil || acct.AccessToken != "at+" || e.kind.Refreshes() != 2 {
+			t.Fatalf("after backoff = %+v, %v, refreshes=%d", acct, err, e.kind.Refreshes())
+		}
+	})
+
+	t.Run("expired transient failure applies backoff and avoid", func(t *testing.T) {
+		e := newEnv(t, 2)
+		a1, a2 := e.keys[0], e.keys[1]
+		e.clock.Add(24 * time.Hour) // expired
+		e.kind.OnRefresh = func(upstream.Credentials) (upstream.Credentials, error) {
+			return upstream.Credentials{}, errors.New("dial tcp: timeout")
+		}
+		if _, err := e.pool.Account(ctx, a1); err == nil {
+			t.Fatal("expired transient failure succeeded")
+		}
+		// Second call within 60s hits backoff without another Refresh storm.
+		e.clock.Add(15 * time.Second)
+		if _, err := e.pool.Account(ctx, a1); err == nil {
+			t.Fatal("expired call during backoff succeeded")
+		}
+		if e.kind.Refreshes() != 1 {
+			t.Fatalf("refreshes during backoff = %d, want 1", e.kind.Refreshes())
+		}
+		// Select avoids a1 in favor of a2 during the avoid window.
+		p, err := e.pool.Select(fake, "", 1, nil)
+		if err != nil || p.Key != a2 {
+			t.Fatalf("Select during transient refresh avoid = %+v, %v; want a2", p, err)
+		}
+		e.pool.Release(p.Key)
+		// After 60s backoff expires, Refresh is attempted again.
+		e.clock.Add(45 * time.Second)
+		e.kind.OnRefresh = nil
+		acct, err := e.pool.Account(ctx, a1)
+		if err != nil || acct.AccessToken != "at+" || e.kind.Refreshes() != 2 {
+			t.Fatalf("after backoff recovery = %+v, %v, refreshes=%d", acct, err, e.kind.Refreshes())
+		}
+	})
+}
+
+func TestSetStatusRollbackAndReloginSerialization(t *testing.T) {
+	ctx := context.Background()
+	e := newEnv(t, 1)
+	a1 := e.keys[0]
+
+	// If SaveAccountState fails (retired row), setStatus must not mutate in-memory status.
+	db := e.store.DB()
+	db.ExecContext(ctx, `UPDATE accounts SET deleted_at = 1 WHERE id = ?`, a1.Account)
+	if err := e.pool.Disable(a1); err == nil {
+		t.Fatal("Disable succeeded on deleted row")
+	}
+	if s, _ := e.state(a1); s != Healthy {
+		t.Fatalf("failed Disable mutated in-memory status to %s", s)
+	}
+	db.ExecContext(ctx, `UPDATE accounts SET deleted_at = NULL WHERE id = ?`, a1.Account)
+
+	// Relogin serialized with async ObserveQuota saves must keep active status & new plan.
+	e.pool.MarkAuthError(a1)
+	e.pool.ObserveQuota(a1, &upstream.Quota{ObservedAt: t0, Windows: []upstream.Window{{Name: "5h", Used: 0.2, Shared: true}}}, false)
+	err := e.pool.Relogin(ctx, a1.Account, &upstream.Enrollment{
+		Credentials: upstream.Credentials{AccessToken: "at-new", RefreshToken: "rt-new", ExpiresAt: t0.Add(24 * time.Hour)},
+		Label:       "user@example.com",
+		Plan:        "pro",
+	})
+	if err != nil {
+		t.Fatalf("Relogin: %v", err)
+	}
+	e.pool.Wait()
+	e.reload(t)
+	v := e.pool.Views()[0]
+	if v.State != Healthy || v.Plan != "pro" || v.Label != "user@example.com" {
+		t.Fatalf("after Relogin + reload: %+v", v)
 	}
 }

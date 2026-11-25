@@ -20,16 +20,21 @@ type LiveSnapshot struct {
 const keepalive = 15 * time.Second
 
 func (s *Server) liveEvents(w http.ResponseWriter, r *http.Request) {
+	// Subscribe before writing SSE headers so capacity or shutdown errors can
+	// answer cleanly with 503 JSON, and before Snapshot so nothing is missed.
+	events, cancel, err := s.Live.TrySubscribe()
+	if err != nil {
+		writeError(w, http.StatusServiceUnavailable, err.Error())
+		return
+	}
+	defer cancel()
+
 	h := w.Header()
 	h.Set("Content-Type", "text/event-stream")
 	h.Set("Cache-Control", "no-store")
 	h.Set("X-Accel-Buffering", "no") // nginx must not buffer the stream
 	rc := http.NewResponseController(w)
 
-	// Subscribe first so nothing falls between the snapshot and the events;
-	// an entry may then arrive twice, which its id makes harmless.
-	events, cancel := s.Live.Subscribe()
-	defer cancel()
 	active, recent := s.Live.Snapshot()
 	if !send(w, rc, "snapshot", LiveSnapshot{Now: s.Now(), InFlight: active, Recent: recent}) {
 		return
