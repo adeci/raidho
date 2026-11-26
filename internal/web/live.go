@@ -17,6 +17,10 @@ type LiveSnapshot struct {
 	Recent   []live.Entry `json:"recent"`
 }
 
+type LivePing struct {
+	Now time.Time `json:"now"`
+}
+
 const keepalive = 15 * time.Second
 
 func (s *Server) liveEvents(w http.ResponseWriter, r *http.Request) {
@@ -39,7 +43,11 @@ func (s *Server) liveEvents(w http.ResponseWriter, r *http.Request) {
 	if !send(w, rc, "snapshot", LiveSnapshot{Now: s.Now(), InFlight: active, Recent: recent}) {
 		return
 	}
-	tick := time.NewTicker(keepalive)
+	interval := s.liveKeepalive
+	if interval <= 0 {
+		interval = keepalive
+	}
+	tick := time.NewTicker(interval)
 	defer tick.Stop()
 	for {
 		select {
@@ -50,7 +58,7 @@ func (s *Server) liveEvents(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		case <-tick.C:
-			if _, err := fmt.Fprint(w, ": keepalive\n\n"); err != nil || rc.Flush() != nil {
+			if !send(w, rc, "ping", LivePing{Now: s.Now()}) {
 				return
 			}
 		}

@@ -863,6 +863,7 @@ func TestLive(t *testing.T) {
 		}
 		send("snapshot", web.LiveSnapshot{Now: now, InFlight: []live.Entry{entry(3, true)}, Recent: []live.Entry{entry(1, false), entry(2, false)}})
 		io.WriteString(w, ": keepalive\n\n")
+		send("ping", web.LivePing{Now: now})
 		send("start", entry(4, true))
 		send("output", entry(4, true)) // no line of its own
 		send("end", entry(3, false))

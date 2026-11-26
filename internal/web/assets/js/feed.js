@@ -4,6 +4,13 @@ import { elOf, cacheShare, prompt } from "./tables.js";
 
 // Finished attempts kept below the ones in flight.
 const MAX = 80;
+const WATCH_MS = 5000;
+const STALE_PING_MS = 35_000;
+const STALE_CONNECT_MS = 15_000;
+const ENSURE_STALE_MS = 20_000;
+const RECONCILE_STALE_MS = 15_000;
+const RETRY_BASE_MS = 1000;
+const RETRY_MAX_MS = 15_000;
 const OUTCOME_CLASS = { completed: "ok", client_closed: "dim", incomplete: "warn", truncated: "warn" };
 
 // state is waiting or streaming while in flight, then the outcome, led by
@@ -55,9 +62,46 @@ export class Feed {
     this.em = em;
     this.onInFlight = onInFlight;
     this.rows = new Map();
-    this.retry = 1000;
+    this.es = null;
+    this.retryTimer = 0;
+    this.watchTimer = 0;
+    this.retry = RETRY_BASE_MS;
     this.state = "connecting";
+    this.lastSeen = 0;
+    this.lastEventSeq = 0;
+    this.connectedAt = 0;
+    this.missedMismatch = 0;
+    this.lastAttempts = null;
+    this.lastCheckedEventSeq = 0;
+    this.closed = false;
+    this._onPageHide = () => this.close();
+    this._onPageShow = e => {
+      if (!e?.persisted) return;
+      this.closed = false;
+      this.startWatch();
+      this.reconnect(true);
+    };
+    window.addEventListener("pagehide", this._onPageHide);
+    window.addEventListener("pageshow", this._onPageShow);
+    this.startWatch();
     this.connect();
+  }
+
+  startWatch() {
+    if (this.watchTimer) return;
+    this.watchTimer = setInterval(() => this.check(), WATCH_MS);
+  }
+
+  close() {
+    this.closed = true;
+    clearTimeout(this.retryTimer);
+    this.retryTimer = 0;
+    clearInterval(this.watchTimer);
+    this.watchTimer = 0;
+    if (this.es) {
+      this.es.close();
+      this.es = null;
+    }
   }
 
   inFlight() {
@@ -81,36 +125,133 @@ export class Feed {
   }
 
   connect() {
+    if (this.closed) return;
+    clearTimeout(this.retryTimer);
+    this.retryTimer = 0;
+    if (this.es) {
+      this.es.close();
+      this.es = null;
+    }
+    this.state = "connecting";
+    this.connectedAt = Date.now();
     const es = new EventSource("/api/live");
+    this.es = es;
     es.addEventListener("snapshot", e => {
-      this.retry = 1000;
+      if (es !== this.es || this.closed) return;
+      let snap;
+      try { snap = JSON.parse(e.data); } catch { return; }
+      this.retry = RETRY_BASE_MS;
       this.state = "ok";
-      const snap = JSON.parse(e.data);
+      this.lastSeen = Date.now();
+      this.missedMismatch = 0;
+      this.lastAttempts = null;
+      this.lastCheckedEventSeq = this.lastEventSeq;
       setServerNow(snap.now);
       this.rows.clear();
       this.body.replaceChildren();
       // Both lists come oldest first.
-      for (const a of [...snap.in_flight, ...snap.recent]) this.put(a, false);
+      for (const a of [...(snap.in_flight || []), ...(snap.recent || [])]) this.put(a, false);
       this.status();
       this.onInFlight?.(this.inFlight(), this.activeAccounts());
     });
+    es.addEventListener("ping", e => {
+      if (es !== this.es || this.closed) return;
+      this.lastSeen = Date.now();
+      try {
+        const p = JSON.parse(e.data);
+        if (p?.now) setServerNow(p.now);
+      } catch {}
+    });
     for (const type of ["start", "output", "end"]) {
       es.addEventListener(type, e => {
-        const a = JSON.parse(e.data);
+        if (es !== this.es || this.closed) return;
+        let a;
+        try { a = JSON.parse(e.data); } catch { return; }
+        this.lastSeen = Date.now();
+        this.lastEventSeq++;
         this.put(a, true);
         this.onInFlight?.(this.inFlight(), this.activeAccounts());
       });
     }
     es.addEventListener("error", () => {
-      this.state = "reconnecting";
-      this.status();
-      this.onInFlight?.(0, new Map());
-      // EventSource retries by itself unless it has given up.
-      if (es.readyState === EventSource.CLOSED) {
-        setTimeout(() => this.connect(), this.retry);
-        this.retry = Math.min(this.retry * 2, 30e3);
-      }
+      if (es !== this.es || this.closed) return;
+      this.reconnect(false);
     });
+  }
+
+  reconnect(immediate = false) {
+    if (this.closed) return;
+    clearTimeout(this.retryTimer);
+    this.retryTimer = 0;
+    if (this.es) {
+      this.es.close();
+      this.es = null;
+    }
+    if (immediate) {
+      this.retry = RETRY_BASE_MS;
+      this.missedMismatch = 0;
+      this.connect();
+      return;
+    }
+    this.state = "reconnecting";
+    this.status();
+    this.onInFlight?.(0, new Map());
+    const delay = this.retry;
+    this.retry = Math.min(this.retry * 2, RETRY_MAX_MS);
+    this.retryTimer = setTimeout(() => {
+      this.retryTimer = 0;
+      this.connect();
+    }, delay);
+  }
+
+  check() {
+    if (this.closed || document.hidden) return;
+    const now = Date.now();
+    if (this.state === "ok" && now - this.lastSeen > STALE_PING_MS) {
+      this.reconnect(true);
+    } else if (this.state === "connecting" && now - this.connectedAt > STALE_CONNECT_MS) {
+      this.reconnect(false);
+    }
+  }
+
+  ensureLive() {
+    if (this.closed) return;
+    if (this.state !== "ok" || Date.now() - this.lastSeen > ENSURE_STALE_MS) {
+      this.reconnect(true);
+    }
+  }
+
+  reconcile(overview) {
+    if (this.closed || !overview) return;
+    const attempts = overview.today?.attempts;
+    const inFlight = overview.in_flight || 0;
+    if (this.state !== "ok") {
+      if (attempts != null) this.lastAttempts = attempts;
+      this.lastCheckedEventSeq = this.lastEventSeq;
+      this.missedMismatch = 0;
+      return;
+    }
+    const stale = Date.now() - this.lastSeen > RECONCILE_STALE_MS;
+    const inFlightMismatch = inFlight > 0 && this.inFlight() === 0;
+    const attemptsDrift =
+      attempts != null &&
+      this.lastAttempts != null &&
+      attempts > this.lastAttempts &&
+      this.lastEventSeq === this.lastCheckedEventSeq;
+    if (inFlightMismatch || attemptsDrift) {
+      this.missedMismatch++;
+      if (attemptsDrift || stale || this.missedMismatch >= 2) {
+        if (attempts != null) this.lastAttempts = attempts;
+        this.lastCheckedEventSeq = this.lastEventSeq;
+        this.missedMismatch = 0;
+        this.reconnect(true);
+        return;
+      }
+    } else {
+      this.missedMismatch = 0;
+    }
+    if (attempts != null) this.lastAttempts = attempts;
+    this.lastCheckedEventSeq = this.lastEventSeq;
   }
 
   // put adds or updates a's row. A new row and a row that just finished go
@@ -149,7 +290,7 @@ export class Feed {
   // or move. The rows scroll in their parent, below its header.
   steady(change) {
     const box = this.body.parentElement;
-    if (box.scrollTop <= 0) return change();
+    if (!box || box.scrollTop <= 0) return change();
     const anchor = [...this.body.children].find(r => r.offsetTop + r.offsetHeight > box.scrollTop);
     const y = anchor?.offsetTop;
     change();

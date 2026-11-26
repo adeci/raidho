@@ -133,6 +133,9 @@ func runLive(c *call) error {
 }
 
 func (c *call) liveEvent(st *liveState, ev event) error {
+	if ev.name == "ping" {
+		return nil
+	}
 	if c.o.json {
 		line, err := json.Marshal(struct {
 			Event string          `json:"event"`

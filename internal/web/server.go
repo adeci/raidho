@@ -64,14 +64,15 @@ type Deps struct {
 
 type Server struct {
 	Deps
-	password  *phc
-	tokenHash []byte
-	sessions  sessions
-	throttle  throttle
-	logins    logins
-	bgCtx     context.Context
-	bgCancel  context.CancelFunc
-	bg        sync.WaitGroup
+	liveKeepalive time.Duration
+	password      *phc
+	tokenHash     []byte
+	sessions      sessions
+	throttle      throttle
+	logins        logins
+	bgCtx         context.Context
+	bgCancel      context.CancelFunc
+	bg            sync.WaitGroup
 }
 
 func New(d Deps) (*Server, error) {

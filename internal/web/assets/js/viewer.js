@@ -143,6 +143,7 @@ const LOAD = {
     if (signal?.aborted) return;
     setServerNow(o.now);
     renderOverview(o, accounts);
+    feed?.reconcile(o);
     if (series) renderUsageSeries(series);
     footer(o.prices, o.catalog);
     const models = await fetchList("models", 30e3, signal);
@@ -255,11 +256,16 @@ document.addEventListener("keydown", e => {
   search.input.select();
 });
 window.addEventListener("hashchange", () => { showView(view()); refresh(); });
+window.addEventListener("online", () => {
+  feed.ensureLive();
+  if (!document.hidden) refresh();
+});
 document.addEventListener("visibilitychange", () => {
   if (document.hidden) {
     clearTimeout(timer);
     timer = 0;
   } else {
+    feed.ensureLive();
     refresh();
   }
 });

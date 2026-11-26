@@ -578,6 +578,59 @@ func TestLiveEvents(t *testing.T) {
 	}
 }
 
+func TestLivePing(t *testing.T) {
+	e := newEnv(t)
+	e.server.liveKeepalive = 15 * time.Millisecond
+	srv := httptest.NewServer(e.site)
+	defer srv.Close()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	req, _ := http.NewRequestWithContext(ctx, "GET", srv.URL+"/api/live", nil)
+	req.Host = "localhost"
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+
+	lines := bufio.NewScanner(resp.Body)
+	next := func() (string, string) {
+		t.Helper()
+		var event, data string
+		for lines.Scan() {
+			line := lines.Text()
+			switch {
+			case strings.HasPrefix(line, "event: "):
+				event = strings.TrimPrefix(line, "event: ")
+			case strings.HasPrefix(line, "data: "):
+				data = strings.TrimPrefix(line, "data: ")
+			case line == "" && event != "":
+				return event, data
+			}
+		}
+		t.Fatalf("stream ended (err=%v)", lines.Err())
+		return "", ""
+	}
+
+	if event, _ := next(); event != "snapshot" {
+		t.Fatalf("first event = %q, want snapshot", event)
+	}
+	for i := range 2 {
+		event, data := next()
+		if event != "ping" {
+			t.Fatalf("ping %d: event = %q, want ping (data=%s)", i+1, event, data)
+		}
+		var p LivePing
+		if err := json.Unmarshal([]byte(data), &p); err != nil {
+			t.Fatalf("ping %d: invalid json %q: %v", i+1, data, err)
+		}
+		if !p.Now.Equal(e.clock.Now()) {
+			t.Errorf("ping %d: now = %v, want %v", i+1, p.Now, e.clock.Now())
+		}
+	}
+}
+
 func TestAssetsSecurityAndCaching(t *testing.T) {
 	e := newEnv(t)
 	for _, page := range []string{"/", "/admin"} {
