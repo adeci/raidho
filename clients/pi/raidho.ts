@@ -23,20 +23,34 @@ type Row = {
 	input?: string[];
 };
 
-// A model as the hosts take it. pi needs every field; omp fills in what is
-// left out from its own catalog, by guesswork for a model it does not know.
+type Cost = {
+	input: number;
+	output: number;
+	cacheRead: number;
+	cacheWrite: number;
+	longContext?: unknown;
+	tiers?: unknown;
+};
+
+// A model as the hosts take it. pi needs every field; omp drops reference
+// thinking/compat inheritance for custom provider names, so ompModels resolves
+// omp's native policy and bundled metadata explicitly with sanitized endpoint flags.
 type Model = {
 	id: string;
 	name: string;
 	api: string;
 	baseUrl: string;
 	reasoning?: boolean;
+	thinking?: unknown;
 	thinkingLevelMap?: unknown;
 	input?: string[];
-	cost?: { input: number; output: number; cacheRead: number; cacheWrite: number };
+	inputLimits?: unknown;
+	cost?: Cost;
+	promptCache?: unknown;
+	remoteCompaction?: { api: string; enabled: boolean };
 	contextWindow?: number;
 	maxTokens?: number;
-	compat?: unknown;
+	compat?: Record<string, unknown>;
 	omitMaxOutputTokens?: boolean;
 };
 
@@ -237,41 +251,347 @@ function facts(m: Row): Facts {
 	return f;
 }
 
-function ompModels(rows: Row[], wireFn: WireFn): Model[] {
+function strippedIds(id: string): string[] {
+	const out = [id];
+	let rest = id;
+	while (rest.includes("/")) {
+		rest = rest.slice(rest.indexOf("/") + 1);
+		if (rest) out.push(rest);
+	}
+	return out;
+}
+
+type OmpThinking = { unverified?: boolean; [key: string]: unknown };
+type OmpPolicy = {
+	thinking?: OmpThinking;
+	compat?: Record<string, unknown>;
+	catalog?: { promptCache?: unknown };
+};
+type OmpResolveModelPolicy = (spec: {
+	id: string;
+	provider: string;
+	api: string;
+	baseUrl: string;
+	reasoning?: boolean;
+}) => OmpPolicy;
+type OmpBundledModel = {
+	id: string;
+	provider?: string;
+	api?: string;
+	reasoning?: boolean;
+	thinking?: OmpThinking;
+	compat?: Record<string, unknown>;
+	promptCache?: unknown;
+	cost?: Cost & { timeBased?: unknown };
+};
+type OmpCatalog = {
+	resolveModelPolicy?: OmpResolveModelPolicy;
+	getBundledModel?: (provider: string, id: string) => OmpBundledModel | undefined;
+	getBundledModels?: (provider: string) => readonly OmpBundledModel[];
+};
+
+const OMP_STATIC_PROVIDERS = [
+	"openai",
+	"anthropic",
+	"xai-oauth",
+	"xai",
+	"openai-codex",
+	"google",
+	"deepseek",
+	"moonshot",
+	"minimax",
+	"mistral",
+	"zai",
+	"qwen-portal",
+	"meta",
+	"stepfun",
+	"xiaomi",
+] as const;
+
+// Lazy-load omp's policy resolver and bundled catalog only when ompModels is
+// called, so pi never attempts failing imports and future omp subpath changes
+// degrade gracefully.
+let ompCatalogPromise: Promise<OmpCatalog> | undefined;
+
+function loadOmpCatalog(): Promise<OmpCatalog> {
+	if (!ompCatalogPromise) {
+		ompCatalogPromise = (async () => {
+			const catalog: OmpCatalog = {};
+			try {
+				const mod = (await import("@oh-my-pi/pi-catalog/compat/resolve")) as {
+					resolveModelPolicy?: OmpResolveModelPolicy;
+				};
+				if (typeof mod.resolveModelPolicy === "function") {
+					catalog.resolveModelPolicy = mod.resolveModelPolicy;
+				}
+			} catch {
+				// Older or future omp without this subpath falls back to bundled catalog / defaults.
+			}
+			try {
+				const mod = (await import("@oh-my-pi/pi-ai")) as {
+					getBundledModel?: OmpCatalog["getBundledModel"];
+					getBundledModels?: OmpCatalog["getBundledModels"];
+				};
+				if (typeof mod.getBundledModel === "function") {
+					catalog.getBundledModel = mod.getBundledModel;
+				}
+				if (typeof mod.getBundledModels === "function") {
+					catalog.getBundledModels = mod.getBundledModels;
+				}
+			} catch {
+				// Older or future omp without bundled catalog exports degrades cleanly.
+			}
+			return catalog;
+		})();
+	}
+	return ompCatalogPromise;
+}
+
+function getOmpBundled(catalog: OmpCatalog, provider: string, id: string): OmpBundledModel | undefined {
+	try {
+		if (catalog.getBundledModel) return catalog.getBundledModel(provider, id);
+		if (catalog.getBundledModels) return catalog.getBundledModels(provider).find(m => m.id === id);
+	} catch {
+		// Ignore lookup errors from future omp catalog changes.
+	}
+	return undefined;
+}
+
+function ompWireCompatible(bundledApi: string | undefined, wireApi: string): boolean {
+	if (!bundledApi) return false;
+	if (bundledApi === wireApi) return true;
+	return bundledApi === "openai-codex-responses" && wireApi === "openai-responses";
+}
+
+function lookupOmpStaticBundled(
+	catalog: OmpCatalog,
+	id: string,
+	wireApi: string,
+): { bundled?: OmpBundledModel; matchedId?: string; provider?: string; wireCompatible: boolean } {
+	const candidates = strippedIds(id);
+	let fallback: { bundled: OmpBundledModel; matchedId: string; provider: string } | undefined;
+	for (const candidate of candidates) {
+		for (const provider of OMP_STATIC_PROVIDERS) {
+			const hit = getOmpBundled(catalog, provider, candidate);
+			if (!hit) continue;
+			if (ompWireCompatible(hit.api, wireApi)) {
+				return { bundled: hit, matchedId: candidate, provider, wireCompatible: true };
+			}
+			if (!fallback) fallback = { bundled: hit, matchedId: candidate, provider };
+		}
+	}
+	return fallback ? { ...fallback, wireCompatible: false } : { wireCompatible: false };
+}
+
+function cleanCompat(raw: Record<string, unknown>): Record<string, unknown> | undefined {
+	const out: Record<string, unknown> = {};
+	let any = false;
+	for (const [k, v] of Object.entries(raw)) {
+		if (v !== undefined) {
+			out[k] = v;
+			any = true;
+		}
+	}
+	return any ? out : undefined;
+}
+
+function resolveOmpPolicySafe(
+	catalog: OmpCatalog,
+	spec: { id: string; provider: string; api: string; baseUrl: string; reasoning?: boolean },
+): OmpPolicy | undefined {
+	if (!catalog.resolveModelPolicy) return undefined;
+	try {
+		return catalog.resolveModelPolicy(spec);
+	} catch {
+		return undefined;
+	}
+}
+
+async function ompModels(rows: Row[], wireFn: WireFn): Promise<Model[]> {
+	const catalog = await loadOmpCatalog();
 	return rows.flatMap(m => {
 		const w = wireFn(m);
 		if (!w) return [];
 		const model: Model = { id: m.id, name: m.display_name, ...w, ...facts(m) };
-		// The ChatGPT backend refuses a cap on output tokens.
-		if (m.owned_by === "codex") {
+
+		let bundled: OmpBundledModel | undefined;
+		let wireCompatible = false;
+		let useBundledCompat = true;
+		let policyTarget: { id: string; provider: string; api: string; baseUrl: string };
+
+		if (m.owned_by === "claude") {
+			bundled = getOmpBundled(catalog, "anthropic", m.id);
+			wireCompatible = true;
+			policyTarget = {
+				id: m.id,
+				provider: "anthropic",
+				api: "anthropic-messages",
+				baseUrl: "https://api.anthropic.com",
+			};
+		} else if (m.owned_by === "codex") {
+			bundled = getOmpBundled(catalog, "openai-codex", m.id);
+			wireCompatible = true;
+			policyTarget = {
+				id: m.id,
+				provider: "openai-codex",
+				api: "openai-responses",
+				baseUrl: "https://chatgpt.com/backend-api",
+			};
+		} else if (m.owned_by === "grok") {
+			bundled = getOmpBundled(catalog, "xai-oauth", m.id) ?? getOmpBundled(catalog, "xai", m.id);
+			wireCompatible = true;
+			policyTarget = {
+				id: m.id,
+				provider: "xai-oauth",
+				api: "openai-responses",
+				baseUrl: "https://api.x.ai/v1",
+			};
+		} else {
+			const hit = lookupOmpStaticBundled(catalog, m.id, w.api);
+			bundled = hit.bundled;
+			wireCompatible = hit.wireCompatible;
+			const candidates = strippedIds(m.id);
+			const bareId = hit.matchedId ?? candidates[candidates.length - 1];
+			// Keep provider "raidho" for static OpenAI-completions and OpenAI-responses
+			// upstreams so host-native/OpenAI-only flags (moonshot/deepseek direct,
+			// supportsObfuscationOptOut) and Anthropic-only modes never leak onto
+			// arbitrary static upstreams.
+			const staticProvider =
+				w.api === "anthropic-messages" && wireCompatible && hit.provider ? hit.provider : "raidho";
+			useBundledCompat = staticProvider !== "raidho";
+			policyTarget = {
+				id: bareId,
+				provider: staticProvider,
+				api: w.api,
+				baseUrl: w.baseUrl,
+			};
+		}
+
+		const policy = resolveOmpPolicySafe(catalog, {
+			...policyTarget,
+			reasoning: m.reasoning ?? bundled?.reasoning,
+		});
+
+		// Forward verified thinking config. When policy resolved cleanly, trust
+		// policy.thinking (even if undefined, e.g. models that omit wire effort);
+		// fall back to bundled.thinking only if resolveModelPolicy is unavailable.
+		const thinking = policy
+			? policy.thinking && !policy.thinking.unverified
+				? policy.thinking
+				: undefined
+			: m.reasoning !== false && wireCompatible && bundled?.thinking && !bundled.thinking.unverified
+				? bundled.thinking
+				: undefined;
+		if (thinking !== undefined) {
+			model.thinking = structuredClone(thinking);
+		}
+
+		// Merge and sanitize compat flags per upstream.
+		const bundledCompat = useBundledCompat && bundled?.compat ? bundled.compat : {};
+		const policyCompat = policy?.compat ?? {};
+		const mergedCompat: Record<string, unknown> = { ...bundledCompat, ...policyCompat };
+		const hasResolvedCompat = Object.keys(mergedCompat).length > 0;
+
+		if (m.owned_by === "claude") {
+			if (hasResolvedCompat) {
+				model.compat = cleanCompat({
+					...mergedCompat,
+					firstPartyProvider: false,
+					officialEndpoint: false,
+					supportsMessageThreads: false,
+				});
+			}
+		} else if (m.owned_by === "codex") {
+			// The ChatGPT backend refuses a cap on output tokens and is stateless.
 			delete model.maxTokens;
 			model.omitMaxOutputTokens = true;
+			model.compat = cleanCompat({
+				...mergedCompat,
+				officialEndpoint: false,
+				storeResponses: false,
+			});
+		} else if (m.owned_by === "grok") {
+			if (hasResolvedCompat) {
+				// Future unbundled Grok models (e.g. grok-5+) may not yet have an
+				// xai-oauth wire rule enabling reasoning effort; preserve effort support
+				// when grokTakesEffort(m) is true while keeping OMP's exact rule for known models.
+				const grokCompat =
+					!bundled && grokTakesEffort(m)
+						? { ...mergedCompat, supportsReasoningEffort: true, omitReasoningEffort: false }
+						: mergedCompat;
+				model.compat = cleanCompat(grokCompat);
+			} else if (!grokTakesEffort(m)) {
+				model.compat = { supportsReasoningEffort: false };
+			}
+		} else if (hasResolvedCompat) {
+			if (w.api === "anthropic-messages") {
+				model.compat = cleanCompat({
+					...mergedCompat,
+					firstPartyProvider: false,
+					officialEndpoint: false,
+					supportsMessageThreads: false,
+					...(policy ? {} : { signingEndpoint: false, supportsLongCacheRetention: false }),
+				});
+			} else {
+				delete mergedCompat.signingEndpoint;
+				delete mergedCompat.supportsLongCacheRetention;
+				delete mergedCompat.firstPartyProvider;
+				delete mergedCompat.supportsMessageThreads;
+				model.compat = cleanCompat({
+					...mergedCompat,
+					officialEndpoint: false,
+				});
+			}
 		}
-		if (m.owned_by === "grok" && !grokTakesEffort(m)) {
-			model.compat = { supportsReasoningEffort: false };
+
+		// Forward promptCache TTL metadata (restores 1h prompt caching on raidho-claude).
+		const promptCache =
+			policy?.catalog?.promptCache ?? (useBundledCompat ? bundled?.promptCache : undefined);
+		if (promptCache !== undefined) {
+			model.promptCache = structuredClone(promptCache);
 		}
+
+		// Declare Anthropic remote compaction endpoint for raidho-claude models
+		// that support server compaction (activates declaresAnthropicCompactionEndpoint2).
+		if (m.owned_by === "claude" && model.compat?.supportsServerCompaction === true) {
+			model.remoteCompaction = { api: "anthropic-messages", enabled: true };
+		}
+
+		// Preserve longContext pricing tier from bundled catalog (and fall back
+		// to bundled cost when raidho omits price).
+		if (model.cost) {
+			if (bundled?.cost?.longContext !== undefined && model.cost.longContext === undefined) {
+				model.cost = { ...model.cost, longContext: structuredClone(bundled.cost.longContext) };
+			}
+		} else if (bundled?.cost) {
+			const { timeBased: _ignored, ...rest } = bundled.cost;
+			model.cost = structuredClone(rest);
+		}
+
 		return [model];
 	});
 }
 
 // Lazy-load pi's builtin catalog only when piModels is actually called, so
 // omp never wastes startup work attempting a failing dynamic import.
-let knownPromise: Promise<Map<string, Model>> | undefined;
+const PI_PROVIDERS = ["openai", "anthropic", "xai", "openai-codex"] as const;
+let knownPromise: Promise<Map<string, Map<string, Model>>> | undefined;
 
-function loadKnown(): Promise<Map<string, Model>> {
+function loadKnown(): Promise<Map<string, Map<string, Model>>> {
 	if (!knownPromise) {
 		knownPromise = (async () => {
-			const known = new Map<string, Model>();
+			const known = new Map<string, Map<string, Model>>();
 			try {
 				// Only pi has this module, so the import cannot be static.
 				const catalog: { getBuiltinModels(provider: string): readonly Model[] } = await import(
 					"@earendil-works/pi-ai/providers/all"
 				);
-				// Earlier providers win on shared IDs (so openai is not overwritten by openai-codex).
-				for (const provider of ["openai", "openai-codex", "anthropic", "xai"]) {
+				for (const provider of PI_PROVIDERS) {
+					const byId = new Map<string, Model>();
 					for (const m of catalog.getBuiltinModels(provider)) {
-						if (!known.has(m.id)) known.set(m.id, m);
+						if (!byId.has(m.id)) byId.set(m.id, m);
 					}
+					known.set(provider, byId);
 				}
 			} catch {
 				// A pi without that catalog gets raidho's facts and the defaults below.
@@ -282,23 +602,25 @@ function loadKnown(): Promise<Map<string, Model>> {
 	return knownPromise;
 }
 
-function lookupKnown(known: Map<string, Model>, id: string): Model | undefined {
-	const direct = known.get(id);
-	if (direct) return direct;
+function lookupKnown(known: Map<string, Map<string, Model>>, m: Row): Model | undefined {
+	if (m.owned_by === "claude") return known.get("anthropic")?.get(m.id);
+	if (m.owned_by === "codex") return known.get("openai-codex")?.get(m.id);
+	if (m.owned_by === "grok") return known.get("xai")?.get(m.id);
 	// Static models carry "<upstream>/" (or "<upstream>/<vendor>/"): strip
 	// prefixes progressively so they still inherit pi's builtin defaults.
-	let rest = id;
-	while (rest.includes("/")) {
-		rest = rest.slice(rest.indexOf("/") + 1);
-		const hit = known.get(rest);
-		if (hit) return hit;
+	for (const candidate of strippedIds(m.id)) {
+		for (const provider of PI_PROVIDERS) {
+			const hit = known.get(provider)?.get(candidate);
+			if (hit) return hit;
+		}
 	}
 	return undefined;
 }
 
 // pi describes the models it knows in its own catalog, which also holds how
 // each one takes a thinking level. Capabilities, limits and prices come from
-// raidho first, falling back to pi's catalog (by bare ID for static models).
+// raidho first, falling back to pi's catalog (matched by upstream provider,
+// or by bare ID across builtin providers for static models).
 // pi requires numeric maxTokens for context clamping; raidho strips
 // max_output_tokens server-side in codex/prepare.go.
 async function piModels(rows: Row[], wireFn: WireFn): Promise<Model[]> {
@@ -306,8 +628,18 @@ async function piModels(rows: Row[], wireFn: WireFn): Promise<Model[]> {
 	return rows.flatMap(m => {
 		const w = wireFn(m);
 		if (!w) return [];
-		const k = lookupKnown(known, m.id);
+		const k = lookupKnown(known, m);
 		const f = facts(m);
+		const cost: Cost = f.cost
+			? k?.cost?.tiers !== undefined
+				? { ...f.cost, tiers: structuredClone(k.cost.tiers) }
+				: f.cost
+			: k?.cost
+				? structuredClone(k.cost)
+				: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+		// Only inherit promptCache when wire APIs match so static OpenAI-completions
+		// proxies serving Claude IDs do not trigger Anthropic cache-warming requests.
+		const promptCache = k && k.api === w.api ? k.promptCache : undefined;
 		const model: Model = {
 			id: m.id,
 			name: m.display_name,
@@ -315,7 +647,9 @@ async function piModels(rows: Row[], wireFn: WireFn): Promise<Model[]> {
 			reasoning: f.reasoning ?? k?.reasoning ?? false,
 			thinkingLevelMap: k?.thinkingLevelMap,
 			input: f.input ?? k?.input ?? ["text"],
-			cost: f.cost ?? k?.cost ?? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			...(k?.inputLimits !== undefined ? { inputLimits: structuredClone(k.inputLimits) } : {}),
+			cost,
+			...(promptCache !== undefined ? { promptCache: structuredClone(promptCache) } : {}),
 			contextWindow: f.contextWindow ?? k?.contextWindow ?? 128_000,
 			maxTokens: f.maxTokens ?? k?.maxTokens ?? 16_384,
 			compat: k?.compat,
