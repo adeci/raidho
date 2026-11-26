@@ -170,7 +170,7 @@ export const releaseDate = m => String(m?.created_at || m?.released || "").slice
 
 // cmpModelRelease sorts non-hidden models before hidden ones, then newest
 // release date descending, undated models after dated ones, then id ascending.
-export function cmpModelRelease(a, b) {
+function cmpModelRelease(a, b) {
   const hid = Number(!!a.hidden) - Number(!!b.hidden);
   if (hid) return hid;
   const da = releaseDate(a);
@@ -333,7 +333,7 @@ export function usageTable(groups, total, by, onPick) {
 
 const OUTCOME_CLASS = { completed: "ok", client_closed: "dim", incomplete: "cool", truncated: "cool" };
 
-export function outcome(r) {
+function outcome(r) {
   const cls = r.status >= 400 ? "bad" : OUTCOME_CLASS[r.outcome] || "bad";
   return h("span", { class: cls, title: r.error_code || null }, `${r.status || "—"} ${r.outcome}${r.error_code ? " · " + r.error_code : ""}`);
 }

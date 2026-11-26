@@ -66,6 +66,20 @@ export class Feed {
     return n;
   }
 
+  // activeAccounts snapshots in-flight attempts grouped by account alias.
+  activeAccounts() {
+    const out = new Map();
+    for (const row of this.rows.values()) {
+      const a = row.entry;
+      if (!a.in_flight || !a.account) continue;
+      let rec = out.get(a.account);
+      if (!rec) out.set(a.account, rec = { waiting: 0, streaming: 0 });
+      if (a.ttft_ms != null) rec.streaming++;
+      else rec.waiting++;
+    }
+    return out;
+  }
+
   connect() {
     const es = new EventSource("/api/live");
     es.addEventListener("snapshot", e => {
@@ -78,20 +92,19 @@ export class Feed {
       // Both lists come oldest first.
       for (const a of [...snap.in_flight, ...snap.recent]) this.put(a, false);
       this.status();
-      this.onInFlight?.(this.inFlight());
+      this.onInFlight?.(this.inFlight(), this.activeAccounts());
     });
     for (const type of ["start", "output", "end"]) {
       es.addEventListener(type, e => {
         const a = JSON.parse(e.data);
-        const before = this.inFlight();
         this.put(a, true);
-        const after = this.inFlight();
-        if (type !== "output" || after !== before) this.onInFlight?.(after);
+        this.onInFlight?.(this.inFlight(), this.activeAccounts());
       });
     }
     es.addEventListener("error", () => {
       this.state = "reconnecting";
       this.status();
+      this.onInFlight?.(0, new Map());
       // EventSource retries by itself unless it has given up.
       if (es.readyState === EventSource.CLOSED) {
         setTimeout(() => this.connect(), this.retry);

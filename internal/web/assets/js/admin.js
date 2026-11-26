@@ -106,7 +106,7 @@ onConn(() => {
   el.textContent = conn.error ? "disconnected" : "connected";
   el.title = conn.error || "";
 });
-window.addEventListener("hashchange", () => { showView(view()); refresh(); });
+window.addEventListener("hashchange", () => { showView(view()); if (!$("#admin").hidden) refresh(); });
 document.addEventListener("visibilitychange", () => {
   if (document.hidden) {
     clearTimeout(timer);

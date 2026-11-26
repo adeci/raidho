@@ -1,1 +1,19 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><rect width="100" height="100" rx="18" fill="#0b0d13"/><defs><clipPath id="mark-clip"><rect width="100" height="79.36"/></clipPath></defs><g fill="none" stroke="#b0905c"><circle cx="50" cy="50" r="43" stroke-width="3.6"/><circle fill="#0b0d13" cx="50" cy="7" r="5.2" stroke-width="3"/><circle fill="#0b0d13" cx="87.24" cy="71.5" r="5.2" stroke-width="3"/><circle fill="#0b0d13" cx="12.76" cy="71.5" r="5.2" stroke-width="3"/><g clip-path="url(#mark-clip)" stroke-width="8"><path d="M38.68 87.36V27.36L62.08 40.36L38.68 53.36"/><path d="M38.68 53.36L69.07 83.25"/></g></g></svg>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">
+  <style>
+    .s { fill: none; stroke: #7d5622; }
+    .n { fill: #7d5622; stroke: none; }
+    @media (prefers-color-scheme: dark) {
+      .s { stroke: #e8c27a; }
+      .n { fill: #e8c27a; }
+    }
+  </style>
+  <defs><clipPath id="mark-clip"><rect width="100" height="79.36"/></clipPath></defs>
+  <circle class="s" cx="50" cy="50" r="43" stroke-width="5.6"/>
+  <circle class="n" cx="50" cy="7" r="6"/>
+  <circle class="n" cx="87.24" cy="71.5" r="6"/>
+  <circle class="n" cx="12.76" cy="71.5" r="6"/>
+  <g class="s" clip-path="url(#mark-clip)" stroke-width="8.8" stroke-linejoin="round">
+    <path d="M38.68 87.36V27.36L62.08 40.36L38.68 53.36"/>
+    <path d="M38.68 53.36L69.07 83.25"/>
+  </g>
+</svg>

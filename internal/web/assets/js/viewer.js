@@ -77,7 +77,10 @@ const LOAD = {
     const [o, accounts, series] = await Promise.all([
       get("/api/overview" + query({ span: activitySpan() }), { signal }),
       fetchList("accounts", 0, signal),
-      fetchUsageSeries(signal),
+      fetchUsageSeries(signal).catch(e => {
+        if (e?.name === "AbortError") throw e;
+        return null;
+      }),
     ]);
     if (signal?.aborted) return;
     setServerNow(o.now);

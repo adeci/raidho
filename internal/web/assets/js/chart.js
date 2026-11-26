@@ -3,7 +3,7 @@ import { int, tok, usd, hm, ms, day, shortDate } from "./fmt.js";
 import { renderSplineChart } from "./spline.js";
 
 // Colors are CSS variables, so a theme switch restyles without a redraw.
-export const SHADES = {
+const SHADES = {
   claude: ["var(--claude)", "var(--claude-2)", "var(--claude-3)"],
   codex: ["var(--codex)", "var(--codex-2)", "var(--codex-3)"],
   grok: ["var(--grok)", "var(--grok-2)", "var(--grok-3)"],
@@ -40,7 +40,7 @@ const EVENTS = [
 
 const UNIT_LABEL = { "1h": "3m", "6h": "10m", "24h": "30m", "7d": "3h", "30d": "day" };
 
-export function unitFor(span, bucketMS) {
+function unitFor(span, bucketMS) {
   if (bucketMS) {
     if (bucketMS >= 86400e3) return "day";
     if (bucketMS >= 3600e3) return `${Math.round(bucketMS / 3600e3)}h`;
@@ -57,7 +57,7 @@ export function bucketLabel(t, bucketMS) {
   return hm(t);
 }
 
-const tsOf = b => (b && typeof b === "object" ? (b.t ?? b.start) : b);
+const tsOf = b => (b && typeof b === "object" ? b.t : b);
 
 export function axisTicks(span, buckets) {
   switch (span) {
@@ -75,12 +75,12 @@ export function axisTicks(span, buckets) {
   }
 }
 
-const evOf = (m, k) => (m?.events ? m.events[k] : m?.[k]) || 0;
+const evOf = (m, k) => m?.events?.[k] || 0;
 
 function metricValue(m, name, metric) {
   if (metric === "tok") return m.tokens_by_upstream?.[name] || 0;
   if (metric === "$") return m.cost_by_upstream?.[name] || 0;
-  return m.attempts?.[name] ?? m.by_upstream?.[name] ?? 0;
+  return m.attempts?.[name] || 0;
 }
 
 export function formatMetric(metric, v) {
@@ -89,64 +89,11 @@ export function formatMetric(metric, v) {
   return int(v);
 }
 
-function addMap(dst, src) {
-  if (!src) return;
-  for (const [k, v] of Object.entries(src)) {
-    const n = Number(v) || 0;
-    if (n) dst[k] = (dst[k] || 0) + n;
-  }
-}
-
-// rebinActivity visually aggregates 1h's 60×1m buckets into 20×3m buckets
-// (preserving 100% accurate totals and exact 3-minute hover breakdowns) so the
-// 1h spline reads as smooth waves instead of 60 narrow 1-minute needles.
-export function rebinActivity(activity) {
-  const span = activity?.span || "1h";
-  const bucketMS = activity?.bucket_ms || 60e3;
-  const raw = activity?.buckets || [];
-  if (span !== "1h" || bucketMS !== 60e3 || raw.length < 3) {
-    return { span, bucket_ms: bucketMS, buckets: raw };
-  }
-  const group = 3;
-  const buckets = [];
-  for (let i = 0; i < raw.length; i += group) {
-    const slice = raw.slice(i, i + group);
-    const attempts = {};
-    const tokens_by_upstream = {};
-    const cost_by_upstream = {};
-    const events = {};
-    let rejected = 0;
-    let failed = 0;
-    for (const m of slice) {
-      addMap(attempts, m.attempts || m.by_upstream);
-      addMap(tokens_by_upstream, m.tokens_by_upstream);
-      addMap(cost_by_upstream, m.cost_by_upstream);
-      rejected += m.rejected || 0;
-      failed += m.failed || 0;
-      for (const [k] of EVENTS) {
-        const n = evOf(m, k);
-        if (n) events[k] = (events[k] || 0) + n;
-      }
-    }
-    buckets.push({
-      t: tsOf(slice[0]),
-      attempts,
-      tokens_by_upstream,
-      cost_by_upstream,
-      rejected,
-      failed,
-      events,
-    });
-  }
-  return { span, bucket_ms: bucketMS * group, buckets };
-}
-
 // buckets are oldest first. drawActivity returns { peak, unit, formattedPeak }.
 export function drawActivity(svg, strip, axisEl, activity, colors, metric = "req") {
-  const binned = rebinActivity(activity);
-  const span = binned.span;
-  const bucketMS = binned.bucket_ms;
-  const buckets = binned.buckets;
+  const span = activity?.span || "1h";
+  const bucketMS = activity?.bucket_ms || 180e3;
+  const buckets = activity?.buckets || [];
 
   const series = [...colors].map(([name, color]) => ({
     key: name,

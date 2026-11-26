@@ -5,7 +5,7 @@ const f2 = n => (Math.abs(n) < 1e-6 ? "0" : n.toFixed(2));
 // monotoneTangents computes Fritsch-Carlson monotone cubic Hermite slopes
 // for points (xs[i], ys[i]) with strictly increasing xs. Guaranteed never to
 // overshoot local extrema or dip below a flat zero baseline.
-export function monotoneTangents(xs, ys) {
+function monotoneTangents(xs, ys) {
   const n = xs.length;
   const m = new Array(n).fill(0);
   if (n < 2) return m;
@@ -55,20 +55,8 @@ export function monotoneTangents(xs, ys) {
   return m;
 }
 
-// evalHermite evaluates a single cubic Hermite interval at t in [0, 1].
-export function evalHermite(x0, y0, m0, x1, y1, m1, t) {
-  const dx = x1 - x0;
-  const t2 = t * t;
-  const t3 = t2 * t;
-  const h00 = 2 * t3 - 3 * t2 + 1;
-  const h10 = t3 - 2 * t2 + t;
-  const h01 = -2 * t3 + 3 * t2;
-  const h11 = t3 - t2;
-  return h00 * y0 + h10 * dx * m0 + h01 * y1 + h11 * dx * m1;
-}
-
 // monotoneSegments converts Hermite (xs, ys, tangents) into cubic Bezier segments.
-export function monotoneSegments(xs, ys, tangents) {
+function monotoneSegments(xs, ys, tangents) {
   const segs = [];
   for (let i = 0; i < xs.length - 1; i++) {
     const x0 = xs[i], x1 = xs[i + 1];
@@ -96,25 +84,11 @@ function segBackward(seg) {
   return `C${f2(seg.cx2)} ${f2(seg.cy2)},${f2(seg.cx1)} ${f2(seg.cy1)},${f2(seg.x0)} ${f2(seg.y0)}`;
 }
 
-// monotoneCurve builds an SVG path string from [{x, y}, ...] using
-// Fritsch-Carlson monotone cubic Hermite interpolation.
-export function monotoneCurve(pts) {
-  if (!pts?.length) return "";
-  if (pts.length === 1) return `M${f2(pts[0].x)} ${f2(pts[0].y)}`;
-  const xs = pts.map(p => p.x);
-  const ys = pts.map(p => p.y);
-  const tangents = monotoneTangents(xs, ys);
-  const segs = monotoneSegments(xs, ys, tangents);
-  let d = `M${f2(xs[0])} ${f2(ys[0])}`;
-  for (const seg of segs) d += segForward(seg);
-  return d;
-}
-
 // smoothSeries applies a gentle symmetric mass-preserving binomial filter
 // ([0.15, 0.70, 0.15] by default) using reflective endpoints. Preserves
 // non-negativity, total sum, constants, and exact linearity so stacked curves
 // remain strictly non-crossing.
-export function smoothSeries(vals, weights = [0.15, 0.70, 0.15]) {
+function smoothSeries(vals, weights = [0.15, 0.70, 0.15]) {
   const n = vals.length;
   const clean = Array.from({ length: n }, (_, i) => Math.max(0, Number(vals[i]) || 0));
   if (n < 3) return clean;
@@ -132,7 +106,7 @@ export function smoothSeries(vals, weights = [0.15, 0.70, 0.15]) {
 // and tangents cumulatively. By linearity of cubic Hermite interpolation,
 // C_k(t) - C_{k-1}(t) = s_k(t) >= 0 everywhere: stacked layers never dip below
 // zero and never cross each other.
-export function buildStackedCurves(xs, valueSeries) {
+function buildStackedCurves(xs, valueSeries) {
   const n = xs.length;
   const cumY = new Array(n).fill(0);
   const cumM = new Array(n).fill(0);
@@ -220,7 +194,7 @@ function bandPaths(xs, vals, loY, loM, hiY, hiM, baseline) {
   return { area, stroke };
 }
 
-function stackedLayerPaths(xs, layer, layerIdx, topLayer, loY, loM, hiY, hiM, baseline) {
+function stackedLayerPaths(xs, layer, layerIdx, topLayer, loY, loM, hiY, hiM) {
   const n = xs.length;
   if (n === 0) return { area: "", innerStroke: "", topStroke: "" };
   if (n === 1) {
@@ -251,7 +225,9 @@ function stackedLayerPaths(xs, layer, layerIdx, topLayer, loY, loM, hiY, hiM, ba
 // never clips against bounded containers or induces horizontal scrollbars.
 let tipEl = null;
 let tipOwner = null;
+let tipOnDismiss = null;
 let tipWired = false;
+const hoveredCtrls = new Set();
 
 function ensureTooltip() {
   if (tipEl) return tipEl;
@@ -259,7 +235,12 @@ function ensureTooltip() {
   document.body.append(tipEl);
   if (!tipWired) {
     tipWired = true;
-    const dismiss = () => hideTooltip();
+    const dismiss = () => {
+      for (const ctrl of [...hoveredCtrls]) ctrl.clearHover();
+      const cb = tipOnDismiss;
+      hideTooltip();
+      cb?.();
+    };
     window.addEventListener("scroll", dismiss, { passive: true, capture: true });
     window.addEventListener("blur", dismiss);
     window.addEventListener("resize", dismiss, { passive: true });
@@ -267,10 +248,11 @@ function ensureTooltip() {
   return tipEl;
 }
 
-export function showTooltip(clientX, clientY, content, { owner = null, offsetX = 14, offsetY = 12, preferAbove = false } = {}) {
+export function showTooltip(clientX, clientY, content, { owner = null, onDismiss = null, offsetX = 14, offsetY = 12, preferAbove = false } = {}) {
   if (typeof document === "undefined") return;
   const el = ensureTooltip();
   tipOwner = owner;
+  tipOnDismiss = onDismiss;
   fill(el, content);
   el.hidden = false;
   const pad = 8;
@@ -292,7 +274,10 @@ export function hideTooltip(owner = null) {
   if (!tipEl) return;
   if (owner && tipOwner && tipOwner !== owner) return;
   tipEl.hidden = true;
-  if (!owner || tipOwner === owner) tipOwner = null;
+  if (!owner || tipOwner === owner) {
+    tipOwner = null;
+    tipOnDismiss = null;
+  }
 }
 
 // Per-container hover state so 10s polls refresh data without duplicating
@@ -317,6 +302,7 @@ function ensureController(wrap, svg) {
       return;
     }
     c.hoverIdx = idx;
+    hoveredCtrls.add(c);
     const xPct = (st.xs[idx] / st.W) * 100;
     c.crosshair.hidden = false;
     c.crosshair.style.left = `${xPct.toFixed(3)}%`;
@@ -372,6 +358,7 @@ function ensureController(wrap, svg) {
   };
 
   const clearHover = () => {
+    hoveredCtrls.delete(c);
     if (c.hoverIdx !== -1) {
       c.hoverIdx = -1;
       c.state?.onHover?.(-1);
@@ -537,7 +524,7 @@ export function renderSplineChart(svg, opts) {
         const loM = layer.loM.map(toM);
         const hiY = layer.hiY.map(toY);
         const hiM = layer.hiM.map(toM);
-        const { area, innerStroke, topStroke } = stackedLayerPaths(xs, layer, idx, topLayer, loY, loM, hiY, hiM, baseline);
+        const { area, innerStroke, topStroke } = stackedLayerPaths(xs, layer, idx, topLayer, loY, loM, hiY, hiM);
         if (area) areaGroup.append(s("path", { d: area, fill: `url(#${gradId})` }));
         if (innerStroke) {
           innerStrokeGroup.append(s("path", {
@@ -630,9 +617,14 @@ export function renderSplineChart(svg, opts) {
     } else {
       fill(ctrl.yLabels, null);
     }
-    if (ctrl.hoverIdx >= 0 && ctrl.hoverIdx < n) {
-      ctrl.renderHover(ctrl.hoverIdx, ctrl.lastClientX, ctrl.lastClientY);
-    } else if (ctrl.hoverIdx >= n) {
+    if (ctrl.hoverIdx >= 0 && ctrl.hoverIdx < n && wrap.matches(":hover")) {
+      const r = svg.getBoundingClientRect();
+      if (r.width > 0 && r.height > 0 && r.bottom > 0 && r.top < window.innerHeight) {
+        ctrl.renderHover(ctrl.hoverIdx, ctrl.lastClientX, ctrl.lastClientY);
+      } else {
+        ctrl.clearHover();
+      }
+    } else if (ctrl.hoverIdx >= 0) {
       ctrl.clearHover();
     }
   }

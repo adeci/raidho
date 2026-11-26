@@ -1,5 +1,5 @@
 import { $, h, s, fill, glyph } from "./dom.js";
-import { int, tok, usd, money, pct, stamp } from "./fmt.js";
+import { int, tok, money, pct, stamp } from "./fmt.js";
 import { elOf } from "./tables.js";
 import { palette, elementShade, bucketLabel, axisTicks, formatMetric } from "./chart.js";
 import { renderSplineChart, showTooltip, hideTooltip } from "./spline.js";
@@ -133,12 +133,13 @@ export class UsagePanel {
     this.data = null;
 
     this.flameCache = null;
+    this.hasRenderedFlame = false;
     this.tableCache = null;
     this.legendCache = null;
 
     // Build stable chart scaffolding once so hover listeners persist across polls.
     this.legendEl = h("div.usage-legend", { "aria-label": "Plotted series" });
-    this.svgEl = s("svg", { id: "u-spline", viewBox: "0 0 600 204", preserveAspectRatio: "none", role: "img", "aria-label": "Usage trend over time" });
+    this.svgEl = s("svg", { viewBox: "0 0 600 204", preserveAspectRatio: "none", role: "img", "aria-label": "Usage trend over time" });
     this.plotEl = h("div.usage-plot", this.svgEl);
     this.axisEl = h("div.axis.usage-axis", { "aria-hidden": "true" });
     fill(this.chartEl, this.legendEl, this.plotEl, this.axisEl);
@@ -176,6 +177,7 @@ export class UsagePanel {
 
     document.addEventListener("keydown", e => {
       if (e.key !== "Escape" || (!this.focus && !this.zoom)) return;
+      if ($('[data-view="overview"]')?.hidden) return;
       if (e.target?.closest?.("input, textarea, select")) return;
       this.clearAll();
     });
@@ -316,7 +318,8 @@ export class UsagePanel {
   isItemFocused(item) {
     const f = this.focus;
     if (!f) return false;
-    if (this.by === "key") {
+    const by = this.data?.by || this.by;
+    if (by === "key") {
       return (f.kind === "item" && f.key === item.key) || (f.kind === "leaf" && f.parent === item.key);
     }
     return (f.kind === "item" && f.key === item.key) || (f.kind === "provider" && item.upstream === f.provider);
@@ -449,6 +452,7 @@ export class UsagePanel {
     if (!total) {
       this.groupRO?.disconnect();
       this.flameCache = null;
+      this.hasRenderedFlame = true;
       const msg = sorted.length > 0 && metric === "$"
         ? `No priced usage in the last ${span} — switch to tok or req.`
         : `No usage in the last ${span}.`;
@@ -464,7 +468,7 @@ export class UsagePanel {
       return { g, children };
     });
 
-    const sig = `${by}|${span}|${metric}|${groupData.map(({ g, children }) => `${g.label}:${children.map(c => c.label).join(",")}`).join(";")}`;
+    const sig = `${by}|${span}|${groupData.map(({ g, children }) => `${g.label}:${children.map(c => c.label).join(",")}`).join(";")}`;
 
     const showTip = (e, tip) => {
       if (!tip) return;
@@ -478,6 +482,8 @@ export class UsagePanel {
     };
     const clearTip = () => hideTooltip(this.flameEl);
 
+    const trackW = Math.max(320, (this.flameEl.clientWidth || 1000) - 4 - (activeZoom ? 0 : Math.max(0, groups.length - 1) * 2));
+    const wasRendered = this.hasRenderedFlame;
     const rebuilt = !this.flameCache || this.flameCache.sig !== sig;
     if (rebuilt) {
       this.groupRO?.disconnect();
@@ -549,18 +555,20 @@ export class UsagePanel {
         return groupEl;
       });
 
-      const track = h("div.flame-track", groupNodes);
-      fill(this.flameEl, track);
+      const track = h("div.flame-track", { class: wasRendered && !reducedMotion() ? "flame-swap" : null }, groupNodes);
       this.flameCache = { sig, track, recs, byEl };
-      if (this.groupRO) {
-        for (const rec of recs) this.groupRO.observe(rec.groupEl);
-      }
     }
 
     const { track, recs } = this.flameCache;
+    // Enable smooth flex-grow/gap/opacity transitions ONLY on in-place updates
+    // (zoom/unzoom and metric morph), never on initial mount or by/span swaps.
+    if (!rebuilt && !reducedMotion() && !track.classList.contains("flame-anim")) {
+      track.classList.remove("flame-swap");
+      track.classList.add("flame-anim");
+      void track.offsetWidth;
+    }
     track.classList.toggle("zoomed", !!activeZoom);
 
-    const trackW = Math.max(320, (this.flameEl.clientWidth || 1000) - 4 - (activeZoom ? 0 : Math.max(0, groups.length - 1) * 2));
     const providerColors = by === "model"
       ? palette(groups.map(g => ({ name: g.label, el: elOf(g.upstream || g.label) })))
       : null;
@@ -597,15 +605,16 @@ export class UsagePanel {
       // Normalized flex-grow keeps the sum of sibling flex-grow === 1.0 at
       // every intermediate frame of zoom-in and zoom-out transitions.
       rec.groupEl.style.flexGrow = isCollapsed ? "0" : isZoomedTarget ? "1" : String(gShare);
-      rec.groupEl.classList.toggle("is-zoom-target", isZoomedTarget);
       rec.groupEl.classList.toggle("is-collapsed", isCollapsed);
 
+      const gCost = money(g.cost_micros, g.unpriced);
       const gRows = [
-        ["cost", usd(g.cost_micros), "cost"],
+        ["cost", gCost, gCost === "—" ? "dim" : "cost"],
         ["tokens", tok(g.tokens)],
         ["requests", int(g.requests)],
         ["share", pct1(gShare)],
       ];
+      if (g.unpriced) gRows.push(["unpriced", int(g.unpriced), "warn"]);
       if (g.revoked_at) gRows.push(["status", `revoked ${stamp(g.revoked_at)}`, "dim"]);
       rec.tip = {
         title: g.label,
@@ -650,17 +659,20 @@ export class UsagePanel {
           ? (!!f && !cParentOnly && !cDirect)
           : (!!f && !cFocused);
 
+        const cCost = money(c.cost_micros, c.unpriced);
+        const cRows = [
+          ["cost", cCost, cCost === "—" ? "dim" : "cost"],
+          ["tokens", tok(c.tokens)],
+          ["requests", int(c.requests)],
+          ["of total", pct1(cShareTotal)],
+          [`of ${g.label}`, pct1(cShareParent)],
+        ];
+        if (c.unpriced) cRows.push(["unpriced", int(c.unpriced), "warn"]);
         cRec.shareTotal = cShareTotal;
         cRec.shareParent = cShareParent;
         cRec.tip = {
           title: `${g.label} › ${c.label}`,
-          rows: [
-            ["cost", usd(c.cost_micros), "cost"],
-            ["tokens", tok(c.tokens)],
-            ["requests", int(c.requests)],
-            ["of total", pct1(cShareTotal)],
-            [`of ${g.label}`, pct1(cShareParent)],
-          ],
+          rows: cRows,
           hint: cDirect ? "click to clear model focus" : "click to focus model",
         };
 
@@ -675,9 +687,17 @@ export class UsagePanel {
         else btn.removeAttribute("tabindex");
       });
 
-      const curPx = rec.groupEl.getBoundingClientRect().width;
+      const curPx = rebuilt ? 0 : rec.groupEl.getBoundingClientRect().width;
       this.syncGroupLabels(rec, instant || curPx <= 0 ? targetGroupPx : curPx);
     });
+
+    if (rebuilt) {
+      fill(this.flameEl, track);
+      if (this.groupRO) {
+        for (const rec of recs) this.groupRO.observe(rec.groupEl);
+      }
+    }
+    this.hasRenderedFlame = true;
   }
 
   renderTable(sorted, itemColors) {
@@ -694,6 +714,7 @@ export class UsagePanel {
         const dimmed = !!this.focus && !focused;
         tr.classList.toggle("is-focus", focused);
         tr.classList.toggle("is-dim", dimmed);
+        tr.setAttribute("aria-pressed", String(focused));
       }
       return;
     }
@@ -756,7 +777,18 @@ export class UsagePanel {
 
         const tr = h("tr", {
           class: rowCls,
+          role: "button",
+          tabindex: "0",
+          "aria-pressed": String(focused),
+          "aria-label": `${it.key}: toggle focus`,
           onclick: () => this.toggleItem(it),
+          onkeydown: e => {
+            if (e.target !== e.currentTarget) return;
+            if (e.key === "Enter" || e.key === " ") {
+              e.preventDefault();
+              this.toggleItem(it);
+            }
+          },
         },
           nameCell,
           h("td.n.u-col-req", { class: reqBar.class || null, style: reqBar.style || null }, int(it.requests)),

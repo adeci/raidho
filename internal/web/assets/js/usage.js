@@ -4,6 +4,7 @@ import { stamp } from "./fmt.js";
 import { usageTable, requestsTable } from "./tables.js";
 import { Combo } from "./pop.js";
 import { rangePicker } from "./range.js";
+import { Heatmap, dayRange, selectedDayFromRange } from "./heatmap.js";
 
 const GROUPS = ["key", "model", "account", "day"];
 const PAGE = 50;
@@ -44,6 +45,7 @@ class Pager {
     this.search = search;
     this.stack = [];
     this.before = 0;
+    this.pending = null;
     this.hash = "";
     this.ctrl = null;
     this.gen = 0;
@@ -52,13 +54,16 @@ class Pager {
   async page(nextBefore, nextStack) {
     this.ctrl?.abort();
     const ac = (this.ctrl = new AbortController());
+    const pending = (this.pending = { before: nextBefore, stack: nextStack });
     try {
-      await this.load(ac.signal, { before: nextBefore, stack: nextStack });
+      await this.load(ac.signal, pending);
       $("#error")?.remove();
     } catch (e) {
       if (e?.name === "AbortError") return;
       const el = $("#error") || $("main").insertAdjacentElement("afterbegin", h("p.error", { id: "error", role: "alert" }));
       fill(el, `Could not load ${this.view}: ${e.message}`);
+    } finally {
+      if (this.pending === pending && !ac.signal.aborted) this.pending = null;
     }
   }
 
@@ -67,14 +72,27 @@ class Pager {
       this.hash = location.hash;
       this.stack = [];
       this.before = 0;
+      this.pending = null;
+    }
+    if (!target && this.ctrl) {
+      this.ctrl.abort();
+      this.ctrl = null;
     }
     const id = ++this.gen;
-    const before = target ? target.before : this.before;
-    const stack = target ? target.stack : this.stack;
-    const res = await get("/api/requests" + query({ ...filterQuery(this.view), limit: PAGE, before: before || "" }), { signal });
+    const use = target || this.pending || { before: this.before, stack: this.stack };
+    const before = use.before;
+    const stack = use.stack;
+    let res;
+    try {
+      res = await get("/api/requests" + query({ ...filterQuery(this.view), limit: PAGE, before: before || "" }), { signal });
+    } catch (e) {
+      if (e?.name !== "AbortError" && id === this.gen) this.pending = null;
+      throw e;
+    }
     if (signal?.aborted || id !== this.gen) return;
     this.before = before;
     this.stack = stack;
+    this.pending = null;
     fill(this.target, requestsTable(res.attempts));
     this.search.apply();
     const older = res.next_before;
@@ -118,21 +136,46 @@ class Filtered {
 export class UsageView extends Filtered {
   constructor(search, refresh) {
     super("usage", "u", search, refresh);
+    this.prevRange = null;
+    this.heatmap = new Heatmap(dayStr => this.pickDay(dayStr));
+  }
+
+  pickDay(dayStr) {
+    const cur = range("usage");
+    const curDay = selectedDayFromRange(cur, this.heatmap.tz);
+    if (curDay === dayStr) {
+      const restore = this.prevRange || { since: defaultSince("usage"), from: "", to: "" };
+      this.prevRange = null;
+      setParams("usage", restore);
+      return;
+    }
+    if (!curDay) {
+      this.prevRange = { since: cur.since || "", from: cur.from || "", to: cur.to || "" };
+    }
+    const { from, to } = dayRange(dayStr, this.heatmap.tz);
+    setParams("usage", { since: "", from, to });
   }
 
   async load(lists, signal) {
-    const by = params().get("by") || "key";
+    const p = params();
+    const by = p.get("by") || "key";
     this.filters(lists, by);
+    const hmPromise = this.heatmap.load(
+      { key: p.get("key"), model: p.get("model"), account: p.get("account") },
+      range("usage"),
+      signal,
+    );
     const u = await get("/api/usage" + query({ ...filterQuery("usage"), by }), { signal });
     if (signal?.aborted) return;
     fill($("#u-title"), `Usage by ${by}`, h("small", `${stamp(u.since)} to ${stamp(u.until)}`));
     fill($("#u-groups"), usageTable(u.groups, u.total, by, by === "day" ? null : g => {
-      const p = params();
-      p.set(by, g.label);
-      p.set("by", GROUPS.find(x => x !== by && !p.get(x)) || "day");
-      location.hash = `#usage?${p}`;
+      const np = params();
+      np.set(by, g.label);
+      np.set("by", GROUPS.find(x => x !== by && !np.get(x)) || "day");
+      location.hash = `#usage?${np}`;
     }));
     await this.pager.load(signal);
+    await hmPromise;
   }
 }
 

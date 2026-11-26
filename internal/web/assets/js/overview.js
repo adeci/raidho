@@ -2,7 +2,7 @@ import { $, h, fill, element } from "./dom.js";
 import { int, tok, money, pct, hm, now } from "./fmt.js";
 import { accountsTable, prompt, elOf } from "./tables.js";
 import { palette, drawActivity, legend } from "./chart.js";
-import { drawClock } from "./clock.js";
+import { drawClock, setPoolLive } from "./clock.js";
 import { Providers } from "./providers.js";
 import { UsagePanel } from "./usage-panel.js";
 
@@ -90,12 +90,17 @@ function ease(el, to, format) {
 }
 
 let lastPeak = null;
+let lastActive = new Map();
 
-export function setInFlight(n) {
+export function setInFlight(n, active) {
   fill($("#f-inflight"), int(n));
   if (lastPeak && n > lastPeak.peak) {
     lastPeak = { peak: n, at: now() };
     fill($("#c-inflight"), "in flight", sub("peak ", h("b", int(lastPeak.peak)), ` at ${hm(lastPeak.at)}`));
+  }
+  if (active instanceof Map) {
+    lastActive = active;
+    setPoolLive($("#clock"), lastActive);
   }
 }
 
@@ -103,7 +108,7 @@ function upstreams(accounts, o, buckets) {
   const seen = new Map();
   for (const a of accounts) if (!seen.has(a.upstream)) seen.set(a.upstream, element(a.kind, a.auth));
   for (const b of [...buckets, ...(o.quarters || [])]) {
-    for (const map of [b.attempts, b.by_upstream, b.tokens_by_upstream, b.cost_by_upstream]) {
+    for (const map of [b.attempts, b.tokens_by_upstream, b.cost_by_upstream]) {
       for (const name of Object.keys(map || {})) if (!seen.has(name)) seen.set(name, elOf(name));
     }
   }
@@ -125,12 +130,17 @@ function headline(o) {
 export function renderOverview(o, accounts) {
   lastPeak = { peak: o.peak_in_flight, at: o.peak_at };
   headline(o);
-  const activity = o.activity?.buckets ? o.activity : { span: "1h", bucket_ms: 60e3, buckets: o.minutes || [] };
+  const activity = o.activity || { span: curSpan, bucket_ms: 180e3, buckets: [] };
   const ups = upstreams(accounts, o, activity.buckets);
   const colors = palette(ups);
   lastActivity = { activity, ups, colors };
   redrawActivity();
-  drawClock($("#clock"), { quarters: o.quarters || [], colors, accounts: accounts.filter(a => a.kind !== "static") });
+  drawClock($("#clock"), {
+    quarters: o.quarters || [],
+    colors,
+    accounts: accounts.filter(a => a.kind !== "static"),
+    active: lastActive,
+  });
   fill($("#o-accounts"), accountsTable(accounts));
 }
 
