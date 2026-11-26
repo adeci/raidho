@@ -742,10 +742,10 @@ export class UsagePanel {
             it.revoked_at ? h("span.tag.revoked", "revoked") : null,
             h("a.u-drill", {
               href: drillHref,
-              title: `Inspect ${it.key} in Usage`,
-              "aria-label": `Inspect ${it.key} in Usage`,
+              title: `Inspect ${it.key} history in Usage`,
+              "aria-label": `Inspect ${it.key} history in Usage`,
               onclick: e => e.stopPropagation(),
-            }, "↗")));
+            }, "history ↗")));
 
         const costText = !it.attempts && !it.requests ? "—" : money(it.cost_micros, it.unpriced);
         const costBar = barAttrs(it.cost_micros, color, metric === "$");
