@@ -893,4 +893,97 @@ func TestUnaryTimeout(t *testing.T) {
 			t.Fatalf("code %d, stderr %q", res.code, res.errOut)
 		}
 	})
+
+	for _, tc := range []struct {
+		name     string
+		route    string
+		resp     any
+		stdin    string
+		args     []string
+		wantCode int
+	}{
+		{
+			name:     "models refresh ignores unaryTimeout",
+			route:    "POST /api/admin/models/refresh",
+			resp:     web.RefreshModelsResponse{Now: now, Catalog: []catalog.Status{{Upstream: "claude", Models: 4, RefreshedAt: now}}},
+			args:     []string{"models", "refresh"},
+			wantCode: exitOK,
+		},
+		{
+			name:     "prices refresh ignores unaryTimeout",
+			route:    "POST /api/admin/prices/refresh",
+			resp:     web.RefreshPricesResponse{Now: now, Status: prices.Status{FetchedAt: now, Models: 7}, Repriced: 2},
+			args:     []string{"prices", "refresh"},
+			wantCode: exitOK,
+		},
+		{
+			name:     "upstreams add ignores unaryTimeout",
+			route:    "POST /api/admin/upstreams",
+			resp:     web.UpstreamResponse{Upstream: web.Upstream{Name: "slow"}, Models: 1},
+			args:     []string{"upstreams", "add", "slow", "--base-url", "http://slow.test", "--auth", "none"},
+			wantCode: exitOK,
+		},
+		{
+			name:     "upstreams edit ignores unaryTimeout",
+			route:    "PUT /api/admin/upstreams/groq",
+			resp:     web.UpstreamResponse{Upstream: web.Upstream{Name: "groq"}, Models: 12},
+			args:     []string{"upstreams", "edit", "groq", "--formats", "chat,responses"},
+			wantCode: exitOK,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv, _ := newFake(t, map[string]http.HandlerFunc{
+				tc.route: func(w http.ResponseWriter, r *http.Request) {
+					time.Sleep(120 * time.Millisecond)
+					json.NewEncoder(w).Encode(tc.resp)
+				},
+			})
+			res := runCLI(context.Background(), srv.URL, "tok", tc.stdin, tc.args...)
+			if res.code != tc.wantCode {
+				t.Fatalf("code %d (want %d), out %q, stderr %q", res.code, tc.wantCode, res.out, res.errOut)
+			}
+		})
+	}
+}
+
+func TestQuotaText(t *testing.T) {
+	cases := []struct {
+		name string
+		q    *upstream.Quota
+		want string
+	}{
+		{name: "nil", q: nil, want: "-"},
+		{name: "empty", q: &upstream.Quota{}, want: "-"},
+		{
+			name: "active windows",
+			q: &upstream.Quota{Windows: []upstream.Window{
+				{Name: "5h", Used: 0.38, ResetsAt: now.Add(2*time.Hour + 5*time.Minute)},
+				{Name: "7d", Used: 0.65, ResetsAt: now.Add(61 * time.Hour)},
+			}},
+			want: "5h 62% (2h 05m), 7d 35% (2d 13h)",
+		},
+		{
+			name: "past reset reads 100% reset even if rejected",
+			q: &upstream.Quota{Windows: []upstream.Window{
+				{Name: "5h", Used: 1.0, Status: "rejected", ResetsAt: now.Add(-time.Minute)},
+				{Name: "7d", Used: 0.8, ResetsAt: now},
+			}},
+			want: "5h 100% (reset), 7d 100% (reset)",
+		},
+		{
+			name: "rejected below 100% reads 0% rejected",
+			q: &upstream.Quota{Windows: []upstream.Window{
+				{Name: "5h", Used: 0.8, Status: "rejected", ResetsAt: now.Add(time.Hour)},
+				{Name: "on_demand", Used: 0.5, Status: "REJECTED"},
+			}},
+			want: "5h 0% (rejected, 1h 00m), on_demand 0% (rejected)",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := quotaText(tc.q, now); got != tc.want {
+				t.Errorf("quotaText = %q, want %q", got, tc.want)
+			}
+		})
+	}
 }

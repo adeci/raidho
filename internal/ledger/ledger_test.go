@@ -114,21 +114,27 @@ func TestOverview(t *testing.T) {
 		t.Errorf("last 60 s = %+v", o.Last60s)
 	}
 
-	if len(o.Minutes) != 60 || !o.Minutes[0].T.Equal(time.Date(2026, 11, 22, 9, 31, 0, 0, time.UTC)) {
-		t.Fatalf("minutes start at %v", o.Minutes[0].T)
+	if o.Activity.Span != "1h" || o.Activity.BucketMS != 180_000 || len(o.Activity.Buckets) != 20 {
+		t.Fatalf("activity = %+v", o.Activity)
 	}
-	checkMinute := func(i int, attempts map[string]int64, failed int64, ev Events) {
+	if !o.Activity.Buckets[0].T.Equal(time.Date(2026, 11, 22, 9, 33, 0, 0, time.UTC)) {
+		t.Fatalf("1h buckets start at %v, want 09:33:00", o.Activity.Buckets[0].T)
+	}
+	if !o.Activity.Buckets[19].T.Equal(time.Date(2026, 11, 22, 10, 30, 0, 0, time.UTC)) {
+		t.Fatalf("1h last bucket starts at %v, want 10:30:00", o.Activity.Buckets[19].T)
+	}
+	checkBucket := func(i int, attempts map[string]int64, failed int64, ev Events) {
 		t.Helper()
-		m := o.Minutes[i]
+		m := o.Activity.Buckets[i]
 		if !mapsEqual(m.Attempts, attempts) || m.Failed != failed || m.Events != ev {
-			t.Errorf("minute %d = %+v", i, m)
+			t.Errorf("bucket %d (%v) = %+v", i, m.T, m)
 		}
 	}
-	checkMinute(59, map[string]int64{"claude": 1}, 0, Events{})
-	checkMinute(54, map[string]int64{"claude": 2}, 1, Events{Quota: 1})
-	checkMinute(56, map[string]int64{"claude": 1}, 1, Events{Policy: 1})
-	checkMinute(9, map[string]int64{"codex": 1}, 1, Events{Overloaded: 1})
-	checkMinute(30, map[string]int64{}, 0, Events{})
+	checkBucket(19, map[string]int64{"claude": 1}, 0, Events{})
+	checkBucket(18, map[string]int64{"claude": 1}, 1, Events{Policy: 1})
+	checkBucket(17, map[string]int64{"claude": 2}, 1, Events{Quota: 1})
+	checkBucket(2, map[string]int64{"codex": 1}, 1, Events{Overloaded: 1})
+	checkBucket(10, map[string]int64{}, 0, Events{})
 
 	if len(o.Quarters) != 48 || !o.Quarters[47].T.Equal(time.Date(2026, 11, 22, 10, 30, 0, 0, time.UTC)) {
 		t.Fatalf("last quarter starts at %v", o.Quarters[47].T)
@@ -141,12 +147,6 @@ func TestOverview(t *testing.T) {
 	}
 	if q := o.Quarters[43]; q.Attempts["codex"] != 1 {
 		t.Errorf("quarter 43 = %+v", q)
-	}
-	if o.Activity.Span != "1h" || o.Activity.BucketMS != 60_000 || len(o.Activity.Buckets) != 60 {
-		t.Fatalf("activity = %+v", o.Activity)
-	}
-	if &o.Minutes[0] != &o.Activity.Buckets[0] {
-		t.Error("1h Overview.Minutes should alias Activity.Buckets")
 	}
 }
 
@@ -176,11 +176,8 @@ func TestOverviewSpans(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if o.Activity.Span != "1h" || o.Activity.BucketMS != 60_000 || len(o.Activity.Buckets) != 60 {
+		if o.Activity.Span != "1h" || o.Activity.BucketMS != 180_000 || len(o.Activity.Buckets) != 20 {
 			t.Fatalf("activity = %+v", o.Activity)
-		}
-		if len(o.Minutes) != 60 || &o.Minutes[0] != &o.Activity.Buckets[0] {
-			t.Fatalf("minutes did not alias activity buckets")
 		}
 	})
 
@@ -188,9 +185,6 @@ func TestOverviewSpans(t *testing.T) {
 		o, err := f.ledger.OverviewSpan(ctx, "6h")
 		if err != nil {
 			t.Fatal(err)
-		}
-		if o.Minutes != nil {
-			t.Errorf("6h minutes = %v, want nil", o.Minutes)
 		}
 		if o.Activity.Span != "6h" || o.Activity.BucketMS != 600_000 || len(o.Activity.Buckets) != 36 {
 			t.Fatalf("activity meta = span:%q ms:%d len:%d", o.Activity.Span, o.Activity.BucketMS, len(o.Activity.Buckets))
@@ -212,9 +206,6 @@ func TestOverviewSpans(t *testing.T) {
 		o, err := f.ledger.OverviewSpan(ctx, "24h")
 		if err != nil {
 			t.Fatal(err)
-		}
-		if o.Minutes != nil {
-			t.Errorf("24h minutes = %v, want nil", o.Minutes)
 		}
 		if o.Activity.Span != "24h" || o.Activity.BucketMS != 1_800_000 || len(o.Activity.Buckets) != 48 {
 			t.Fatalf("activity meta = span:%q ms:%d len:%d", o.Activity.Span, o.Activity.BucketMS, len(o.Activity.Buckets))
@@ -247,9 +238,6 @@ func TestOverviewSpans(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if o.Minutes != nil {
-			t.Errorf("7d minutes = %v, want nil", o.Minutes)
-		}
 		if o.Activity.Span != "7d" || o.Activity.BucketMS != 10_800_000 || len(o.Activity.Buckets) != 56 {
 			t.Fatalf("activity meta = span:%q ms:%d len:%d", o.Activity.Span, o.Activity.BucketMS, len(o.Activity.Buckets))
 		}
@@ -269,9 +257,6 @@ func TestOverviewSpans(t *testing.T) {
 		o, err := f.ledger.OverviewSpan(ctx, "30d")
 		if err != nil {
 			t.Fatal(err)
-		}
-		if o.Minutes != nil {
-			t.Errorf("30d minutes = %v, want nil", o.Minutes)
 		}
 		if o.Activity.Span != "30d" || o.Activity.BucketMS != 86_400_000 || len(o.Activity.Buckets) != 30 {
 			t.Fatalf("activity meta = span:%q ms:%d len:%d", o.Activity.Span, o.Activity.BucketMS, len(o.Activity.Buckets))
@@ -320,13 +305,12 @@ func TestOverviewEmpty(t *testing.T) {
 		span     string
 		count    int
 		bucketMS int64
-		hasMin   bool
 	}{
-		{"1h", 60, 60_000, true},
-		{"6h", 36, 600_000, false},
-		{"24h", 48, 1_800_000, false},
-		{"7d", 56, 10_800_000, false},
-		{"30d", 30, 86_400_000, false},
+		{"1h", 20, 180_000},
+		{"6h", 36, 600_000},
+		{"24h", 48, 1_800_000},
+		{"7d", 56, 10_800_000},
+		{"30d", 30, 86_400_000},
 	} {
 		o, err := led.OverviewSpan(ctx, tc.span)
 		if err != nil {
@@ -334,12 +318,6 @@ func TestOverviewEmpty(t *testing.T) {
 		}
 		if o.Activity.Span != tc.span || o.Activity.BucketMS != tc.bucketMS || len(o.Activity.Buckets) != tc.count {
 			t.Errorf("span %s: got meta (%q, %d, %d)", tc.span, o.Activity.Span, o.Activity.BucketMS, len(o.Activity.Buckets))
-		}
-		if tc.hasMin && (len(o.Minutes) != tc.count || &o.Minutes[0] != &o.Activity.Buckets[0]) {
-			t.Errorf("span %s: expected Minutes alias", tc.span)
-		}
-		if !tc.hasMin && o.Minutes != nil {
-			t.Errorf("span %s: expected nil Minutes, got %d", tc.span, len(o.Minutes))
 		}
 		for i, b := range o.Activity.Buckets {
 			if b.Attempts == nil || len(b.Attempts) != 0 || b.TokensByUpstream != nil || b.CostByUpstream != nil || b.Rejected != 0 || b.Failed != 0 || b.Events != (Events{}) {
@@ -789,24 +767,25 @@ func TestOverviewTokensAndCostByUpstream(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 1h fixed buckets: minute 59 has req1 (1350 tok, 5000 cost) + req-long (150 tok, 2500 cost) = 1500 tok, 7500 cost.
-	// minute 54 has req2 (15 tok, unpriced -> cost omitted).
-	// minute 9 has req5 (codex 529 -> 0 tok, 0 cost -> both omitted).
+	// 1h fixed 3m buckets: bucket 19 has req1 (1350 tok, 5000 cost) + req-long (150 tok, 2500 cost) = 1500 tok, 7500 cost.
+	// bucket 17 has req2 (15 tok, unpriced -> cost omitted).
+	// bucket 2 has req5 (codex 529 -> 0 tok, 0 cost -> both omitted).
 	o1h, err := f.ledger.OverviewSpan(ctx, "1h")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !mapsEqual(o1h.Minutes[59].TokensByUpstream, map[string]int64{"claude": 1500}) ||
-		!mapsEqual(o1h.Minutes[59].CostByUpstream, map[string]int64{"claude": 7500}) {
-		t.Errorf("1h min 59 = tok:%v cost:%v", o1h.Minutes[59].TokensByUpstream, o1h.Minutes[59].CostByUpstream)
+	b1h := o1h.Activity.Buckets
+	if !mapsEqual(b1h[19].TokensByUpstream, map[string]int64{"claude": 1500}) ||
+		!mapsEqual(b1h[19].CostByUpstream, map[string]int64{"claude": 7500}) {
+		t.Errorf("1h bucket 19 = tok:%v cost:%v", b1h[19].TokensByUpstream, b1h[19].CostByUpstream)
 	}
-	if !mapsEqual(o1h.Minutes[54].TokensByUpstream, map[string]int64{"claude": 15}) || o1h.Minutes[54].CostByUpstream != nil {
-		t.Errorf("1h min 54 = tok:%v cost:%v", o1h.Minutes[54].TokensByUpstream, o1h.Minutes[54].CostByUpstream)
+	if !mapsEqual(b1h[17].TokensByUpstream, map[string]int64{"claude": 15}) || b1h[17].CostByUpstream != nil {
+		t.Errorf("1h bucket 17 = tok:%v cost:%v", b1h[17].TokensByUpstream, b1h[17].CostByUpstream)
 	}
-	if o1h.Minutes[9].TokensByUpstream != nil || o1h.Minutes[9].CostByUpstream != nil {
-		t.Errorf("1h min 9 (failed 0-token attempt) should omit tok/cost: %+v", o1h.Minutes[9])
+	if b1h[2].TokensByUpstream != nil || b1h[2].CostByUpstream != nil {
+		t.Errorf("1h bucket 2 (failed 0-token attempt) should omit tok/cost: %+v", b1h[2])
 	}
-	rawEmpty, err := json.Marshal(o1h.Minutes[30])
+	rawEmpty, err := json.Marshal(b1h[10])
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -917,11 +896,12 @@ func TestUsageSeries(t *testing.T) {
 		}
 
 		// Flame for by=key: Tier 1 = keys, Tier 2 = models with Upstream populated, sorted by cost/tok/req/label.
-		if len(us.Flame) != 2 || us.Flame[0].Label != "laptop" || us.Flame[1].Label != "agent" {
+		if len(us.Flame) != 2 || us.Flame[0].Label != "laptop" || us.Flame[0].Unpriced != 1 ||
+			us.Flame[1].Label != "agent" || us.Flame[1].Unpriced != 0 {
 			t.Fatalf("flame = %+v", us.Flame)
 		}
 		if len(us.Flame[0].Children) != 1 || us.Flame[0].Children[0] != (FlameLeaf{
-			Label: "claude-opus-5-5", Upstream: "claude", Requests: 3, Tokens: 1365, CostMicros: 5000,
+			Label: "claude-opus-5-5", Upstream: "claude", Requests: 3, Tokens: 1365, CostMicros: 5000, Unpriced: 1,
 		}) {
 			t.Errorf("laptop flame children = %+v", us.Flame[0].Children)
 		}
@@ -973,9 +953,10 @@ func TestUsageSeries(t *testing.T) {
 		if len(byModel.Flame) != 2 ||
 			byModel.Flame[0].Label != "claude" || byModel.Flame[0].Upstream != "claude" ||
 			byModel.Flame[0].Requests != 4 || byModel.Flame[0].Tokens != 1690 || byModel.Flame[0].CostMicros != 6200 ||
-			len(byModel.Flame[0].Children) != 2 ||
+			byModel.Flame[0].Unpriced != 1 || len(byModel.Flame[0].Children) != 2 ||
+			byModel.Flame[0].Children[0].Unpriced != 1 || byModel.Flame[0].Children[1].Unpriced != 0 ||
 			byModel.Flame[1].Label != "codex" || byModel.Flame[1].Upstream != "codex" ||
-			byModel.Flame[1].Requests != 1 || len(byModel.Flame[1].Children) != 1 {
+			byModel.Flame[1].Requests != 1 || byModel.Flame[1].Unpriced != 0 || len(byModel.Flame[1].Children) != 1 {
 			t.Errorf("24h byModel flame = %+v", byModel.Flame)
 		}
 	})
@@ -1220,6 +1201,145 @@ func TestUsageSeriesDisambiguatedRevokedKeys(t *testing.T) {
 			t.Errorf("flame %d = %+v, want %+v", i, fl, w)
 		}
 	}
+}
+
+func TestHeatmap(t *testing.T) {
+	ctx := context.Background()
+	f := newFixture(t)
+	// Row 400 days old: outside default 365d, inside 730d.
+	if err := f.ledger.Insert(ctx, Row{
+		RequestID: "ancient", TS: now.AddDate(0, 0, -400), KeyID: f.laptop,
+		Route: upstream.RouteChat, Upstream: "local", Model: "local/qwen3",
+		Status: 200, Outcome: usage.Completed, Tokens: tokens(200, 0, 0, 50), CostMicros: new(int64(9000)),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("default_365d", func(t *testing.T) {
+		hm, err := f.ledger.Heatmap(ctx, 0, Filter{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if hm.Days != 365 || !hm.Now.Equal(now) {
+			t.Fatalf("meta = days:%d now:%v", hm.Days, hm.Now)
+		}
+		// Fixture has 3 active days within 365d:
+		// 2026-10-31: old (1 req, 14 tok, 0 cost)
+		// 2026-11-21: req4 (1 req, 1100 tok, 0 cost)
+		// 2026-11-22: req1, req2, req5, req6 (4 req — req3 is router rejection upstream=="" and excluded!),
+		//             1365 tok, 5000 cost, 1 unpriced.
+		want := []HeatmapDay{
+			{Day: "2026-10-31", Requests: 1, Tokens: 14, CostMicros: 0},
+			{Day: "2026-11-21", Requests: 1, Tokens: 1100, CostMicros: 0},
+			{Day: "2026-11-22", Requests: 4, Tokens: 1365, CostMicros: 5000, Unpriced: 1},
+		}
+		if !slices.Equal(hm.Cells, want) || hm.MaxCost != 5000 || hm.MaxTokens != 1365 {
+			t.Errorf("heatmap = maxCost:%d maxTok:%d cells:%+v\nwant %+v", hm.MaxCost, hm.MaxTokens, hm.Cells, want)
+		}
+	})
+
+	t.Run("clamping", func(t *testing.T) {
+		hmShort, err := f.ledger.Heatmap(ctx, 3, Filter{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if hmShort.Days != 7 || len(hmShort.Cells) != 2 {
+			t.Errorf("days=3 clamped = days:%d cells:%+v", hmShort.Days, hmShort.Cells)
+		}
+		hmLong, err := f.ledger.Heatmap(ctx, 999, Filter{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if hmLong.Days != 730 || len(hmLong.Cells) != 4 || hmLong.MaxCost != 9000 {
+			t.Errorf("days=999 clamped = days:%d maxCost:%d cells:%+v", hmLong.Days, hmLong.MaxCost, hmLong.Cells)
+		}
+	})
+
+	t.Run("filters", func(t *testing.T) {
+		byKey, err := f.ledger.Heatmap(ctx, 365, Filter{Key: "agent"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		// agent has req4 (2026-11-21, 1100 tok) and req5 (2026-11-22, 0 tok); req3 excluded.
+		wantAgent := []HeatmapDay{
+			{Day: "2026-11-21", Requests: 1, Tokens: 1100, CostMicros: 0},
+			{Day: "2026-11-22", Requests: 1, Tokens: 0, CostMicros: 0},
+		}
+		if !slices.Equal(byKey.Cells, wantAgent) || byKey.MaxTokens != 1100 || byKey.MaxCost != 0 {
+			t.Errorf("byKey = %+v", byKey)
+		}
+		byModel, err := f.ledger.Heatmap(ctx, 365, Filter{Model: "local/qwen3"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(byModel.Cells) != 2 || byModel.Cells[0].Day != "2026-10-31" || byModel.Cells[1].Day != "2026-11-21" {
+			t.Errorf("byModel = %+v", byModel.Cells)
+		}
+		byAcct, err := f.ledger.Heatmap(ctx, 365, Filter{Account: "max-1"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(byAcct.Cells) != 1 || byAcct.Cells[0] != (HeatmapDay{Day: "2026-11-22", Requests: 3, Tokens: 1365, CostMicros: 5000, Unpriced: 1}) {
+			t.Errorf("byAcct = %+v", byAcct.Cells)
+		}
+		byStatic, err := f.ledger.Heatmap(ctx, 365, Filter{Account: "local"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(byStatic.Cells) != 2 {
+			t.Errorf("byStatic = %+v", byStatic.Cells)
+		}
+		none, err := f.ledger.Heatmap(ctx, 365, Filter{Model: "no-such-model"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, _ := json.Marshal(none)
+		if none.Cells == nil || len(none.Cells) != 0 || !strings.Contains(string(raw), `"cells":[]`) {
+			t.Errorf("empty heatmap = %s", raw)
+		}
+	})
+
+	t.Run("dst_and_disambiguated_key", func(t *testing.T) {
+		loc, err := time.LoadLocation("America/New_York")
+		if err != nil {
+			t.Skip("America/New_York tzdata unavailable:", err)
+		}
+		st, err := store.Open(ctx, filepath.Join(t.TempDir(), "router.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { st.Close() })
+		clockNow := time.Date(2026, 11, 22, 12, 0, 0, 0, loc)
+		led := New(st.DB(), func() time.Time { return clockNow })
+		k1, _ := st.InsertKey(ctx, store.Key{Name: "dup", Hash: []byte("h1"), CreatedAt: clockNow.Add(-time.Hour), Cap: 4, Allow: []string{"*"}})
+		_ = st.RevokeKey(ctx, "dup", clockNow.Add(-30*time.Minute))
+		k2, _ := st.InsertKey(ctx, store.Key{Name: "dup", Hash: []byte("h2"), CreatedAt: clockNow.Add(-15 * time.Minute), Cap: 4, Allow: []string{"*"}})
+		for _, r := range []Row{
+			{RequestID: "d1", TS: time.Date(2026, 11, 1, 0, 30, 0, 0, loc), KeyID: k1, Route: upstream.RouteChat, Upstream: "local", Model: "local/m", Status: 200, Outcome: usage.Completed, Tokens: tokens(10, 0, 0, 5), CostMicros: new(int64(100))},
+			{RequestID: "d2", TS: time.Date(2026, 11, 1, 23, 30, 0, 0, loc), KeyID: k1, Route: upstream.RouteChat, Upstream: "local", Model: "local/m", Status: 200, Outcome: usage.Completed, Tokens: tokens(20, 0, 0, 5), CostMicros: new(int64(200))},
+			{RequestID: "d3", TS: time.Date(2026, 11, 2, 0, 30, 0, 0, loc), KeyID: k2, Route: upstream.RouteChat, Upstream: "local", Model: "local/m", Status: 200, Outcome: usage.Completed, Tokens: tokens(30, 0, 0, 5), CostMicros: new(int64(300))},
+		} {
+			if err := led.Insert(ctx, r); err != nil {
+				t.Fatal(err)
+			}
+		}
+		hmOld, err := led.Heatmap(ctx, 30, Filter{Key: "dup (#1)"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		wantOld := []HeatmapDay{{Day: "2026-11-01", Requests: 2, Tokens: 40, CostMicros: 300}}
+		if !slices.Equal(hmOld.Cells, wantOld) {
+			t.Errorf("disambiguated key heatmap = %+v, want %+v", hmOld.Cells, wantOld)
+		}
+		hmNew, err := led.Heatmap(ctx, 30, Filter{Key: "dup"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		wantNew := []HeatmapDay{{Day: "2026-11-02", Requests: 1, Tokens: 35, CostMicros: 300}}
+		if !slices.Equal(hmNew.Cells, wantNew) {
+			t.Errorf("active key heatmap = %+v, want %+v", hmNew.Cells, wantNew)
+		}
+	})
 }
 
 func mapsEqual[K comparable](a, b map[K]int64) bool {

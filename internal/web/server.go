@@ -14,6 +14,7 @@ import (
 	"net"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/adeci/raidho/internal/catalog"
@@ -61,6 +62,9 @@ type Server struct {
 	sessions  sessions
 	throttle  throttle
 	logins    logins
+	bgCtx     context.Context
+	bgCancel  context.CancelFunc
+	bg        sync.WaitGroup
 }
 
 func New(d Deps) (*Server, error) {
@@ -81,7 +85,16 @@ func New(d Deps) (*Server, error) {
 	}
 	s.sessions.m = map[[32]byte]time.Time{}
 	s.logins.m = map[string]*pendingLogin{}
+	s.bgCtx, s.bgCancel = context.WithCancel(context.Background())
 	return s, nil
+}
+
+// Close cancels background refreshes started by admin handlers and waits for
+// them to exit. Call after the HTTP server has stopped serving new handlers
+// and before closing the store.
+func (s *Server) Close() {
+	s.bgCancel()
+	s.bg.Wait()
 }
 
 func (s *Server) Handler() http.Handler {
@@ -100,6 +113,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/models", s.models)
 	mux.HandleFunc("GET /api/usage", s.usage)
 	mux.HandleFunc("GET /api/usage/series", s.usageSeries)
+	mux.HandleFunc("GET /api/usage/heatmap", s.usageHeatmap)
 	mux.HandleFunc("GET /api/requests", s.requests)
 	mux.HandleFunc("GET /api/keys", s.keyList)
 	mux.HandleFunc("GET /api/upstreams", s.upstreamList)

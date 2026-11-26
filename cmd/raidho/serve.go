@@ -260,6 +260,7 @@ func serve(ctx context.Context, args []string) error {
 		closeFeed()
 		stopLoops()
 		loops.Wait()
+		site.Close()
 		pl.Wait()
 	}()
 	log.Info("listening", "addr", ln.Addr().String(), "hostname", cfg.hostname, "state_dir", cfg.stateDir)

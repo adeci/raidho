@@ -285,8 +285,9 @@ func TestStaticEndToEnd(t *testing.T) {
 			body:     `{"model":"local/gpt-6-sol","stream":true,"messages":[]}`,
 			wantBody: `{"model":"gpt-6-sol","stream":true,"messages":[]}`,
 			reply:    recorded("anthropic_stream.sse"),
-			// local is priced as openai: 12×2 + 30000×0.2 + 512×2.5 + 1536×(2.5×2) + 87×10
-			cost: 15854,
+			// local is priced as openai; Messages 1 h cache writes cost 2× input:
+			// 12×2 + 30000×0.2 + 512×2.5 + 1536×(2×2) + 87×10
+			cost: 14318,
 		},
 		{
 			name: "messages", path: "/v1/messages",

@@ -112,7 +112,7 @@ func (c *client) call(ctx context.Context, method, path string, body, out any) (
 }
 
 // callLong skips unaryTimeout for long-blocking endpoints such as device-code
-// login approval.
+// login approval and model/price refreshes.
 func (c *client) callLong(ctx context.Context, method, path string, body, out any) (json.RawMessage, error) {
 	return c.doCall(ctx, ctx, method, path, body, out)
 }

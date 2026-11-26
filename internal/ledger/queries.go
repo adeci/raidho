@@ -143,11 +143,9 @@ type Overview struct {
 	Month       Totals `json:"month"`
 	Last60s     Totals `json:"last_60s"`
 	// Activity covers the requested timeframe (default 1h) in uniform buckets,
-	// oldest first. Minutes aliases Activity.Buckets when Span is "1h" and is
-	// omitted for other spans. Quarters cover the last 12 hours in 15-minute
-	// buckets, oldest first.
+	// oldest first. Quarters cover the last 12 hours in 15-minute buckets,
+	// oldest first.
 	Activity Activity  `json:"activity"`
-	Minutes  []Minute  `json:"minutes,omitempty"`
 	Quarters []Quarter `json:"quarters"`
 }
 
@@ -213,9 +211,6 @@ func (l *Ledger) OverviewSpan(ctx context.Context, span string) (Overview, error
 	if o.Activity, err = l.activity(ctx, now, span); err != nil {
 		return o, err
 	}
-	if span == "1h" {
-		o.Minutes = o.Activity.Buckets
-	}
 	if o.Quarters, err = l.quarters(ctx, now); err != nil {
 		return o, err
 	}
@@ -242,7 +237,7 @@ func newBucketWindow(now time.Time, span string) (bucketWindow, error) {
 	}
 	switch span {
 	case "1h":
-		return fixed(time.Minute, 60), nil
+		return fixed(3*time.Minute, 20), nil
 	case "6h":
 		return fixed(10*time.Minute, 36), nil
 	case "24h":
@@ -563,6 +558,7 @@ type FlameGroup struct {
 	Requests   int64       `json:"requests"`
 	Tokens     int64       `json:"tokens"`
 	CostMicros int64       `json:"cost_micros"`
+	Unpriced   int64       `json:"unpriced,omitempty"`
 	Children   []FlameLeaf `json:"children"`
 }
 
@@ -572,6 +568,7 @@ type FlameLeaf struct {
 	Requests   int64  `json:"requests"`
 	Tokens     int64  `json:"tokens"`
 	CostMicros int64  `json:"cost_micros"`
+	Unpriced   int64  `json:"unpriced,omitempty"`
 }
 
 const usageSeriesFilter = `a.ts >= ? AND a.ts < ? AND a.upstream != '' AND a.model != ''`
@@ -674,6 +671,7 @@ func (l *Ledger) usageSeriesByKey(ctx context.Context, w bucketWindow, out *Usag
 			Requests:   item.Requests,
 			Tokens:     item.Tokens,
 			CostMicros: item.CostMicros,
+			Unpriced:   item.Unpriced,
 			Children:   []FlameLeaf{},
 		})
 	}
@@ -738,7 +736,8 @@ func (l *Ledger) usageSeriesByKey(ctx context.Context, w bucketWindow, out *Usag
 
 	frows, err := l.db.QueryContext(ctx, `
 		SELECT a.key_id, a.model, MAX(a.upstream),
-			COUNT(DISTINCT a.request_id), `+tokensSum+`, COALESCE(SUM(a.cost_micros), 0)
+			COUNT(DISTINCT a.request_id), `+tokensSum+`, COALESCE(SUM(a.cost_micros), 0),
+			COALESCE(SUM(`+unpricedCond+`), 0)
 		FROM attempts a
 		WHERE `+usageSeriesFilter+`
 		GROUP BY +a.key_id, a.model`, startMS, endMS)
@@ -749,7 +748,7 @@ func (l *Ledger) usageSeriesByKey(ctx context.Context, w bucketWindow, out *Usag
 	for frows.Next() {
 		var keyID sql.NullInt64
 		var leaf FlameLeaf
-		if err := frows.Scan(&keyID, &leaf.Label, &leaf.Upstream, &leaf.Requests, &leaf.Tokens, &leaf.CostMicros); err != nil {
+		if err := frows.Scan(&keyID, &leaf.Label, &leaf.Upstream, &leaf.Requests, &leaf.Tokens, &leaf.CostMicros, &leaf.Unpriced); err != nil {
 			return fmt.Errorf("usage series flame by key: %w", err)
 		}
 		if idx, found := byID[keyID]; found {
@@ -856,7 +855,8 @@ func (l *Ledger) usageSeriesByModel(ctx context.Context, w bucketWindow, out *Us
 
 	grows, err := l.db.QueryContext(ctx, `
 		SELECT a.upstream,
-			COUNT(DISTINCT a.request_id), `+tokensSum+`, COALESCE(SUM(a.cost_micros), 0)
+			COUNT(DISTINCT a.request_id), `+tokensSum+`, COALESCE(SUM(a.cost_micros), 0),
+			COALESCE(SUM(`+unpricedCond+`), 0)
 		FROM attempts a
 		WHERE `+usageSeriesFilter+`
 		GROUP BY a.upstream`, startMS, endMS)
@@ -866,7 +866,7 @@ func (l *Ledger) usageSeriesByModel(ctx context.Context, w bucketWindow, out *Us
 	byUp := map[string]int{}
 	for grows.Next() {
 		var g FlameGroup
-		if err := grows.Scan(&g.Label, &g.Requests, &g.Tokens, &g.CostMicros); err != nil {
+		if err := grows.Scan(&g.Label, &g.Requests, &g.Tokens, &g.CostMicros, &g.Unpriced); err != nil {
 			grows.Close()
 			return fmt.Errorf("usage series flame groups: %w", err)
 		}
@@ -883,7 +883,8 @@ func (l *Ledger) usageSeriesByModel(ctx context.Context, w bucketWindow, out *Us
 
 	lrows, err := l.db.QueryContext(ctx, `
 		SELECT a.upstream, a.model,
-			COUNT(DISTINCT a.request_id), `+tokensSum+`, COALESCE(SUM(a.cost_micros), 0)
+			COUNT(DISTINCT a.request_id), `+tokensSum+`, COALESCE(SUM(a.cost_micros), 0),
+			COALESCE(SUM(`+unpricedCond+`), 0)
 		FROM attempts a
 		WHERE `+usageSeriesFilter+`
 		GROUP BY a.upstream, a.model`, startMS, endMS)
@@ -893,7 +894,7 @@ func (l *Ledger) usageSeriesByModel(ctx context.Context, w bucketWindow, out *Us
 	defer lrows.Close()
 	for lrows.Next() {
 		var leaf FlameLeaf
-		if err := lrows.Scan(&leaf.Upstream, &leaf.Label, &leaf.Requests, &leaf.Tokens, &leaf.CostMicros); err != nil {
+		if err := lrows.Scan(&leaf.Upstream, &leaf.Label, &leaf.Requests, &leaf.Tokens, &leaf.CostMicros, &leaf.Unpriced); err != nil {
 			return fmt.Errorf("usage series flame leaves: %w", err)
 		}
 		if idx, found := byUp[leaf.Upstream]; found {
@@ -924,6 +925,74 @@ func sortUsageSeries(out *UsageSeries) {
 	slices.SortFunc(out.Flame, func(a, b FlameGroup) int {
 		return compareUsageRank(a.CostMicros, a.Tokens, a.Requests, a.Label, b.CostMicros, b.Tokens, b.Requests, b.Label)
 	})
+}
+
+type Heatmap struct {
+	Now       time.Time    `json:"now"`
+	Days      int          `json:"days"`
+	MaxCost   int64        `json:"max_cost"`
+	MaxTokens int64        `json:"max_tokens"`
+	Cells     []HeatmapDay `json:"cells"`
+}
+
+type HeatmapDay struct {
+	Day        string `json:"day"` // "YYYY-MM-DD" in local TZ
+	Requests   int64  `json:"requests"`
+	Tokens     int64  `json:"tokens"`
+	CostMicros int64  `json:"cost_micros"`
+	Unpriced   int64  `json:"unpriced,omitempty"`
+}
+
+// Heatmap returns per-local-day totals over the last days (default 365,
+// clamped to 7..730), filtered by Key, Model and Account. Router rejections
+// (empty upstream) are excluded; only days with at least one matching attempt
+// are returned, oldest first.
+func (l *Ledger) Heatmap(ctx context.Context, days int, f Filter) (Heatmap, error) {
+	if days <= 0 {
+		days = 365
+	}
+	days = max(7, min(days, 730))
+	now := l.now()
+	today := StartOfDay(now)
+	f.Since = today.AddDate(0, 0, -(days - 1))
+	f.Until = today.AddDate(0, 0, 1)
+
+	out := Heatmap{Now: now, Days: days, Cells: []HeatmapDay{}}
+	expr, ok, err := l.dayExpr(ctx, f)
+	if err != nil {
+		return Heatmap{}, err
+	}
+	if !ok {
+		return out, nil
+	}
+	where, args := f.where()
+	rows, err := l.db.QueryContext(ctx, `
+		SELECT `+expr+`, COUNT(DISTINCT a.request_id), `+tokensSum+`,
+			COALESCE(SUM(a.cost_micros), 0), COALESCE(SUM(`+unpricedCond+`), 0)
+		FROM attempts a`+where+` AND a.upstream != ''
+		GROUP BY 1
+		ORDER BY 1 ASC`, args...)
+	if err != nil {
+		return Heatmap{}, fmt.Errorf("usage heatmap: %w", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var d HeatmapDay
+		if err := rows.Scan(&d.Day, &d.Requests, &d.Tokens, &d.CostMicros, &d.Unpriced); err != nil {
+			return Heatmap{}, fmt.Errorf("usage heatmap: %w", err)
+		}
+		if d.CostMicros > out.MaxCost {
+			out.MaxCost = d.CostMicros
+		}
+		if d.Tokens > out.MaxTokens {
+			out.MaxTokens = d.Tokens
+		}
+		out.Cells = append(out.Cells, d)
+	}
+	if err := rows.Err(); err != nil {
+		return Heatmap{}, fmt.Errorf("usage heatmap: %w", err)
+	}
+	return out, nil
 }
 
 type Attempt struct {

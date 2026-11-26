@@ -80,7 +80,7 @@ last fetched and the last error. Exits 1 when a list could not be fetched.`,
 	admin: true,
 	run: func(c *call) error {
 		var res web.RefreshModelsResponse
-		raw, err := c.api.call(c.ctx, "POST", "/api/admin/models/refresh", struct{}{}, &res)
+		raw, err := c.api.callLong(c.ctx, "POST", "/api/admin/models/refresh", struct{}{}, &res)
 		if err != nil {
 			return err
 		}
@@ -162,7 +162,7 @@ last table stays in use.`,
 	admin: true,
 	run: func(c *call) error {
 		var res web.RefreshPricesResponse
-		raw, err := c.api.call(c.ctx, "POST", "/api/admin/prices/refresh", struct{}{}, &res)
+		raw, err := c.api.callLong(c.ctx, "POST", "/api/admin/prices/refresh", struct{}{}, &res)
 		if err != nil {
 			return err
 		}

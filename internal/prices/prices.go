@@ -95,10 +95,6 @@ func New(ctx context.Context, st *store.Store, client *http.Client, url string, 
 	return p, nil
 }
 
-func Key(provider, model string) string {
-	return strings.ToLower(provider) + "/" + Normalize(model)
-}
-
 // Normalize drops a trailing "[...]" suffix such as Claude Code's "[1m]".
 func Normalize(model string) string {
 	model = strings.ToLower(strings.TrimSpace(model))
@@ -162,6 +158,18 @@ func (p *Prices) Status() Status {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
 	return Status{FetchedAt: p.fetchedAt, ETag: p.etag, Models: len(p.table), Error: p.err, ErrorAt: p.errAt}
+}
+
+// HasProvider reports whether provider was included in the last successful
+// price fetch.
+func (p *Prices) HasProvider(provider string) bool {
+	prov := strings.ToLower(strings.TrimSpace(provider))
+	if prov == "" || prov == upstream.PriceFree {
+		return false
+	}
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return slices.Contains(p.providers, prov)
 }
 
 // Refresh fetches models.dev and keeps every model belonging to one of the

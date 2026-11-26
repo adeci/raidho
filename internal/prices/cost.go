@@ -10,22 +10,18 @@ import (
 )
 
 // longWriteRate returns the USD-per-million rate for long-TTL cache writes:
-// Anthropic's 1 h writes cost 2× input, OpenAI's 12 h writes cost 2.5× input.
-// Other providers (e.g. non-OpenAI Responses upstreams) fall back to their
-// regular cache-write rate rather than assuming OpenAI's 2.5× multiplier.
+// Anthropic Messages 1 h writes cost 2× input regardless of pricing provider
+// (e.g. anthropic, openrouter, bedrock or vertex), and OpenAI Responses 12 h
+// writes cost 2.5× input. Other providers (e.g. non-OpenAI Responses
+// upstreams) fall back to their regular cache-write rate rather than assuming
+// OpenAI's 2.5× multiplier.
 func longWriteRate(provider string, f upstream.Format, r Rates) float64 {
-	switch provider {
-	case "anthropic":
+	if f == upstream.Messages {
 		return r.Input * 2
-	case "openai":
-		return r.Input * 2.5
-	case "":
-		// When Provider is unset (e.g. a hand-built Price literal), infer
-		// Anthropic or OpenAI from the wire format.
-		switch f {
-		case upstream.Messages:
-			return r.Input * 2
-		case upstream.Responses:
+	}
+	if f == upstream.Responses {
+		switch provider {
+		case "openai", "":
 			return r.Input * 2.5
 		}
 	}

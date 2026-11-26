@@ -159,7 +159,7 @@ func runAddUpstream(c *call) error {
 		req.APIKey = key
 	}
 	var res web.UpstreamResponse
-	raw, err := c.api.call(c.ctx, "POST", "/api/admin/upstreams", req, &res)
+	raw, err := c.api.callLong(c.ctx, "POST", "/api/admin/upstreams", req, &res)
 	if err != nil || c.o.json {
 		c.maybeJSON(raw, err)
 		return err
@@ -220,7 +220,7 @@ func runEditUpstream(c *call) error {
 		req.APIKey = key
 	}
 	var res web.UpstreamResponse
-	raw, err := c.api.call(c.ctx, "PUT", "/api/admin/upstreams/"+url.PathEscape(cur.Name), req, &res)
+	raw, err := c.api.callLong(c.ctx, "PUT", "/api/admin/upstreams/"+url.PathEscape(cur.Name), req, &res)
 	if err != nil || c.o.json {
 		c.maybeJSON(raw, err)
 		return err

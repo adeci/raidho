@@ -217,6 +217,27 @@ func (s *Server) usageSeries(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, res)
 }
 
+func (s *Server) usageHeatmap(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	days := 365
+	if v := q.Get("days"); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n <= 0 {
+			writeError(w, http.StatusBadRequest, "days: want a positive integer")
+			return
+		}
+		days = max(7, min(n, 730))
+	}
+	f := ledger.Filter{Key: q.Get("key"), Model: q.Get("model"), Account: q.Get("account")}
+	res, err := s.Ledger.Heatmap(r.Context(), days, f)
+	if err != nil {
+		s.writeFailure(w, r, err)
+		return
+	}
+	res.Now = s.Now()
+	writeJSON(w, http.StatusOK, res)
+}
+
 type RequestsResponse struct {
 	Now      time.Time        `json:"now"`
 	Attempts []ledger.Attempt `json:"attempts"`
@@ -268,26 +289,31 @@ func (s *Server) filter(r *http.Request, defaultSince string) (ledger.Filter, er
 		Key: q.Get("key"), Model: q.Get("model"), Account: q.Get("account"), RequestID: q.Get("request"),
 	}
 	var err error
+	f.Until = now.Add(time.Second)
+	relBase := now
+	if v := q.Get("to"); v != "" {
+		if f.Until, err = time.Parse(time.RFC3339, v); err != nil {
+			return f, errors.New("to: want an RFC 3339 time")
+		}
+		relBase = f.Until
+	}
 	switch {
 	case q.Get("from") != "":
 		if f.Since, err = time.Parse(time.RFC3339, q.Get("from")); err != nil {
 			return f, errors.New("from: want an RFC 3339 time")
 		}
 	default:
-		if f.Since, err = parseSince(cmp.Or(q.Get("since"), defaultSince), now); err != nil {
+		if f.Since, err = parseSince(cmp.Or(q.Get("since"), defaultSince), now, relBase); err != nil {
 			return f, err
 		}
 	}
-	f.Until = now.Add(time.Second)
-	if v := q.Get("to"); v != "" {
-		if f.Until, err = time.Parse(time.RFC3339, v); err != nil {
-			return f, errors.New("to: want an RFC 3339 time")
-		}
+	if !f.Until.After(f.Since) {
+		return f, errors.New("to must be after from/since")
 	}
 	return f, nil
 }
 
-func parseSince(v string, now time.Time) (time.Time, error) {
+func parseSince(v string, now, relBase time.Time) (time.Time, error) {
 	switch v {
 	case "today":
 		return ledger.StartOfDay(now), nil
@@ -296,11 +322,11 @@ func parseSince(v string, now time.Time) (time.Time, error) {
 	}
 	if days, ok := strings.CutSuffix(v, "d"); ok {
 		if n, err := strconv.Atoi(days); err == nil && n > 0 {
-			return now.AddDate(0, 0, -n), nil
+			return relBase.AddDate(0, 0, -n), nil
 		}
 	}
 	if d, err := time.ParseDuration(v); err == nil && d > 0 {
-		return now.Add(-d), nil
+		return relBase.Add(-d), nil
 	}
 	if t, err := time.Parse(time.RFC3339, v); err == nil {
 		return t, nil

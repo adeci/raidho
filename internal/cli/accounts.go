@@ -335,14 +335,30 @@ func buildAccountsTable(now time.Time, accounts []web.Account, labels []string) 
 }
 
 // quotaText lists the windows as "5h 62% (2h 05m), 7d 35% (2d 13h)".
+// Windows whose reset time has passed read as reset (100%); rejected windows
+// read as 0% (rejected).
 func quotaText(q *upstream.Quota, now time.Time) string {
 	if q == nil || len(q.Windows) == 0 {
 		return "-"
 	}
 	parts := make([]string, 0, len(q.Windows))
 	for _, w := range q.Windows {
-		p := w.Name + " " + pct(max(0, 1-w.Used))
-		if !w.ResetsAt.IsZero() {
+		if !w.ResetsAt.IsZero() && !w.ResetsAt.After(now) {
+			parts = append(parts, w.Name+" 100% (reset)")
+			continue
+		}
+		used := w.Used
+		rejected := strings.EqualFold(w.Status, "rejected")
+		if rejected {
+			used = 1
+		}
+		p := w.Name + " " + pct(max(0, 1-used))
+		switch {
+		case rejected && !w.ResetsAt.IsZero():
+			p += " (rejected, " + span(w.ResetsAt.Sub(now)) + ")"
+		case rejected:
+			p += " (rejected)"
+		case !w.ResetsAt.IsZero():
 			p += " (" + span(w.ResetsAt.Sub(now)) + ")"
 		}
 		parts = append(parts, p)

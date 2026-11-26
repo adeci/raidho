@@ -117,6 +117,7 @@ func newEnv(t *testing.T) *env {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(e.server.Close)
 	e.site = e.server.Handler()
 	return e
 }
@@ -331,7 +332,8 @@ func TestAdminFlow(t *testing.T) {
 
 	overview := decode[OverviewResponse](t, e.do(call{method: "GET", path: "/api/overview"}))
 	if overview.Today.Requests != 1 || overview.Today.Input != 12 || overview.Today.Output != 3 ||
-		overview.Hostname != "raidho.test" || len(overview.Minutes) != 60 || len(overview.Quarters) != 48 || overview.Now.IsZero() {
+		overview.Hostname != "raidho.test" || len(overview.Activity.Buckets) != 20 || overview.Activity.BucketMS != 180_000 ||
+		len(overview.Quarters) != 48 || overview.Now.IsZero() {
 		t.Errorf("overview = %+v", overview)
 	}
 	requests := decode[RequestsResponse](t, e.do(call{method: "GET", path: "/api/requests?since=1h"}))
@@ -843,11 +845,86 @@ func TestPutUpstreamRefreshesNewPriceProvider(t *testing.T) {
 		t.Fatalf("models after edit = %+v", models.Models)
 	}
 
-	// A models.dev failure during putUpstream does not fail the upstream mutation.
-	failFetch = true
+	// Unpriced rows for mock/qwen3 are immediately repriced when editing to "free"
+	// or to an already-loaded price_provider without re-fetching models.dev.
+	if err := e.server.Ledger.Insert(t.Context(), ledger.Row{
+		RequestID: "unp-free", TS: e.clock.Now().Add(-time.Minute), Route: upstream.RouteChat,
+		Upstream: "mock", Model: "mock/qwen3", Status: 200, Outcome: usage.Completed,
+		Tokens: usage.Tokens{Input: new(int64(1000)), Output: new(int64(500))},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	failFetch = true // prove neither edit depends on models.dev
+	w = e.admin("PUT", "/api/admin/upstreams/mock", `{"base_url":"`+e.upstream.URL+`","auth":"none","formats":["chat"],"price_provider":"free"}`)
+	if w.Code != 200 {
+		t.Fatalf("edit to free: %d %s", w.Code, w.Body)
+	}
+	reqs := decode[RequestsResponse](t, e.do(call{method: "GET", path: "/api/requests?since=1h"}))
+	if len(reqs.Attempts) != 1 || reqs.Attempts[0].CostMicros == nil || *reqs.Attempts[0].CostMicros != 0 {
+		t.Fatalf("after edit to free, attempt = %+v, want CostMicros=0", reqs.Attempts)
+	}
+
+	if err := e.server.Ledger.Insert(t.Context(), ledger.Row{
+		RequestID: "unp-loaded", TS: e.clock.Now().Add(-30 * time.Second), Route: upstream.RouteChat,
+		Upstream: "mock", Model: "mock/qwen3", Status: 200, Outcome: usage.Completed,
+		Tokens: usage.Tokens{Input: new(int64(1000)), Output: new(int64(500))},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	w = e.admin("PUT", "/api/admin/upstreams/mock", `{"base_url":"`+e.upstream.URL+`","auth":"none","formats":["chat"],"price_provider":"otherai"}`)
+	if w.Code != 200 {
+		t.Fatalf("edit to already-loaded provider: %d %s", w.Code, w.Body)
+	}
+	reqs = decode[RequestsResponse](t, e.do(call{method: "GET", path: "/api/requests?since=1h&request=unp-loaded"}))
+	// otherai: 1000×4.0 + 500×8.0 = 8000 micro-USD.
+	if len(reqs.Attempts) != 1 || reqs.Attempts[0].CostMicros == nil || *reqs.Attempts[0].CostMicros != 8000 {
+		t.Fatalf("after edit to loaded provider, attempt = %+v, want CostMicros=8000", reqs.Attempts)
+	}
+
+	// A models.dev failure during putUpstream does not fail the upstream mutation,
+	// and does not mark the provider loaded.
 	w = e.admin("PUT", "/api/admin/upstreams/mock", `{"base_url":"`+e.upstream.URL+`","auth":"none","formats":["chat"],"price_provider":"brokenai"}`)
 	if w.Code != 200 {
 		t.Errorf("edit upstream with failing models.dev: %d %s, want 200", w.Code, w.Body)
+	}
+	if pr.HasProvider("brokenai") {
+		t.Error("failed models.dev fetch should not mark brokenai loaded")
+	}
+
+	// Once models.dev recovers, re-editing with the same price_provider retries
+	// fetching because HasProvider("brokenai") is still false.
+	failFetch = false
+	w = e.admin("PUT", "/api/admin/upstreams/mock", `{"base_url":"`+e.upstream.URL+`","auth":"none","formats":["chat"],"price_provider":"brokenai"}`)
+	if w.Code != 200 {
+		t.Fatalf("retry edit upstream: %d %s", w.Code, w.Body)
+	}
+	if !pr.HasProvider("brokenai") {
+		t.Error("recovered models.dev fetch should mark brokenai loaded")
+	}
+}
+
+func TestRemoveLastOAuthAccountClearsGhostModels(t *testing.T) {
+	e := newEnv(t)
+	e.kind.ModelList = []upstream.Model{{ID: "fake-opus"}}
+
+	login := decode[LoginResponse](t, e.admin("POST", "/api/admin/logins", `{"kind":"fake","alias":"fake-1"}`))
+	w := e.admin("POST", "/api/admin/logins/"+login.LoginID, `{"code":"good#s1"}`)
+	if w.Code != 200 {
+		t.Fatalf("enroll: %d %s", w.Code, w.Body)
+	}
+	acct := decode[AccountResponse](t, w).Account
+	models := decode[ModelsResponse](t, e.do(call{method: "GET", path: "/api/models"}))
+	if len(models.Models) != 1 || models.Models[0].ID != "fake-opus" {
+		t.Fatalf("models after enroll = %+v", models.Models)
+	}
+
+	w = e.admin("DELETE", fmt.Sprintf("/api/admin/accounts/%d", acct.Account.View.Key.Account), "")
+	if w.Code != 204 {
+		t.Fatalf("remove account: %d %s", w.Code, w.Body)
+	}
+	models = decode[ModelsResponse](t, e.do(call{method: "GET", path: "/api/models"}))
+	if len(models.Models) != 0 {
+		t.Fatalf("ghost models remained after removing last account: %+v", models.Models)
 	}
 }
 
@@ -871,16 +948,15 @@ func TestOverviewSpan(t *testing.T) {
 		wantSpan string
 		wantMS   int64
 		wantLen  int
-		wantMin  bool
 		wantSum  int64
 	}{
-		{"", "1h", 60_000, 60, true, 1},
-		{"?span=", "1h", 60_000, 60, true, 1},
-		{"?span=1h", "1h", 60_000, 60, true, 1},
-		{"?span=6h", "6h", 600_000, 36, false, 2},
-		{"?span=24h", "24h", 1_800_000, 48, false, 2},
-		{"?span=7d", "7d", 10_800_000, 56, false, 2},
-		{"?span=30d", "30d", 86_400_000, 30, false, 2},
+		{"", "1h", 180_000, 20, 1},
+		{"?span=", "1h", 180_000, 20, 1},
+		{"?span=1h", "1h", 180_000, 20, 1},
+		{"?span=6h", "6h", 600_000, 36, 2},
+		{"?span=24h", "24h", 1_800_000, 48, 2},
+		{"?span=7d", "7d", 10_800_000, 56, 2},
+		{"?span=30d", "30d", 86_400_000, 30, 2},
 	} {
 		w := e.do(call{method: "GET", path: "/api/overview" + tc.query})
 		if w.Code != 200 {
@@ -890,18 +966,14 @@ func TestOverviewSpan(t *testing.T) {
 		if err := json.Unmarshal(w.Body.Bytes(), &raw); err != nil {
 			t.Fatalf("%q: unmarshal raw: %v", tc.query, err)
 		}
-		_, hasMin := raw["minutes"]
-		if hasMin != tc.wantMin {
-			t.Errorf("%q: raw JSON has minutes=%v, want %v", tc.query, hasMin, tc.wantMin)
+		if _, hasMin := raw["minutes"]; hasMin {
+			t.Errorf("%q: raw JSON should not include removed minutes field", tc.query)
 		}
 		ov := decode[OverviewResponse](t, w)
 		if ov.Activity.Span != tc.wantSpan || ov.Activity.BucketMS != tc.wantMS || len(ov.Activity.Buckets) != tc.wantLen {
 			t.Errorf("%q: activity = (%q, %d, len=%d), want (%q, %d, len=%d)",
 				tc.query, ov.Activity.Span, ov.Activity.BucketMS, len(ov.Activity.Buckets),
 				tc.wantSpan, tc.wantMS, tc.wantLen)
-		}
-		if tc.wantMin && len(ov.Minutes) != tc.wantLen {
-			t.Errorf("%q: len(minutes) = %d, want %d", tc.query, len(ov.Minutes), tc.wantLen)
 		}
 		var sum, tokSum, costSum int64
 		for _, b := range ov.Activity.Buckets {
@@ -1049,6 +1121,153 @@ func TestUsageSeriesAPI(t *testing.T) {
 		if w.Code != 400 || !strings.Contains(w.Header().Get("Content-Type"), "application/json") ||
 			!strings.Contains(w.Body.String(), `"error"`) {
 			t.Errorf("%q: %d %q %s; want 400 JSON error", bad, w.Code, w.Header().Get("Content-Type"), w.Body)
+		}
+	}
+}
+
+func TestUsageHeatmapAPI(t *testing.T) {
+	e := newEnv(t)
+	now := e.clock.Now()
+
+	// Empty DB returns empty [] cells array (never null) and default days=365.
+	wEmpty := e.do(call{method: "GET", path: "/api/usage/heatmap"})
+	if wEmpty.Code != 200 {
+		t.Fatalf("empty /api/usage/heatmap: %d %s", wEmpty.Code, wEmpty.Body)
+	}
+	if !strings.Contains(wEmpty.Body.String(), `"cells":[]`) {
+		t.Errorf("empty heatmap did not encode []: %s", wEmpty.Body)
+	}
+	emptyHM := decode[ledger.Heatmap](t, wEmpty)
+	if emptyHM.Days != 365 || emptyHM.Now.IsZero() || emptyHM.MaxCost != 0 || emptyHM.MaxTokens != 0 {
+		t.Errorf("empty heatmap = %+v", emptyHM)
+	}
+
+	k1 := decode[CreateKeyResponse](t, e.admin("POST", "/api/admin/keys", `{"name":"laptop"}`)).Key
+	k2 := decode[CreateKeyResponse](t, e.admin("POST", "/api/admin/keys", `{"name":"ci"}`)).Key
+	for _, r := range []ledger.Row{
+		{
+			RequestID: "h1", TS: now.Add(-10 * time.Minute), KeyID: k1.ID, Route: upstream.RouteMessages,
+			Upstream: "claude", Model: "claude-opus-5-5", Status: 200, Outcome: usage.Completed,
+			Tokens: usage.Tokens{Input: new(int64(100)), Output: new(int64(50))}, CostMicros: new(int64(3000)),
+		},
+		{
+			RequestID: "h2", TS: now.Add(-20 * time.Minute), KeyID: k1.ID, Route: upstream.RouteMessages,
+			Upstream: "claude", Model: "claude-opus-5-5", Status: 200, Outcome: usage.Completed,
+			Tokens: usage.Tokens{Input: new(int64(20)), Output: new(int64(10))},
+		},
+		{
+			RequestID: "h3", TS: now.AddDate(0, 0, -10), KeyID: k2.ID, Route: upstream.RouteChat,
+			Upstream: "local", Model: "local/qwen3", Status: 200, Outcome: usage.Completed,
+			Tokens: usage.Tokens{Input: new(int64(500)), Output: new(int64(100))}, CostMicros: new(int64(0)),
+		},
+		{
+			RequestID: "h-rej", TS: now.Add(-5 * time.Minute), KeyID: k1.ID, Route: upstream.RouteMessages,
+			Model: "claude-opus-5-5", Status: 429, Outcome: ledger.Rejected, ErrorCode: "pool_saturated",
+		},
+	} {
+		if err := e.server.Ledger.Insert(t.Context(), r); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	hm := decode[ledger.Heatmap](t, e.do(call{method: "GET", path: "/api/usage/heatmap?days=365"}))
+	if hm.Days != 365 || hm.MaxCost != 3000 || hm.MaxTokens != 600 || len(hm.Cells) != 2 {
+		t.Fatalf("heatmap = %+v", hm)
+	}
+	if hm.Cells[0].Day != "2026-11-12" || hm.Cells[0].Tokens != 600 ||
+		hm.Cells[1].Day != "2026-11-22" || hm.Cells[1].Requests != 2 || hm.Cells[1].Tokens != 180 ||
+		hm.Cells[1].CostMicros != 3000 || hm.Cells[1].Unpriced != 1 {
+		t.Errorf("heatmap cells = %+v", hm.Cells)
+	}
+
+	// Clamping: days=3 -> 7 (excludes 10 days ago); days=999 -> 730.
+	hmMin := decode[ledger.Heatmap](t, e.do(call{method: "GET", path: "/api/usage/heatmap?days=3"}))
+	if hmMin.Days != 7 || len(hmMin.Cells) != 1 {
+		t.Errorf("days=3 clamped = %+v", hmMin)
+	}
+	hmMax := decode[ledger.Heatmap](t, e.do(call{method: "GET", path: "/api/usage/heatmap?days=999"}))
+	if hmMax.Days != 730 || len(hmMax.Cells) != 2 {
+		t.Errorf("days=999 clamped = %+v", hmMax)
+	}
+
+	// Filter by key/model/account.
+	hmCI := decode[ledger.Heatmap](t, e.do(call{method: "GET", path: "/api/usage/heatmap?key=ci&model=local/qwen3&account=local"}))
+	if len(hmCI.Cells) != 1 || hmCI.Cells[0].Day != "2026-11-12" {
+		t.Errorf("filtered heatmap = %+v", hmCI)
+	}
+
+	// Invalid days return 400.
+	for _, bad := range []string{"?days=0", "?days=-5", "?days=abc", "?days=3.5"} {
+		if w := e.do(call{method: "GET", path: "/api/usage/heatmap" + bad}); w.Code != 400 {
+			t.Errorf("%q: %d %s, want 400", bad, w.Code, w.Body)
+		}
+	}
+
+	// Host check guards /api/usage/heatmap.
+	req := httptest.NewRequest("GET", "/api/usage/heatmap", nil)
+	req.Host = "evil.example"
+	wHost := httptest.NewRecorder()
+	e.site.ServeHTTP(wHost, req)
+	if wHost.Code != 421 {
+		t.Errorf("bad host on /api/usage/heatmap: %d, want 421", wHost.Code)
+	}
+}
+
+func TestFilterToWithoutFromAndInvalidRange(t *testing.T) {
+	e := newEnv(t)
+	now := e.clock.Now()
+	// Insert an attempt 3 days ago at 10:00 UTC.
+	past := now.AddDate(0, 0, -3)
+	if err := e.server.Ledger.Insert(t.Context(), ledger.Row{
+		RequestID: "past1", TS: past, Route: upstream.RouteChat,
+		Upstream: "local", Model: "local/qwen3", Status: 200, Outcome: usage.Completed,
+		Tokens: usage.Tokens{Input: new(int64(10)), Output: new(int64(5))}, CostMicros: new(int64(0)),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// to set without from: default since (24h on /api/usage, 1h on /api/requests) is relative to to.
+	to := past.Add(30 * time.Minute).Format(time.RFC3339)
+	w := e.do(call{method: "GET", path: "/api/usage?to=" + to})
+	if w.Code != 200 {
+		t.Fatalf("usage?to=...: %d %s", w.Code, w.Body)
+	}
+	u := decode[UsageResponse](t, w)
+	if u.Total.Requests != 1 || !u.Since.Equal(past.Add(30*time.Minute).Add(-24*time.Hour)) {
+		t.Errorf("usage?to=... = since:%v until:%v total:%+v", u.Since, u.Until, u.Total)
+	}
+
+	w = e.do(call{method: "GET", path: "/api/requests?to=" + to})
+	if w.Code != 200 {
+		t.Fatalf("requests?to=...: %d %s", w.Code, w.Body)
+	}
+	reqs := decode[RequestsResponse](t, w)
+	if len(reqs.Attempts) != 1 || reqs.Attempts[0].RequestID != "past1" {
+		t.Errorf("requests?to=... = %+v", reqs.Attempts)
+	}
+
+	// Explicit relative duration since with to is also anchored on to.
+	w = e.do(call{method: "GET", path: "/api/usage?since=6h&to=" + to})
+	if w.Code != 200 {
+		t.Fatalf("usage?since=6h&to=...: %d %s", w.Code, w.Body)
+	}
+	u6 := decode[UsageResponse](t, w)
+	if !u6.Since.Equal(past.Add(30*time.Minute).Add(-6*time.Hour)) || u6.Total.Requests != 1 {
+		t.Errorf("usage?since=6h&to=... = since:%v total:%+v", u6.Since, u6.Total)
+	}
+
+	// Inverted or empty ranges return HTTP 400.
+	t1 := past.Format(time.RFC3339)
+	t2 := past.Add(time.Hour).Format(time.RFC3339)
+	for _, path := range []string{
+		"/api/usage?from=" + t2 + "&to=" + t1,
+		"/api/usage?from=" + t1 + "&to=" + t1,
+		"/api/usage?since=today&to=" + t1,
+		"/api/requests?from=" + t2 + "&to=" + t1,
+		"/api/requests?from=" + now.Add(time.Hour).Format(time.RFC3339),
+	} {
+		if w := e.do(call{method: "GET", path: path}); w.Code != 400 {
+			t.Errorf("%s: %d %s, want 400", path, w.Code, w.Body)
 		}
 	}
 }

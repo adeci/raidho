@@ -299,27 +299,36 @@ func TestClassify403ReturnsWithoutAuthRejected(t *testing.T) {
 func TestBaseURLVersionedPaths(t *testing.T) {
 	cases := []struct {
 		base       string
-		wantChat   string
+		route      upstream.Route
+		path       string
+		wantTarget string
 		wantModels string
 	}{
-		{"http://127.0.0.1:8080", "http://127.0.0.1:8080/v1/chat/completions", "http://127.0.0.1:8080/v1/models"},
-		{"http://upstream.test/base", "http://upstream.test/base/v1/chat/completions", "http://upstream.test/base/v1/models"},
-		{"http://upstream.test/vllm", "http://upstream.test/vllm/v1/chat/completions", "http://upstream.test/vllm/v1/models"},
-		{"http://127.0.0.1:11434/v1", "http://127.0.0.1:11434/v1/chat/completions", "http://127.0.0.1:11434/v1/models"},
-		{"https://openrouter.ai/api/v1/", "https://openrouter.ai/api/v1/chat/completions", "https://openrouter.ai/api/v1/models"},
-		{"https://generativelanguage.googleapis.com/v1beta/openai", "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions", "https://generativelanguage.googleapis.com/v1beta/openai/models"},
-		{"https://api.z.ai/api/paas/v4", "https://api.z.ai/api/paas/v4/chat/completions", "https://api.z.ai/api/paas/v4/models"},
+		{"http://127.0.0.1:8080", upstream.RouteChat, "/v1/chat/completions", "http://127.0.0.1:8080/v1/chat/completions", "http://127.0.0.1:8080/v1/models"},
+		{"http://upstream.test/base", upstream.RouteChat, "/v1/chat/completions", "http://upstream.test/base/v1/chat/completions", "http://upstream.test/base/v1/models"},
+		{"http://upstream.test/vllm", upstream.RouteChat, "/v1/chat/completions", "http://upstream.test/vllm/v1/chat/completions", "http://upstream.test/vllm/v1/models"},
+		{"http://127.0.0.1:11434/v1", upstream.RouteChat, "/v1/chat/completions", "http://127.0.0.1:11434/v1/chat/completions", "http://127.0.0.1:11434/v1/models"},
+		{"https://openrouter.ai/api/v1/", upstream.RouteChat, "/v1/chat/completions", "https://openrouter.ai/api/v1/chat/completions", "https://openrouter.ai/api/v1/models"},
+		{"https://generativelanguage.googleapis.com/v1beta/openai", upstream.RouteChat, "/v1/chat/completions", "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions", "https://generativelanguage.googleapis.com/v1beta/openai/models"},
+		{"https://api.z.ai/api/paas/v4", upstream.RouteChat, "/v1/chat/completions", "https://api.z.ai/api/paas/v4/chat/completions", "https://api.z.ai/api/paas/v4/models"},
+		// Cloudflare AI Gateway for Anthropic expects .../anthropic/v1/messages (keep /v1).
+		{"https://gateway.ai.cloudflare.com/v1/acct123/my-gw/anthropic", upstream.RouteMessages, "/v1/messages", "https://gateway.ai.cloudflare.com/v1/acct123/my-gw/anthropic/v1/messages", "https://gateway.ai.cloudflare.com/v1/acct123/my-gw/anthropic/v1/models"},
+		// Cloudflare AI Gateway for Anthropic when user already included trailing /v1: do not double /v1/v1.
+		{"https://gateway.ai.cloudflare.com/v1/acct123/my-gw/anthropic/v1", upstream.RouteMessages, "/v1/messages", "https://gateway.ai.cloudflare.com/v1/acct123/my-gw/anthropic/v1/messages", "https://gateway.ai.cloudflare.com/v1/acct123/my-gw/anthropic/v1/models"},
+		// Cloudflare AI Gateway for OpenAI and compat expects .../openai/chat/completions and .../compat/chat/completions (strip /v1).
+		{"https://gateway.ai.cloudflare.com/v1/acct123/my-gw/openai", upstream.RouteChat, "/v1/chat/completions", "https://gateway.ai.cloudflare.com/v1/acct123/my-gw/openai/chat/completions", "https://gateway.ai.cloudflare.com/v1/acct123/my-gw/openai/models"},
+		{"https://gateway.ai.cloudflare.com/v1/acct123/my-gw/compat", upstream.RouteChat, "/v1/chat/completions", "https://gateway.ai.cloudflare.com/v1/acct123/my-gw/compat/chat/completions", "https://gateway.ai.cloudflare.com/v1/acct123/my-gw/compat/models"},
 	}
 	for _, tc := range cases {
-		s := newStatic(t, Config{Name: "up", BaseURL: tc.base, Auth: AuthNone, Formats: []upstream.Format{upstream.Chat}})
+		s := newStatic(t, Config{Name: "up", BaseURL: tc.base, Auth: AuthNone, Formats: []upstream.Format{tc.route.Format()}})
 		req, err := s.Prepare(context.Background(), &upstream.Request{
-			Route: upstream.RouteChat, Path: "/v1/chat/completions", Body: []byte(`{"model":"up/m"}`), Model: "m",
+			Route: tc.route, Path: tc.path, Body: []byte(`{"model":"up/m"}`), Model: "m",
 		}, &upstream.Account{})
 		if err != nil {
 			t.Fatalf("%s: %v", tc.base, err)
 		}
-		if req.URL.String() != tc.wantChat {
-			t.Errorf("%s chat = %s, want %s", tc.base, req.URL, tc.wantChat)
+		if req.URL.String() != tc.wantTarget {
+			t.Errorf("%s target = %s, want %s", tc.base, req.URL, tc.wantTarget)
 		}
 		if got := s.endpointURL("/v1/models"); got != tc.wantModels {
 			t.Errorf("%s models = %s, want %s", tc.base, got, tc.wantModels)

@@ -50,8 +50,9 @@ const (
 const AnthropicVersion = "2023-06-01"
 
 type Env struct {
-	// Client has no overall timeout, follows no redirects and does not
-	// decompress responses.
+	// Client is used for the upstream's control calls (OAuth, quota and
+	// model lists); it decompresses responses and follows redirects,
+	// stripping auth headers across hosts or schemes.
 	Client *http.Client
 	Now    func() time.Time
 	Log    *slog.Logger

@@ -107,23 +107,53 @@ func (s *Static) Classify(status int, h http.Header, body []byte, now time.Time)
 }
 
 // endpointURL joins s.cfg.BaseURL with a canonical "/v1/..." path. If BaseURL's
-// path already carries a version segment (e.g. "/v1", "/api/v1",
-// "/v1beta/openai", "/api/paas/v4"), the leading "/v1" is dropped from path so
-// we neither double "/v1/v1/..." nor break non-/v1 versioned APIs.
+// path ends with a version segment (e.g. "/v1", "/api/v1", "/api/paas/v4"), or
+// carries an interior version segment whose trailing segment is not "anthropic"
+// (e.g. Gemini's "/v1beta/openai", Cloudflare AI Gateway's
+// ".../v1/{acct}/{gw}/openai" and ".../v1/{acct}/{gw}/compat"), the leading
+// "/v1" is dropped from path. Gateway paths ending in "/anthropic" (e.g.
+// Cloudflare AI Gateway ".../v1/{acct}/{gw}/anthropic") keep "/v1" so Messages
+// hits ".../anthropic/v1/messages".
 func (s *Static) endpointURL(path string) string {
-	if u, err := url.Parse(s.cfg.BaseURL); err == nil && hasVersionSegment(u.Path) {
+	if u, err := url.Parse(s.cfg.BaseURL); err == nil && hasVersionPath(u.Path) {
 		path = strings.TrimPrefix(path, "/v1")
 	}
 	return s.cfg.BaseURL + path
 }
 
-func hasVersionSegment(p string) bool {
-	for seg := range strings.SplitSeq(p, "/") {
-		if len(seg) >= 2 && (seg[0] == 'v' || seg[0] == 'V') && seg[1] >= '0' && seg[1] <= '9' {
+func hasVersionPath(p string) bool {
+	p = strings.Trim(p, "/")
+	if p == "" {
+		return false
+	}
+	segs := strings.Split(p, "/")
+	last := segs[len(segs)-1]
+	if isVersionSegment(last) {
+		return true
+	}
+	if strings.EqualFold(last, "anthropic") {
+		return false
+	}
+	for _, seg := range segs[:len(segs)-1] {
+		if isVersionSegment(seg) {
 			return true
 		}
 	}
 	return false
+}
+
+func isVersionSegment(seg string) bool {
+	if len(seg) < 2 || (seg[0] != 'v' && seg[0] != 'V') || seg[1] < '0' || seg[1] > '9' {
+		return false
+	}
+	i := 2
+	for i < len(seg) && seg[i] >= '0' && seg[i] <= '9' {
+		i++
+	}
+	for i < len(seg) && ((seg[i] >= 'a' && seg[i] <= 'z') || (seg[i] >= 'A' && seg[i] <= 'Z')) {
+		i++
+	}
+	return i == len(seg)
 }
 
 func (s *Static) Prepare(ctx context.Context, r *upstream.Request, _ *upstream.Account) (*http.Request, error) {

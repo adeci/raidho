@@ -128,7 +128,7 @@ let initialPromise: Promise<Row[]> | undefined;
 let failedInitialAt = 0;
 
 function withAbort<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
-	if (signal.aborted) return Promise.reject(signal.reason);
+	if (signal?.aborted) return Promise.reject(signal.reason);
 	return new Promise<T>((resolve, reject) => {
 		const onAbort = () => reject(signal.reason);
 		signal.addEventListener("abort", onAbort, { once: true });
@@ -146,6 +146,7 @@ function withAbort<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
 }
 
 async function fetchRows(signal: AbortSignal): Promise<Row[]> {
+	if (signal?.aborted) return Promise.reject(signal.reason);
 	if (recent && Date.now() - recent.at < recentWindow) return recent.rows;
 	if (!inflight) {
 		inflight = list(AbortSignal.timeout(10_000))
@@ -163,6 +164,7 @@ async function fetchRows(signal: AbortSignal): Promise<Row[]> {
 // initialRows serves pi's no-network startup / print mode lazily, fetching
 // once if the disk cache is missing or older than maxAge (unless PI_OFFLINE).
 function initialRows(signal: AbortSignal): Promise<Row[]> {
+	if (signal?.aborted) return Promise.reject(signal.reason);
 	if (recent) return Promise.resolve(recent.rows);
 	if (initialPromise) return withAbort(initialPromise, signal);
 	const last = cached();

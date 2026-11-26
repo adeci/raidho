@@ -27,7 +27,7 @@ RAIDHO_ADMIN_PASSWORD_HASH=$argon2id$v=19$m=65536,t=3,p=4$…
 RAIDHO_ADMIN_TOKEN_HASH=9f86d081884c7d65…
 ```
 
-Other options: `listen` (default `127.0.0.1:8484`), `hostname` (default unset; when set, requests for any other host except `localhost` and `127.0.0.1` get 421) and `retentionDays` (default 730).
+Other options: `adminPasswordHashFile` and `adminTokenHashFile` (alternatives to `environmentFile`, loaded via systemd `LoadCredential`), `listen` (default `127.0.0.1:8484`), `hostname` (default unset; when set, requests for any other host except `localhost`, `127.0.0.1` and `::1` get 421) and `retentionDays` (default 730).
 
 ### Other systems
 

@@ -3,9 +3,9 @@ package web
 import (
 	"context"
 	"crypto/rand"
+	"errors"
 	"fmt"
 	"net/http"
-	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -479,9 +479,25 @@ func (s *Server) removeAccount(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	k, err := s.Pool.AccountKey(id)
+	if err != nil {
+		s.writeFailure(w, r, err)
+		return
+	}
 	if err := s.Pool.Remove(r.Context(), id); err != nil {
 		s.writeFailure(w, r, err)
 		return
+	}
+	if len(s.Pool.Members(k.Upstream)) == 0 {
+		if err := s.Catalog.Refresh(context.WithoutCancel(r.Context()), k.Upstream); err != nil {
+			s.Log.Warn("models after account removal", "account", id, "kind", k.Upstream, "err", err)
+		}
+	} else {
+		s.bg.Go(func() {
+			if err := s.Catalog.Refresh(s.bgCtx, k.Upstream); err != nil && !errors.Is(err, context.Canceled) {
+				s.Log.Warn("models after account removal", "account", id, "kind", k.Upstream, "err", err)
+			}
+		})
 	}
 	s.Log.Info("admin account removed", "account", id, "via", s.adminVia(r))
 	w.WriteHeader(http.StatusNoContent)
@@ -532,7 +548,7 @@ func (s *Server) addUpstream(w http.ResponseWriter, r *http.Request) {
 	s.putUpstream(w, r, cfg, http.StatusCreated)
 }
 
-// Health starts over, which is how a key rejected with 401/403 returns to
+// Health starts over, which is how a key rejected with 401 returns to
 // rotation.
 func (s *Server) editUpstream(w http.ResponseWriter, r *http.Request) {
 	var req UpstreamRequest
@@ -567,18 +583,27 @@ func (s *Server) editUpstream(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) putUpstream(w http.ResponseWriter, r *http.Request, cfg static.Config, status int) {
 	provider := strings.ToLower(strings.TrimSpace(cfg.PriceProvider))
-	needPrices := provider != "" && provider != upstream.PriceFree &&
-		(s.Prices.Status().FetchedAt.IsZero() || !slices.Contains(s.Catalog.PriceProviders(), provider))
+	needPrices := provider != "" && provider != upstream.PriceFree && !s.Prices.HasProvider(provider)
 	s.Pool.PutStatic(static.New(cfg, s.Env))
 	resp := UpstreamResponse{Upstream: upstreamInfo(cfg)}
 	ctx := context.WithoutCancel(r.Context())
 	if err := s.Catalog.Refresh(ctx, cfg.Name); err != nil {
 		resp.ModelsError = err.Error()
 	}
+	repriced := false
 	if needPrices {
 		pctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 		if _, err := s.RefreshPrices(pctx); err != nil {
 			s.Log.Warn("prices after upstream update", "upstream", cfg.Name, "provider", provider, "err", err)
+		} else {
+			repriced = true
+		}
+		cancel()
+	}
+	if !repriced {
+		rctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		if _, err := s.Ledger.Reprice(rctx, s.Proxy.Cost); err != nil {
+			s.Log.Warn("reprice after upstream update", "upstream", cfg.Name, "err", err)
 		}
 		cancel()
 	}

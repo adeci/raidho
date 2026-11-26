@@ -73,9 +73,6 @@ func TestNormalize(t *testing.T) {
 			t.Errorf("Normalize(%q) = %q, want %q", in, got, want)
 		}
 	}
-	if got := Key("Anthropic", "claude-opus-5-5[1m]"); got != "anthropic/claude-opus-5-5" {
-		t.Errorf("Key = %q", got)
-	}
 }
 
 func TestRefresh(t *testing.T) {
@@ -97,9 +94,15 @@ func TestRefresh(t *testing.T) {
 		t.Fatalf("empty refresh sent %d requests, table=%d", len(src.conditions), len(p.Table()))
 	}
 
+	if p.HasProvider("anthropic") || p.HasProvider("") || p.HasProvider(upstream.PriceFree) {
+		t.Fatal("HasProvider should be false before any fetch")
+	}
 	providers := []string{"anthropic", "Anthropic", "no-such-provider"}
 	if err := p.Refresh(ctx, providers); err != nil {
 		t.Fatalf("first refresh: %v", err)
+	}
+	if !p.HasProvider("anthropic") || !p.HasProvider(" Anthropic ") || p.HasProvider("openai") || p.HasProvider(upstream.PriceFree) {
+		t.Fatal("HasProvider mismatch after anthropic fetch")
 	}
 	if got := len(p.Table()); got != 3 {
 		t.Fatalf("table has %d models, want all 3 anthropic models", got)
@@ -141,8 +144,11 @@ func TestRefresh(t *testing.T) {
 	}
 
 	src.broken = true
-	if err := p.Refresh(ctx, providers); err == nil {
+	if err := p.Refresh(ctx, append(providers, "openai", "xai")); err == nil {
 		t.Fatal("broken fetch succeeded")
+	}
+	if p.HasProvider("xai") || !p.HasProvider("openai") {
+		t.Error("failed fetch should not mark xai loaded and should keep openai loaded")
 	}
 	if s := p.Status(); s.Error == "" || s.ErrorAt.IsZero() || s.Models != 5 {
 		t.Errorf("status after failure = %+v", s)
@@ -157,7 +163,7 @@ func TestRefresh(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := again.Lookup("anthropic", "claude-haiku-5-5"); !ok || again.Status().ETag != `"v1"` {
+	if _, ok := again.Lookup("anthropic", "claude-haiku-5-5"); !ok || again.Status().ETag != `"v1"` || !again.HasProvider("openai") || again.HasProvider("xai") {
 		t.Errorf("reloaded status = %+v", again.Status())
 	}
 }
@@ -217,6 +223,14 @@ func TestCost(t *testing.T) {
 		Provider: "xai",
 		Rates:    Rates{Input: 2, Output: 6, CacheRead: 0.5, CacheWrite: 2},
 	}
+	table["openrouter/anthropic/claude-opus-5-5"] = Price{
+		Provider: "openrouter",
+		Rates:    Rates{Input: 4, Output: 20, CacheRead: 0.2, CacheWrite: 5},
+	}
+	table["amazon-bedrock/claude-sonnet-4-5"] = Price{
+		Provider: "amazon-bedrock",
+		Rates:    Rates{Input: 3, Output: 15, CacheRead: 0.3, CacheWrite: 3.75},
+	}
 	p := &Prices{table: table}
 	tok := func(in, cr, cw, cwl, out int64) usage.Tokens {
 		return usage.Tokens{Input: &in, CacheRead: &cr, CacheWrite: &cw, CacheWriteLong: &cwl, Output: &out}
@@ -269,6 +283,17 @@ func TestCost(t *testing.T) {
 			// Non-OpenAI Responses provider does not apply OpenAI's 2.5× multiplier.
 			name: "non-openai responses long write uses cache-write rate", provider: "xai", model: "grok-4.7",
 			format: upstream.Responses, tokens: tok(1000, 0, 0, 1000, 0), want: new(int64(4000)),
+		},
+		{
+			// Messages traffic priced via openrouter still applies Anthropic's 2× 1 h write rate:
+			// 1000×4 + 1000×(2×4) = 12000 (not 1000×4 + 1000×5 = 9000).
+			name: "openrouter messages 1 h write uses 2x input", provider: "openrouter", model: "anthropic/claude-opus-5-5",
+			format: upstream.Messages, tokens: tok(1000, 0, 0, 1000, 0), want: new(int64(12000)),
+		},
+		{
+			// Messages traffic priced via amazon-bedrock: 1000×3 + 1000×(2×3) = 9000.
+			name: "bedrock messages 1 h write uses 2x input", provider: "amazon-bedrock", model: "claude-sonnet-4-5",
+			format: upstream.Messages, tokens: tok(1000, 0, 0, 1000, 0), want: new(int64(9000)),
 		},
 		{
 			name: "unknown model is unpriced", provider: "openai", model: "gpt-9",
