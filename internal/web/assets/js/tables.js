@@ -1,5 +1,5 @@
 import { h, s, glyph, element, oauthKinds, countdown } from "./dom.js";
-import { int, plural, tok, usd, money, perM, pct, ago, ms, now, hms, stamp, dur } from "./fmt.js";
+import { int, tok, usd, money, perM, pct, ago, ms, now, hms, stamp, dur } from "./fmt.js";
 
 // els maps upstream names to their element. Only the accounts list tells
 // which static upstreams are local servers.
@@ -234,35 +234,6 @@ export function keysTable(list, { revokedOpen = false, onToggleRevoked } = {}) {
   const main = h("table", keysHead(), h("tbody", active.length ? keysRows(active) : emptyRow(9, revoked.length ? "No active keys." : "No keys.")));
   if (!revoked.length) return main;
   return [main, revokedDrawer(revoked.length, h("table", keysHead(), h("tbody", keysRows(revoked))), { open: revokedOpen, onToggle: onToggleRevoked })];
-}
-
-export function keyUsageTable(list, onPick, { showRevoked = false, onToggleRevoked } = {}) {
-  const labels = keyLabels(list);
-  const used = list.filter(k => k.today.attempts || k.month.attempts)
-    .sort((a, b) => b.today.cost_micros - a.today.cost_micros || b.today.requests - a.today.requests || b.today.attempts - a.today.attempts
-      || b.month.cost_micros - a.month.cost_micros || b.month.attempts - a.month.attempts || !!a.revoked_at - !!b.revoked_at || a.name.localeCompare(b.name));
-  const hiddenRevoked = used.filter(k => k.revoked_at && !k.today.attempts);
-  const shown = showRevoked ? used : used.filter(k => !k.revoked_at || k.today.attempts > 0);
-  const table = h("table",
-    h("thead", h("tr", h("th", "key"), h("th.n", "req"), h("th.n", "sess"), h("th.n", { title: "incl. cache" }, "in"), h("th.n", "out"),
-      h("th.n", "cache"), h("th.n", "today"), h("th.n", "month"))),
-    h("tbody", shown.length ? shown.map(k => {
-      const label = labels.get(k.id) || k.name;
-      const revSub = k.revoked_at ? (label !== k.name ? `revoked · #${k.id}` : "revoked") : null;
-      return h("tr", { class: k.revoked_at ? "click gone" : "click", title: k.revoked_at ? "revoked " + stamp(k.revoked_at) : null, onclick: () => onPick(k, label) },
-        h("td.m", { title: k.revoked_at ? `${k.name} · revoked ${stamp(k.revoked_at)}` : k.name }, k.name, revSub ? h("div.sub", revSub) : null),
-        h("td.n", int(k.today.requests)), h("td.n", int(k.today.sessions)), h("td.n", tok(prompt(k.today))), h("td.n", tok(k.today.output)),
-        h("td.n.dim", cacheShare(k.today)),
-        costCell(k.today), costCell(k.month));
-    }) : emptyRow(8, hiddenRevoked.length ? "No usage today." : "No usage this month.")));
-  if (!hiddenRevoked.length) return { table, meta: null };
-  const count = plural(hiddenRevoked.length, "revoked key");
-  const meta = [
-    showRevoked ? `showing ${count} with no usage today · ` : `${count} with no usage today · `,
-    onToggleRevoked ? [h("button.link", { type: "button", onclick: onToggleRevoked }, showRevoked ? "hide" : "show"), " · "] : null,
-    h("a", { href: "#usage?by=key&since=month" }, "month history"),
-  ];
-  return { table, meta };
 }
 
 export function usageTable(groups, total, by, onPick) {

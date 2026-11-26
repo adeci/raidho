@@ -196,6 +196,27 @@ func (s *Server) usage(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, UsageResponse{Now: s.Now(), Since: f.Since, Until: f.Until, By: by, Groups: groups, Total: total})
 }
 
+func (s *Server) usageSeries(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	span := cmp.Or(q.Get("span"), "7d")
+	if !ledger.ValidUsageSeriesSpan(span) {
+		writeError(w, http.StatusBadRequest, "span: want 24h, 7d or 30d")
+		return
+	}
+	by := cmp.Or(q.Get("by"), "key")
+	if by != "key" && by != "model" {
+		writeError(w, http.StatusBadRequest, "by: want key or model")
+		return
+	}
+	res, err := s.Ledger.UsageSeries(r.Context(), span, by)
+	if err != nil {
+		s.writeFailure(w, r, err)
+		return
+	}
+	res.Now = s.Now()
+	writeJSON(w, http.StatusOK, res)
+}
+
 type RequestsResponse struct {
 	Now      time.Time        `json:"now"`
 	Attempts []ledger.Attempt `json:"attempts"`

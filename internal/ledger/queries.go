@@ -1,9 +1,11 @@
 package ledger
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -39,7 +41,9 @@ const (
 	failedCond = `a.outcome IN ('failed', 'truncated', 'upstream_error', 'rejected')`
 	// unpricedCond must match the attempts_unpriced partial index.
 	unpricedCond = `a.cost_micros IS NULL AND (a.input IS NOT NULL OR a.output IS NOT NULL)`
-	totalsCols   = `COUNT(DISTINCT a.request_id), COUNT(*), COUNT(DISTINCT NULLIF(a.session, '')),
+	// tokensSum sums the disjoint token classes; output already includes reasoning.
+	tokensSum  = `COALESCE(SUM(a.input), 0) + COALESCE(SUM(a.cache_read), 0) + COALESCE(SUM(a.cache_write), 0) + COALESCE(SUM(a.cache_write_long), 0) + COALESCE(SUM(a.output), 0)`
+	totalsCols = `COUNT(DISTINCT a.request_id), COUNT(*), COUNT(DISTINCT NULLIF(a.session, '')),
 		COALESCE(SUM(a.input), 0), COALESCE(SUM(a.cache_read), 0), COALESCE(SUM(a.cache_write), 0),
 		COALESCE(SUM(a.cache_write_long), 0), COALESCE(SUM(a.output), 0), COALESCE(SUM(a.reasoning), 0),
 		COALESCE(SUM(a.cost_micros), 0), COALESCE(SUM(` + unpricedCond + `), 0), COALESCE(SUM(` + failedCond + `), 0)`
@@ -163,14 +167,16 @@ func ValidActivitySpan(span string) bool {
 	return false
 }
 
-// Minute.Attempts is by upstream. Router rejections count only in Rejected,
-// Failed and Events.
+// Minute.Attempts, TokensByUpstream and CostByUpstream are by upstream. Router
+// rejections count only in Rejected, Failed and Events.
 type Minute struct {
-	T        time.Time        `json:"t"`
-	Attempts map[string]int64 `json:"attempts"`
-	Rejected int64            `json:"rejected"`
-	Failed   int64            `json:"failed"`
-	Events   Events           `json:"events"`
+	T                time.Time        `json:"t"`
+	Attempts         map[string]int64 `json:"attempts"`
+	TokensByUpstream map[string]int64 `json:"tokens_by_upstream,omitempty"`
+	CostByUpstream   map[string]int64 `json:"cost_by_upstream,omitempty"`
+	Rejected         int64            `json:"rejected"`
+	Failed           int64            `json:"failed"`
+	Events           Events           `json:"events"`
 }
 
 type Quarter struct {
@@ -216,80 +222,104 @@ func (l *Ledger) OverviewSpan(ctx context.Context, span string) (Overview, error
 	return o, nil
 }
 
-func (l *Ledger) activity(ctx context.Context, now time.Time, span string) (Activity, error) {
-	var (
-		buckets  []Minute
-		bucketMS int64
-		err      error
-	)
+type bucketWindow struct {
+	start    time.Time
+	end      time.Time
+	bucketMS int64
+	times    []time.Time
+	dayIndex map[string]int // non-nil only for local-day spans ("30d")
+}
+
+func newBucketWindow(now time.Time, span string) (bucketWindow, error) {
+	fixed := func(bucket time.Duration, count int) bucketWindow {
+		end := now.Truncate(bucket).Add(bucket)
+		start := end.Add(-time.Duration(count) * bucket)
+		times := make([]time.Time, count)
+		for i := range times {
+			times[i] = start.Add(time.Duration(i) * bucket)
+		}
+		return bucketWindow{start: start, end: end, bucketMS: bucket.Milliseconds(), times: times}
+	}
 	switch span {
 	case "1h":
-		bucketMS = time.Minute.Milliseconds()
-		buckets, err = l.fixedBuckets(ctx, now, time.Minute, 60)
+		return fixed(time.Minute, 60), nil
 	case "6h":
-		bucketMS = (10 * time.Minute).Milliseconds()
-		buckets, err = l.fixedBuckets(ctx, now, 10*time.Minute, 36)
+		return fixed(10*time.Minute, 36), nil
 	case "24h":
-		bucketMS = (30 * time.Minute).Milliseconds()
-		buckets, err = l.fixedBuckets(ctx, now, 30*time.Minute, 48)
+		return fixed(30*time.Minute, 48), nil
 	case "7d":
-		bucketMS = (3 * time.Hour).Milliseconds()
-		buckets, err = l.fixedBuckets(ctx, now, 3*time.Hour, 56)
+		return fixed(3*time.Hour, 56), nil
 	case "30d":
-		bucketMS = (24 * time.Hour).Milliseconds()
-		buckets, err = l.dayBuckets(ctx, now)
+		today := StartOfDay(now)
+		start := today.AddDate(0, 0, -29)
+		end := today.AddDate(0, 0, 1)
+		times := make([]time.Time, 30)
+		index := make(map[string]int, 30)
+		for i := range times {
+			d := start.AddDate(0, 0, i)
+			times[i] = d
+			index[d.Format(time.DateOnly)] = i
+		}
+		return bucketWindow{
+			start: start, end: end, bucketMS: (24 * time.Hour).Milliseconds(),
+			times: times, dayIndex: index,
+		}, nil
 	default:
-		return Activity{}, fmt.Errorf("activity span %q: want 1h, 6h, 24h, 7d or 30d", span)
+		return bucketWindow{}, fmt.Errorf("activity span %q: want 1h, 6h, 24h, 7d or 30d", span)
+	}
+}
+
+func (l *Ledger) activity(ctx context.Context, now time.Time, span string) (Activity, error) {
+	w, err := newBucketWindow(now, span)
+	if err != nil {
+		return Activity{}, err
+	}
+	var buckets []Minute
+	if w.dayIndex != nil {
+		buckets, err = l.dayBuckets(ctx, w)
+	} else {
+		buckets, err = l.fixedBuckets(ctx, w)
 	}
 	if err != nil {
 		return Activity{}, err
 	}
-	return Activity{Span: span, BucketMS: bucketMS, Buckets: buckets}, nil
+	return Activity{Span: span, BucketMS: w.bucketMS, Buckets: buckets}, nil
 }
 
-func (l *Ledger) fixedBuckets(ctx context.Context, now time.Time, bucket time.Duration, count int) ([]Minute, error) {
-	end := now.Truncate(bucket).Add(bucket)
-	start := end.Add(-time.Duration(count) * bucket)
-	bucketMS := bucket.Milliseconds()
-	out := make([]Minute, count)
-	for i := range out {
-		out[i] = Minute{T: start.Add(time.Duration(i) * bucket), Attempts: map[string]int64{}}
+func (l *Ledger) fixedBuckets(ctx context.Context, w bucketWindow) ([]Minute, error) {
+	out := make([]Minute, len(w.times))
+	for i, t := range w.times {
+		out[i] = Minute{T: t, Attempts: map[string]int64{}}
 	}
 	rows, err := l.db.QueryContext(ctx, `
-		SELECT (a.ts - ?) / ?, a.upstream, COUNT(*), COALESCE(SUM(`+failedCond+`), 0), `+eventCols+`
+		SELECT (a.ts - ?) / ?, a.upstream, COUNT(*), COALESCE(SUM(`+failedCond+`), 0), `+tokensSum+`, COALESCE(SUM(a.cost_micros), 0), `+eventCols+`
 		FROM attempts a WHERE a.ts >= ? AND a.ts < ? GROUP BY 1, 2`,
-		start.UnixMilli(), bucketMS, start.UnixMilli(), end.UnixMilli())
+		w.start.UnixMilli(), w.bucketMS, w.start.UnixMilli(), w.end.UnixMilli())
 	if err != nil {
 		return nil, fmt.Errorf("activity buckets: %w", err)
 	}
 	defer rows.Close()
 	for rows.Next() {
-		var i, n, failed int64
+		var i, n, failed, tok, cost int64
 		var name string
 		var ev Events
-		if err := rows.Scan(append([]any{&i, &name, &n, &failed}, ev.dest()...)...); err != nil {
+		if err := rows.Scan(append([]any{&i, &name, &n, &failed, &tok, &cost}, ev.dest()...)...); err != nil {
 			return nil, fmt.Errorf("activity buckets: %w", err)
 		}
-		if i < 0 || i >= int64(count) {
+		if i < 0 || i >= int64(len(out)) {
 			continue
 		}
-		addBucketRow(&out[i], name, n, failed, ev)
+		addBucketRow(&out[i], name, n, failed, tok, cost, ev)
 	}
 	return out, rows.Err()
 }
 
-func (l *Ledger) dayBuckets(ctx context.Context, now time.Time) ([]Minute, error) {
-	today := StartOfDay(now)
-	start := today.AddDate(0, 0, -29)
-	end := today.AddDate(0, 0, 1)
-	out := make([]Minute, 30)
-	index := make(map[string]int, 30)
-	for i := range out {
-		d := start.AddDate(0, 0, i)
-		out[i] = Minute{T: d, Attempts: map[string]int64{}}
-		index[d.Format(time.DateOnly)] = i
+func (l *Ledger) dayBuckets(ctx context.Context, w bucketWindow) ([]Minute, error) {
+	out := make([]Minute, len(w.times))
+	for i, t := range w.times {
+		out[i] = Minute{T: t, Attempts: map[string]int64{}}
 	}
-	expr, ok, err := l.dayExpr(ctx, Filter{Since: start, Until: end})
+	expr, ok, err := l.dayExpr(ctx, Filter{Since: w.start, Until: w.end})
 	if err != nil {
 		return nil, err
 	}
@@ -297,34 +327,46 @@ func (l *Ledger) dayBuckets(ctx context.Context, now time.Time) ([]Minute, error
 		return out, nil
 	}
 	rows, err := l.db.QueryContext(ctx, `
-		SELECT `+expr+`, a.upstream, COUNT(*), COALESCE(SUM(`+failedCond+`), 0), `+eventCols+`
+		SELECT `+expr+`, a.upstream, COUNT(*), COALESCE(SUM(`+failedCond+`), 0), `+tokensSum+`, COALESCE(SUM(a.cost_micros), 0), `+eventCols+`
 		FROM attempts a WHERE a.ts >= ? AND a.ts < ? GROUP BY 1, 2`,
-		start.UnixMilli(), end.UnixMilli())
+		w.start.UnixMilli(), w.end.UnixMilli())
 	if err != nil {
 		return nil, fmt.Errorf("activity daily buckets: %w", err)
 	}
 	defer rows.Close()
 	for rows.Next() {
 		var day, name string
-		var n, failed int64
+		var n, failed, tok, cost int64
 		var ev Events
-		if err := rows.Scan(append([]any{&day, &name, &n, &failed}, ev.dest()...)...); err != nil {
+		if err := rows.Scan(append([]any{&day, &name, &n, &failed, &tok, &cost}, ev.dest()...)...); err != nil {
 			return nil, fmt.Errorf("activity daily buckets: %w", err)
 		}
-		i, ok := index[day]
+		i, ok := w.dayIndex[day]
 		if !ok {
 			continue
 		}
-		addBucketRow(&out[i], name, n, failed, ev)
+		addBucketRow(&out[i], name, n, failed, tok, cost, ev)
 	}
 	return out, rows.Err()
 }
 
-func addBucketRow(m *Minute, upstream string, n, failed int64, ev Events) {
+func addBucketRow(m *Minute, upstream string, n, failed, tok, cost int64, ev Events) {
 	if upstream == "" {
 		m.Rejected += n
 	} else {
 		m.Attempts[upstream] += n
+		if tok > 0 {
+			if m.TokensByUpstream == nil {
+				m.TokensByUpstream = map[string]int64{}
+			}
+			m.TokensByUpstream[upstream] += tok
+		}
+		if cost > 0 {
+			if m.CostByUpstream == nil {
+				m.CostByUpstream = map[string]int64{}
+			}
+			m.CostByUpstream[upstream] += cost
+		}
 	}
 	m.Failed += failed
 	m.Events.Overloaded += ev.Overloaded
@@ -475,6 +517,413 @@ func (l *Ledger) dayExpr(ctx context.Context, f Filter) (expr string, ok bool, e
 	}
 	fmt.Fprintf(&b, ` ELSE date(a.ts / 1000 + (%d), 'unixepoch') END`, spans[len(spans)-1].offset)
 	return b.String(), true, nil
+}
+
+// ValidUsageSeriesSpan reports whether span is a supported UsageSeries timeframe.
+func ValidUsageSeriesSpan(span string) bool {
+	switch span {
+	case "24h", "7d", "30d":
+		return true
+	}
+	return false
+}
+
+type UsageSeries struct {
+	Now      time.Time         `json:"now"`
+	Span     string            `json:"span"`
+	By       string            `json:"by"`
+	BucketMS int64             `json:"bucket_ms"`
+	Buckets  []int64           `json:"buckets"`
+	Items    []UsageSeriesItem `json:"items"`
+	Flame    []FlameGroup      `json:"flame"`
+}
+
+type UsageSeriesItem struct {
+	Key        string  `json:"key"`
+	Upstream   string  `json:"upstream,omitempty"`
+	RevokedAt  int64   `json:"revoked_at,omitempty"`
+	Requests   int64   `json:"requests"`
+	Attempts   int64   `json:"attempts"`
+	Input      int64   `json:"input"`
+	CacheRead  int64   `json:"cache_read"`
+	CacheWrite int64   `json:"cache_write"`
+	Output     int64   `json:"output"`
+	Tokens     int64   `json:"tokens"`
+	CostMicros int64   `json:"cost_micros"`
+	Unpriced   int64   `json:"unpriced,omitempty"`
+	SeriesReq  []int64 `json:"series_req"`
+	SeriesTok  []int64 `json:"series_tok"`
+	SeriesCost []int64 `json:"series_cost"`
+}
+
+type FlameGroup struct {
+	Label      string      `json:"label"`
+	Upstream   string      `json:"upstream,omitempty"`
+	RevokedAt  int64       `json:"revoked_at,omitempty"`
+	Requests   int64       `json:"requests"`
+	Tokens     int64       `json:"tokens"`
+	CostMicros int64       `json:"cost_micros"`
+	Children   []FlameLeaf `json:"children"`
+}
+
+type FlameLeaf struct {
+	Label      string `json:"label"`
+	Upstream   string `json:"upstream,omitempty"`
+	Requests   int64  `json:"requests"`
+	Tokens     int64  `json:"tokens"`
+	CostMicros int64  `json:"cost_micros"`
+}
+
+const usageSeriesFilter = `a.ts >= ? AND a.ts < ? AND a.upstream != '' AND a.model != ''`
+
+// UsageSeries returns bucketed usage time series and a two-tier flame breakdown
+// over span ("24h", "7d", or "30d", default "7d") grouped by "key" or "model"
+// (default "key"). Router rejections (empty upstream or model) are excluded so
+// items, series and flame leaves stay consistent across groupings.
+func (l *Ledger) UsageSeries(ctx context.Context, span, by string) (UsageSeries, error) {
+	span = cmp.Or(span, "7d")
+	if !ValidUsageSeriesSpan(span) {
+		return UsageSeries{}, fmt.Errorf("usage series span %q: want 24h, 7d or 30d", span)
+	}
+	by = cmp.Or(by, "key")
+	if by != "key" && by != "model" {
+		return UsageSeries{}, fmt.Errorf("usage series by %q: want key or model", by)
+	}
+	now := l.now()
+	w, err := newBucketWindow(now, span)
+	if err != nil {
+		return UsageSeries{}, err
+	}
+	buckets := make([]int64, len(w.times))
+	for i, t := range w.times {
+		buckets[i] = t.UnixMilli()
+	}
+	out := UsageSeries{
+		Now:      now,
+		Span:     span,
+		By:       by,
+		BucketMS: w.bucketMS,
+		Buckets:  buckets,
+		Items:    []UsageSeriesItem{},
+		Flame:    []FlameGroup{},
+	}
+	switch by {
+	case "key":
+		err = l.usageSeriesByKey(ctx, w, &out)
+	case "model":
+		err = l.usageSeriesByModel(ctx, w, &out)
+	}
+	if err != nil {
+		return UsageSeries{}, err
+	}
+	sortUsageSeries(&out)
+	return out, nil
+}
+
+func (l *Ledger) seriesBucketExpr(ctx context.Context, w bucketWindow) (expr string, args []any, ok bool, err error) {
+	if w.dayIndex != nil {
+		dayCol, ok, err := l.dayExpr(ctx, Filter{Since: w.start, Until: w.end})
+		if err != nil || !ok {
+			return "", nil, ok, err
+		}
+		return dayCol, []any{w.start.UnixMilli(), w.end.UnixMilli()}, true, nil
+	}
+	return `(a.ts - ?) / ?`, []any{w.start.UnixMilli(), w.bucketMS, w.start.UnixMilli(), w.end.UnixMilli()}, true, nil
+}
+
+func (l *Ledger) usageSeriesByKey(ctx context.Context, w bucketWindow, out *UsageSeries) error {
+	startMS, endMS := w.start.UnixMilli(), w.end.UnixMilli()
+	n := len(w.times)
+
+	// The unary + keeps the planner on the ts index rather than scanning keys.
+	rows, err := l.db.QueryContext(ctx, `
+		SELECT a.key_id, COALESCE(`+keyNameExpr+`, '(none)'), COALESCE(k.revoked_at, 0),
+			COUNT(DISTINCT a.request_id), COUNT(*),
+			COALESCE(SUM(a.input), 0), COALESCE(SUM(a.cache_read), 0),
+			COALESCE(SUM(a.cache_write), 0) + COALESCE(SUM(a.cache_write_long), 0),
+			COALESCE(SUM(a.output), 0), COALESCE(SUM(a.cost_micros), 0),
+			COALESCE(SUM(`+unpricedCond+`), 0)
+		FROM attempts a`+keyJoin+`
+		WHERE `+usageSeriesFilter+`
+		GROUP BY +a.key_id`, startMS, endMS)
+	if err != nil {
+		return fmt.Errorf("usage series by key: %w", err)
+	}
+	byID := map[sql.NullInt64]int{}
+	for rows.Next() {
+		var keyID sql.NullInt64
+		var item UsageSeriesItem
+		if err := rows.Scan(
+			&keyID, &item.Key, &item.RevokedAt,
+			&item.Requests, &item.Attempts,
+			&item.Input, &item.CacheRead, &item.CacheWrite,
+			&item.Output, &item.CostMicros, &item.Unpriced,
+		); err != nil {
+			rows.Close()
+			return fmt.Errorf("usage series by key: %w", err)
+		}
+		item.Tokens = item.Input + item.CacheRead + item.CacheWrite + item.Output
+		item.SeriesReq = make([]int64, n)
+		item.SeriesTok = make([]int64, n)
+		item.SeriesCost = make([]int64, n)
+		byID[keyID] = len(out.Items)
+		out.Items = append(out.Items, item)
+		out.Flame = append(out.Flame, FlameGroup{
+			Label:      item.Key,
+			RevokedAt:  item.RevokedAt,
+			Requests:   item.Requests,
+			Tokens:     item.Tokens,
+			CostMicros: item.CostMicros,
+			Children:   []FlameLeaf{},
+		})
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return fmt.Errorf("usage series by key: %w", err)
+	}
+	rows.Close()
+	if len(out.Items) == 0 {
+		return nil
+	}
+
+	bucketCol, args, ok, err := l.seriesBucketExpr(ctx, w)
+	if err != nil {
+		return err
+	}
+	if ok {
+		srows, err := l.db.QueryContext(ctx, `
+			SELECT `+bucketCol+`, a.key_id,
+				COUNT(DISTINCT a.request_id), `+tokensSum+`, COALESCE(SUM(a.cost_micros), 0)
+			FROM attempts a
+			WHERE `+usageSeriesFilter+`
+			GROUP BY 1, +a.key_id`, args...)
+		if err != nil {
+			return fmt.Errorf("usage series buckets by key: %w", err)
+		}
+		for srows.Next() {
+			var keyID sql.NullInt64
+			var req, tok, cost int64
+			var b int
+			var valid bool
+			if w.dayIndex != nil {
+				var day string
+				if err := srows.Scan(&day, &keyID, &req, &tok, &cost); err != nil {
+					srows.Close()
+					return fmt.Errorf("usage series buckets by key: %w", err)
+				}
+				b, valid = w.dayIndex[day]
+			} else {
+				var i int64
+				if err := srows.Scan(&i, &keyID, &req, &tok, &cost); err != nil {
+					srows.Close()
+					return fmt.Errorf("usage series buckets by key: %w", err)
+				}
+				b, valid = int(i), i >= 0 && i < int64(n)
+			}
+			if !valid {
+				continue
+			}
+			if idx, found := byID[keyID]; found {
+				out.Items[idx].SeriesReq[b] += req
+				out.Items[idx].SeriesTok[b] += tok
+				out.Items[idx].SeriesCost[b] += cost
+			}
+		}
+		if err := srows.Err(); err != nil {
+			srows.Close()
+			return fmt.Errorf("usage series buckets by key: %w", err)
+		}
+		srows.Close()
+	}
+
+	frows, err := l.db.QueryContext(ctx, `
+		SELECT a.key_id, a.model, MAX(a.upstream),
+			COUNT(DISTINCT a.request_id), `+tokensSum+`, COALESCE(SUM(a.cost_micros), 0)
+		FROM attempts a
+		WHERE `+usageSeriesFilter+`
+		GROUP BY +a.key_id, a.model`, startMS, endMS)
+	if err != nil {
+		return fmt.Errorf("usage series flame by key: %w", err)
+	}
+	defer frows.Close()
+	for frows.Next() {
+		var keyID sql.NullInt64
+		var leaf FlameLeaf
+		if err := frows.Scan(&keyID, &leaf.Label, &leaf.Upstream, &leaf.Requests, &leaf.Tokens, &leaf.CostMicros); err != nil {
+			return fmt.Errorf("usage series flame by key: %w", err)
+		}
+		if idx, found := byID[keyID]; found {
+			out.Flame[idx].Children = append(out.Flame[idx].Children, leaf)
+		}
+	}
+	return frows.Err()
+}
+
+func (l *Ledger) usageSeriesByModel(ctx context.Context, w bucketWindow, out *UsageSeries) error {
+	startMS, endMS := w.start.UnixMilli(), w.end.UnixMilli()
+	n := len(w.times)
+
+	rows, err := l.db.QueryContext(ctx, `
+		SELECT a.model, MAX(a.upstream),
+			COUNT(DISTINCT a.request_id), COUNT(*),
+			COALESCE(SUM(a.input), 0), COALESCE(SUM(a.cache_read), 0),
+			COALESCE(SUM(a.cache_write), 0) + COALESCE(SUM(a.cache_write_long), 0),
+			COALESCE(SUM(a.output), 0), COALESCE(SUM(a.cost_micros), 0),
+			COALESCE(SUM(`+unpricedCond+`), 0)
+		FROM attempts a
+		WHERE `+usageSeriesFilter+`
+		GROUP BY a.model`, startMS, endMS)
+	if err != nil {
+		return fmt.Errorf("usage series by model: %w", err)
+	}
+	byModel := map[string]int{}
+	for rows.Next() {
+		var item UsageSeriesItem
+		if err := rows.Scan(
+			&item.Key, &item.Upstream,
+			&item.Requests, &item.Attempts,
+			&item.Input, &item.CacheRead, &item.CacheWrite,
+			&item.Output, &item.CostMicros, &item.Unpriced,
+		); err != nil {
+			rows.Close()
+			return fmt.Errorf("usage series by model: %w", err)
+		}
+		item.Tokens = item.Input + item.CacheRead + item.CacheWrite + item.Output
+		item.SeriesReq = make([]int64, n)
+		item.SeriesTok = make([]int64, n)
+		item.SeriesCost = make([]int64, n)
+		byModel[item.Key] = len(out.Items)
+		out.Items = append(out.Items, item)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return fmt.Errorf("usage series by model: %w", err)
+	}
+	rows.Close()
+	if len(out.Items) == 0 {
+		return nil
+	}
+
+	bucketCol, args, ok, err := l.seriesBucketExpr(ctx, w)
+	if err != nil {
+		return err
+	}
+	if ok {
+		srows, err := l.db.QueryContext(ctx, `
+			SELECT `+bucketCol+`, a.model,
+				COUNT(DISTINCT a.request_id), `+tokensSum+`, COALESCE(SUM(a.cost_micros), 0)
+			FROM attempts a
+			WHERE `+usageSeriesFilter+`
+			GROUP BY 1, a.model`, args...)
+		if err != nil {
+			return fmt.Errorf("usage series buckets by model: %w", err)
+		}
+		for srows.Next() {
+			var model string
+			var req, tok, cost int64
+			var b int
+			var valid bool
+			if w.dayIndex != nil {
+				var day string
+				if err := srows.Scan(&day, &model, &req, &tok, &cost); err != nil {
+					srows.Close()
+					return fmt.Errorf("usage series buckets by model: %w", err)
+				}
+				b, valid = w.dayIndex[day]
+			} else {
+				var i int64
+				if err := srows.Scan(&i, &model, &req, &tok, &cost); err != nil {
+					srows.Close()
+					return fmt.Errorf("usage series buckets by model: %w", err)
+				}
+				b, valid = int(i), i >= 0 && i < int64(n)
+			}
+			if !valid {
+				continue
+			}
+			if idx, found := byModel[model]; found {
+				out.Items[idx].SeriesReq[b] += req
+				out.Items[idx].SeriesTok[b] += tok
+				out.Items[idx].SeriesCost[b] += cost
+			}
+		}
+		if err := srows.Err(); err != nil {
+			srows.Close()
+			return fmt.Errorf("usage series buckets by model: %w", err)
+		}
+		srows.Close()
+	}
+
+	grows, err := l.db.QueryContext(ctx, `
+		SELECT a.upstream,
+			COUNT(DISTINCT a.request_id), `+tokensSum+`, COALESCE(SUM(a.cost_micros), 0)
+		FROM attempts a
+		WHERE `+usageSeriesFilter+`
+		GROUP BY a.upstream`, startMS, endMS)
+	if err != nil {
+		return fmt.Errorf("usage series flame groups: %w", err)
+	}
+	byUp := map[string]int{}
+	for grows.Next() {
+		var g FlameGroup
+		if err := grows.Scan(&g.Label, &g.Requests, &g.Tokens, &g.CostMicros); err != nil {
+			grows.Close()
+			return fmt.Errorf("usage series flame groups: %w", err)
+		}
+		g.Upstream = g.Label
+		g.Children = []FlameLeaf{}
+		byUp[g.Label] = len(out.Flame)
+		out.Flame = append(out.Flame, g)
+	}
+	if err := grows.Err(); err != nil {
+		grows.Close()
+		return fmt.Errorf("usage series flame groups: %w", err)
+	}
+	grows.Close()
+
+	lrows, err := l.db.QueryContext(ctx, `
+		SELECT a.upstream, a.model,
+			COUNT(DISTINCT a.request_id), `+tokensSum+`, COALESCE(SUM(a.cost_micros), 0)
+		FROM attempts a
+		WHERE `+usageSeriesFilter+`
+		GROUP BY a.upstream, a.model`, startMS, endMS)
+	if err != nil {
+		return fmt.Errorf("usage series flame leaves: %w", err)
+	}
+	defer lrows.Close()
+	for lrows.Next() {
+		var leaf FlameLeaf
+		if err := lrows.Scan(&leaf.Upstream, &leaf.Label, &leaf.Requests, &leaf.Tokens, &leaf.CostMicros); err != nil {
+			return fmt.Errorf("usage series flame leaves: %w", err)
+		}
+		if idx, found := byUp[leaf.Upstream]; found {
+			out.Flame[idx].Children = append(out.Flame[idx].Children, leaf)
+		}
+	}
+	return lrows.Err()
+}
+
+func compareUsageRank(aCost, aTok, aReq int64, aLabel string, bCost, bTok, bReq int64, bLabel string) int {
+	return cmp.Or(
+		cmp.Compare(bCost, aCost),
+		cmp.Compare(bTok, aTok),
+		cmp.Compare(bReq, aReq),
+		cmp.Compare(aLabel, bLabel),
+	)
+}
+
+func sortUsageSeries(out *UsageSeries) {
+	slices.SortFunc(out.Items, func(a, b UsageSeriesItem) int {
+		return compareUsageRank(a.CostMicros, a.Tokens, a.Requests, a.Key, b.CostMicros, b.Tokens, b.Requests, b.Key)
+	})
+	for i := range out.Flame {
+		slices.SortFunc(out.Flame[i].Children, func(a, b FlameLeaf) int {
+			return compareUsageRank(a.CostMicros, a.Tokens, a.Requests, a.Label, b.CostMicros, b.Tokens, b.Requests, b.Label)
+		})
+	}
+	slices.SortFunc(out.Flame, func(a, b FlameGroup) int {
+		return compareUsageRank(a.CostMicros, a.Tokens, a.Requests, a.Label, b.CostMicros, b.Tokens, b.Requests, b.Label)
+	})
 }
 
 type Attempt struct {

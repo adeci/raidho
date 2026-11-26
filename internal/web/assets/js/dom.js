@@ -12,7 +12,12 @@ function build(el, attrs, kids) {
   for (const [k, v] of Object.entries(attrs || {})) {
     if (v === null || v === undefined || v === false) continue;
     if (k.startsWith("on")) el.addEventListener(k.slice(2), v);
-    else if (k === "style") Object.assign(el.style, v);
+    else if (k === "style") {
+      for (const [sk, sv] of Object.entries(v)) {
+        if (sk.startsWith("--")) el.style.setProperty(sk, sv);
+        else el.style[sk] = sv;
+      }
+    }
     else if (k === "class") el.classList.add(...String(v).split(" ").filter(Boolean));
     else if (k === "value" || k === "checked" || k === "disabled") el[k] = v;
     else el.setAttribute(k, v === true ? "" : v);

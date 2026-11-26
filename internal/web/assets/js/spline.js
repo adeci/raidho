@@ -1,0 +1,510 @@
+import { h, s, fill } from "./dom.js";
+
+const f2 = n => (Math.abs(n) < 1e-6 ? "0" : n.toFixed(2));
+
+// monotoneTangents computes Fritsch-Carlson monotone cubic Hermite slopes
+// for points (xs[i], ys[i]) with strictly increasing xs. Guaranteed never to
+// overshoot local extrema or dip below a flat zero baseline.
+export function monotoneTangents(xs, ys) {
+  const n = xs.length;
+  const m = new Array(n).fill(0);
+  if (n < 2) return m;
+
+  const dx = new Array(n - 1);
+  const d = new Array(n - 1);
+  for (let i = 0; i < n - 1; i++) {
+    dx[i] = xs[i + 1] - xs[i];
+    d[i] = dx[i] !== 0 ? (ys[i + 1] - ys[i]) / dx[i] : 0;
+  }
+
+  m[0] = d[0];
+  m[n - 1] = d[n - 2];
+
+  for (let i = 1; i < n - 1; i++) {
+    if (d[i - 1] === 0 || d[i] === 0 || d[i - 1] * d[i] <= 0) {
+      m[i] = 0;
+    } else {
+      // Weighted harmonic mean (Fritsch-Butland / Brodlie) preserves monotonicity
+      // for both uniform and non-uniform x spacing.
+      const w1 = 2 * dx[i] + dx[i - 1];
+      const w2 = dx[i] + 2 * dx[i - 1];
+      m[i] = (w1 + w2) / (w1 / d[i - 1] + w2 / d[i]);
+    }
+  }
+
+  // Fritsch-Carlson circle condition: alpha^2 + beta^2 <= 9 guarantees strict
+  // monotonicity on every interval [xs[i], xs[i+1]].
+  for (let i = 0; i < n - 1; i++) {
+    if (d[i] === 0) {
+      m[i] = 0;
+      m[i + 1] = 0;
+      continue;
+    }
+    let a = m[i] / d[i];
+    let b = m[i + 1] / d[i];
+    if (a < 0) { m[i] = 0; a = 0; }
+    if (b < 0) { m[i + 1] = 0; b = 0; }
+    const r2 = a * a + b * b;
+    if (r2 > 9) {
+      const tau = 3 / Math.sqrt(r2);
+      m[i] = tau * a * d[i];
+      m[i + 1] = tau * b * d[i];
+    }
+  }
+
+  return m;
+}
+
+// evalHermite evaluates a single cubic Hermite interval at t in [0, 1].
+export function evalHermite(x0, y0, m0, x1, y1, m1, t) {
+  const dx = x1 - x0;
+  const t2 = t * t;
+  const t3 = t2 * t;
+  const h00 = 2 * t3 - 3 * t2 + 1;
+  const h10 = t3 - 2 * t2 + t;
+  const h01 = -2 * t3 + 3 * t2;
+  const h11 = t3 - t2;
+  return h00 * y0 + h10 * dx * m0 + h01 * y1 + h11 * dx * m1;
+}
+
+// monotoneSegments converts Hermite (xs, ys, tangents) into cubic Bezier segments.
+export function monotoneSegments(xs, ys, tangents) {
+  const segs = [];
+  for (let i = 0; i < xs.length - 1; i++) {
+    const x0 = xs[i], x1 = xs[i + 1];
+    const y0 = ys[i], y1 = ys[i + 1];
+    const dx = x1 - x0;
+    const flat = Math.abs(y1 - y0) < 1e-9 && Math.abs(tangents[i]) < 1e-9 && Math.abs(tangents[i + 1]) < 1e-9;
+    segs.push({
+      x0, y0, x1, y1, flat,
+      cx1: x0 + dx / 3,
+      cy1: y0 + (tangents[i] * dx) / 3,
+      cx2: x1 - dx / 3,
+      cy2: y1 - (tangents[i + 1] * dx) / 3,
+    });
+  }
+  return segs;
+}
+
+function segForward(seg) {
+  if (seg.flat) return `L${f2(seg.x1)} ${f2(seg.y1)}`;
+  return `C${f2(seg.cx1)} ${f2(seg.cy1)},${f2(seg.cx2)} ${f2(seg.cy2)},${f2(seg.x1)} ${f2(seg.y1)}`;
+}
+
+function segBackward(seg) {
+  if (seg.flat) return `L${f2(seg.x0)} ${f2(seg.y0)}`;
+  return `C${f2(seg.cx2)} ${f2(seg.cy2)},${f2(seg.cx1)} ${f2(seg.cy1)},${f2(seg.x0)} ${f2(seg.y0)}`;
+}
+
+// monotoneCurve builds an SVG path string from [{x, y}, ...] using
+// Fritsch-Carlson monotone cubic Hermite interpolation.
+export function monotoneCurve(pts) {
+  if (!pts?.length) return "";
+  if (pts.length === 1) return `M${f2(pts[0].x)} ${f2(pts[0].y)}`;
+  const xs = pts.map(p => p.x);
+  const ys = pts.map(p => p.y);
+  const tangents = monotoneTangents(xs, ys);
+  const segs = monotoneSegments(xs, ys, tangents);
+  let d = `M${f2(xs[0])} ${f2(ys[0])}`;
+  for (const seg of segs) d += segForward(seg);
+  return d;
+}
+
+// buildStackedCurves computes per-series monotone splines and sums their values
+// and tangents cumulatively. By linearity of cubic Hermite interpolation,
+// C_k(t) - C_{k-1}(t) = s_k(t) >= 0 everywhere: stacked layers never dip below
+// zero and never cross each other.
+export function buildStackedCurves(xs, valueSeries) {
+  const n = xs.length;
+  const cumY = new Array(n).fill(0);
+  const cumM = new Array(n).fill(0);
+  const layers = [];
+  for (const raw of valueSeries) {
+    const vals = raw.map(v => Math.max(0, Number(v) || 0));
+    const m = monotoneTangents(xs, vals);
+    const loY = cumY.slice();
+    const loM = cumM.slice();
+    for (let i = 0; i < n; i++) {
+      cumY[i] += vals[i];
+      cumM[i] += m[i];
+    }
+    layers.push({ vals, loY, loM, hiY: cumY.slice(), hiM: cumM.slice() });
+  }
+  return layers;
+}
+
+// activeRuns finds maximal contiguous index spans [a, b] containing segments
+// where at least one endpoint has positive value. Flat zero stretches are
+// skipped so zero-traffic series do not paint colored lines along the baseline.
+function activeRuns(vals) {
+  const n = vals.length;
+  const runs = [];
+  let start = -1;
+  for (let i = 0; i < n - 1; i++) {
+    const on = vals[i] > 0 || vals[i + 1] > 0;
+    if (on && start < 0) start = i;
+    if (!on && start >= 0) {
+      runs.push([start, i]);
+      start = -1;
+    }
+  }
+  if (start >= 0) runs.push([start, n - 1]);
+  return runs;
+}
+
+function bandPaths(xs, vals, loY, loM, hiY, hiM, baseline) {
+  const n = xs.length;
+  if (n === 0) return { area: "", stroke: "" };
+  if (n === 1) {
+    if (vals[0] <= 0) return { area: "", stroke: "" };
+    const x0 = Math.max(0, xs[0] - 4), x1 = xs[0] + 4;
+    return {
+      area: `M${f2(x0)} ${f2(hiY[0])}L${f2(x1)} ${f2(hiY[0])}L${f2(x1)} ${f2(loY[0])}L${f2(x0)} ${f2(loY[0])}Z`,
+      stroke: `M${f2(x0)} ${f2(hiY[0])}L${f2(x1)} ${f2(hiY[0])}`,
+    };
+  }
+  const hiSegs = monotoneSegments(xs, hiY, hiM);
+  const loSegs = loY ? monotoneSegments(xs, loY, loM) : null;
+  const runs = activeRuns(vals);
+  let area = "";
+  let stroke = "";
+  for (const [a, b] of runs) {
+    let top = `M${f2(xs[a])} ${f2(hiY[a])}`;
+    for (let i = a; i < b; i++) top += segForward(hiSegs[i]);
+    stroke += top;
+
+    if (loSegs) {
+      area += top + `L${f2(xs[b])} ${f2(loY[b])}`;
+      for (let i = b - 1; i >= a; i--) area += segBackward(loSegs[i]);
+      area += "Z";
+    } else {
+      area += top + `L${f2(xs[b])} ${f2(baseline)}L${f2(xs[a])} ${f2(baseline)}Z`;
+    }
+  }
+  return { area, stroke };
+}
+
+// Shared fixed-position floating tooltip clamped inside the viewport so it
+// never clips against bounded containers or induces horizontal scrollbars.
+let tipEl = null;
+let tipOwner = null;
+let tipWired = false;
+
+function ensureTooltip() {
+  if (tipEl) return tipEl;
+  tipEl = h("div.chart-tip", { role: "tooltip", hidden: true });
+  document.body.append(tipEl);
+  if (!tipWired) {
+    tipWired = true;
+    const dismiss = () => hideTooltip();
+    window.addEventListener("scroll", dismiss, { passive: true, capture: true });
+    window.addEventListener("blur", dismiss);
+    window.addEventListener("resize", dismiss, { passive: true });
+  }
+  return tipEl;
+}
+
+export function showTooltip(clientX, clientY, content, { owner = null, offsetX = 14, offsetY = 12, preferAbove = false } = {}) {
+  if (typeof document === "undefined") return;
+  const el = ensureTooltip();
+  tipOwner = owner;
+  fill(el, content);
+  el.hidden = false;
+  const pad = 8;
+  const vw = window.innerWidth;
+  const vh = window.innerHeight;
+  const w = el.offsetWidth;
+  const hgt = el.offsetHeight;
+  let left = clientX + offsetX;
+  if (left + w > vw - pad) left = clientX - offsetX - w;
+  left = Math.max(pad, Math.min(vw - w - pad, left));
+  let top = preferAbove ? clientY - hgt - offsetY : clientY + offsetY;
+  if (top + hgt > vh - pad) top = clientY - hgt - offsetY;
+  if (top < pad) top = clientY + offsetY;
+  top = Math.max(pad, Math.min(vh - hgt - pad, top));
+  el.style.transform = `translate3d(${Math.round(left)}px, ${Math.round(top)}px, 0)`;
+}
+
+export function hideTooltip(owner = null) {
+  if (!tipEl) return;
+  if (owner && tipOwner && tipOwner !== owner) return;
+  tipEl.hidden = true;
+  if (!owner || tipOwner === owner) tipOwner = null;
+}
+
+// Per-container hover state so 10s polls refresh data without duplicating
+// pointer listeners or losing hover tracking.
+const controllers = new WeakMap();
+
+function ensureController(wrap, svg) {
+  let c = controllers.get(wrap);
+  if (c) return c;
+  wrap.classList.add("spline-wrap");
+  const yLabels = h("div.spline-ylabels", { "aria-hidden": "true" });
+  const crosshair = h("div.spline-crosshair", { hidden: true, "aria-hidden": "true" });
+  const dots = h("div.spline-dots", { hidden: true, "aria-hidden": "true" });
+  wrap.append(yLabels, crosshair, dots);
+
+  c = { wrap, svg, yLabels, crosshair, dots, state: null, hoverIdx: -1, lastClientX: 0, lastClientY: 0 };
+
+  const renderHover = (idx, clientX, clientY) => {
+    const st = c.state;
+    if (!st || idx < 0 || idx >= st.n) {
+      clearHover();
+      return;
+    }
+    c.hoverIdx = idx;
+    const xPct = (st.xs[idx] / st.W) * 100;
+    c.crosshair.hidden = false;
+    c.crosshair.style.left = `${xPct.toFixed(3)}%`;
+    c.crosshair.style.top = `${((st.padTop / st.H) * 100).toFixed(3)}%`;
+    c.crosshair.style.bottom = `${(((st.H - st.baseline) / st.H) * 100).toFixed(3)}%`;
+
+    const dotNodes = [];
+    const rows = [];
+    let total = 0;
+    for (const item of st.hoverSeries) {
+      const val = item.vals[idx] || 0;
+      if (val <= 0) continue;
+      total += val;
+      const yVal = item.dotYs[idx];
+      const yPct = (yVal / st.H) * 100;
+      dotNodes.push(h("i.spline-dot", {
+        class: item.dimmed ? "dim" : item.focused ? "focus" : null,
+        style: {
+          left: `${xPct.toFixed(3)}%`,
+          top: `${yPct.toFixed(3)}%`,
+          background: item.color,
+        },
+      }));
+      rows.push({
+        label: item.label,
+        color: item.color,
+        val,
+        dimmed: item.dimmed,
+        focused: item.focused,
+      });
+    }
+    c.dots.hidden = dotNodes.length === 0;
+    fill(c.dots, dotNodes);
+
+    rows.sort((a, b) => Number(!!b.focused) - Number(!!a.focused) || b.val - a.val);
+    const tipRows = rows.length
+      ? rows.map(r => h("div.tip-row", { class: r.dimmed ? "dim" : r.focused ? "focus" : null },
+        h("i.tip-dot", { style: { background: r.color } }),
+        h("span.tip-name", r.label),
+        h("span.tip-val", st.formatValue(r.val))))
+      : [h("div.tip-empty", st.emptyHoverText)];
+    if (rows.length > 1) {
+      tipRows.push(h("div.tip-total", h("span", "total"), h("span.tip-val", st.formatValue(total))));
+    }
+    const extra = st.formatExtra ? st.formatExtra(idx) : null;
+    const tipContent = [
+      h("div.tip-head", st.formatBucket(idx)),
+      ...tipRows,
+      extra ? h("div.tip-extra", extra) : null,
+    ];
+    showTooltip(clientX, clientY, tipContent, { owner: c });
+    st.onHover?.(idx);
+  };
+
+  const clearHover = () => {
+    if (c.hoverIdx !== -1) {
+      c.hoverIdx = -1;
+      c.state?.onHover?.(-1);
+    }
+    c.crosshair.hidden = true;
+    c.dots.hidden = true;
+    hideTooltip(c);
+  };
+
+  wrap.addEventListener("pointermove", e => {
+    const st = c.state;
+    if (!st || !st.n) return;
+    const rect = svg.getBoundingClientRect();
+    if (rect.width <= 0) return;
+    const relX = (e.clientX - rect.left) / rect.width;
+    if (relX < 0 || relX > 1) { clearHover(); return; }
+    const idx = Math.min(st.n - 1, Math.max(0, Math.floor(relX * st.n)));
+    c.lastClientX = e.clientX;
+    c.lastClientY = e.clientY;
+    renderHover(idx, e.clientX, e.clientY);
+  });
+  wrap.addEventListener("pointerleave", clearHover);
+  wrap.addEventListener("pointercancel", clearHover);
+  c.renderHover = renderHover;
+  c.clearHover = clearHover;
+
+  controllers.set(wrap, c);
+  return c;
+}
+
+// renderSplineChart draws a stacked or overlaid monotone spline area chart into
+// svg and wires crisp hover crosshairs, snapped circular dots, and tooltips.
+export function renderSplineChart(svg, opts) {
+  const {
+    idPrefix = "sp",
+    mode = "overlay",
+    count = 0,
+    series = [],
+    W = 600,
+    H = 224,
+    padTop = 12,
+    padBottom = 4,
+    formatValue = v => String(v),
+    formatBucket = i => String(i),
+    formatExtra = null,
+    emptyHoverText = "no data",
+    showYLabels = true,
+    onHover = null,
+  } = opts;
+
+  const baseline = H - padBottom;
+  const plotH = Math.max(1, baseline - padTop);
+  const n = Math.max(0, count);
+  const xs = Array.from({ length: n }, (_, i) => ((i + 0.5) / Math.max(1, n)) * W);
+
+  svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
+  svg.setAttribute("preserveAspectRatio", "none");
+
+  const active = series
+    .map(sr => ({
+      ...sr,
+      vals: Array.from({ length: n }, (_, i) => Math.max(0, Number(sr.values?.[i]) || 0)),
+    }))
+    .filter(sr => sr.vals.some(v => v > 0));
+
+  let peak = 0;
+  if (mode === "stacked") {
+    for (let i = 0; i < n; i++) {
+      let sum = 0;
+      for (const sr of active) sum += sr.vals[i];
+      if (sum > peak) peak = sum;
+    }
+  } else {
+    for (const sr of active) {
+      for (const v of sr.vals) if (v > peak) peak = v;
+    }
+  }
+  const scale = peak > 0 ? peak : 1;
+
+  const defs = s("defs");
+  const grid = s("g", { class: "spline-grid" });
+  const y100 = padTop;
+  const y50 = baseline - plotH * 0.5;
+  grid.append(
+    s("line", { x1: 0, x2: W, y1: f2(y100), y2: f2(y100), style: { stroke: "var(--grid)" }, "stroke-dasharray": "2 3", "vector-effect": "non-scaling-stroke" }),
+    s("line", { x1: 0, x2: W, y1: f2(y50), y2: f2(y50), style: { stroke: "var(--grid)" }, "stroke-dasharray": "2 3", "vector-effect": "non-scaling-stroke" }),
+    s("line", { x1: 0, x2: W, y1: f2(baseline), y2: f2(baseline), style: { stroke: "var(--rule)" }, "vector-effect": "non-scaling-stroke" }),
+  );
+
+  const areaGroup = s("g", { class: "spline-areas" });
+  const strokeGroup = s("g", { class: "spline-strokes" });
+  const hoverSeries = [];
+
+  if (mode === "stacked") {
+    const layers = buildStackedCurves(xs, active.map(sr => sr.vals));
+    const toY = v => baseline - (v / scale) * plotH;
+    const toM = m => -(m / scale) * plotH;
+    layers.forEach((layer, idx) => {
+      const sr = active[idx];
+      const gradId = `${idPrefix}-g-${idx}`;
+      defs.append(s("linearGradient", {
+        id: gradId,
+        gradientUnits: "userSpaceOnUse",
+        x1: 0, y1: f2(padTop), x2: 0, y2: f2(baseline),
+      },
+        s("stop", { offset: "0%", style: { stopColor: sr.color, stopOpacity: 0.34 } }),
+        s("stop", { offset: "100%", style: { stopColor: sr.color, stopOpacity: 0.05 } })));
+
+      const loY = layer.loY.map(toY);
+      const loM = layer.loM.map(toM);
+      const hiY = layer.hiY.map(toY);
+      const hiM = layer.hiM.map(toM);
+      const { area, stroke } = bandPaths(xs, layer.vals, loY, loM, hiY, hiM, baseline);
+      if (area) areaGroup.append(s("path", { d: area, fill: `url(#${gradId})` }));
+      if (stroke) {
+        strokeGroup.append(s("path", {
+          d: stroke,
+          fill: "none",
+          style: { stroke: sr.color },
+          "stroke-width": 1.6,
+          "stroke-linecap": "round",
+          "stroke-linejoin": "round",
+          "vector-effect": "non-scaling-stroke",
+        }));
+      }
+      hoverSeries.push({ label: sr.label, color: sr.color, vals: layer.vals, dotYs: hiY, dimmed: false, focused: false });
+    });
+  } else {
+    // Draw dimmed series first, neutral next, focused series last (on top).
+    const ordered = active
+      .map((sr, origIdx) => ({ sr, origIdx }))
+      .sort((a, b) => {
+        const rank = x => (x.sr.focused ? 2 : x.sr.dimmed ? 0 : 1);
+        return rank(a) - rank(b) || b.origIdx - a.origIdx;
+      });
+
+    for (const { sr, origIdx } of ordered) {
+      const gradId = `${idPrefix}-g-${origIdx}`;
+      const topOp = sr.focused ? 0.30 : sr.dimmed ? 0.035 : 0.18;
+      const botOp = sr.focused ? 0.025 : sr.dimmed ? 0.005 : 0.015;
+      const strokeOp = sr.focused ? 1 : sr.dimmed ? 0.18 : 0.92;
+      const strokeW = sr.focused ? 2.1 : sr.dimmed ? 1.3 : 1.8;
+
+      defs.append(s("linearGradient", {
+        id: gradId,
+        gradientUnits: "userSpaceOnUse",
+        x1: 0, y1: f2(padTop), x2: 0, y2: f2(baseline),
+      },
+        s("stop", { offset: "0%", style: { stopColor: sr.color, stopOpacity: topOp } }),
+        s("stop", { offset: "100%", style: { stopColor: sr.color, stopOpacity: botOp } })));
+
+      const ys = sr.vals.map(v => baseline - (v / scale) * plotH);
+      const tangents = monotoneTangents(xs, ys);
+      const { area, stroke } = bandPaths(xs, sr.vals, null, null, ys, tangents, baseline);
+      if (area) areaGroup.append(s("path", { d: area, fill: `url(#${gradId})` }));
+      if (stroke) {
+        strokeGroup.append(s("path", {
+          d: stroke,
+          fill: "none",
+          style: { stroke: sr.color, strokeOpacity: strokeOp },
+          "stroke-width": strokeW,
+          "stroke-linecap": "round",
+          "stroke-linejoin": "round",
+          "vector-effect": "non-scaling-stroke",
+        }));
+      }
+      hoverSeries.push({ label: sr.label, color: sr.color, vals: sr.vals, dotYs: ys, dimmed: !!sr.dimmed, focused: !!sr.focused });
+    }
+  }
+
+  fill(svg, defs, grid, areaGroup, strokeGroup);
+
+  const wrap = svg.parentElement;
+  if (wrap) {
+    const c = ensureController(wrap, svg);
+    c.state = {
+      n, xs, W, H, padTop, baseline,
+      hoverSeries, formatValue, formatBucket, formatExtra, emptyHoverText, onHover,
+    };
+    if (showYLabels && peak > 0) {
+      const topLbl = formatValue(peak);
+      const midLbl = formatValue(peak / 2);
+      fill(c.yLabels,
+        h("span.spline-ylab", { style: { top: `${((y100 / H) * 100).toFixed(2)}%` } }, topLbl),
+        midLbl !== topLbl && midLbl !== "0" && midLbl !== "$0"
+          ? h("span.spline-ylab", { style: { top: `${((y50 / H) * 100).toFixed(2)}%` } }, midLbl)
+          : null);
+    } else {
+      fill(c.yLabels, null);
+    }
+    if (c.hoverIdx >= 0 && c.hoverIdx < n) {
+      c.renderHover(c.hoverIdx, c.lastClientX, c.lastClientY);
+    } else if (c.hoverIdx >= n) {
+      c.clearHover();
+    }
+  }
+
+  return { peak, scale };
+}

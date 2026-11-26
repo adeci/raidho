@@ -1,8 +1,9 @@
-import { s, h, fill } from "./dom.js";
-import { hm, ms, day, shortDate } from "./fmt.js";
+import { h, fill } from "./dom.js";
+import { int, tok, usd, hm, ms, day, shortDate } from "./fmt.js";
+import { renderSplineChart } from "./spline.js";
 
 // Colors are CSS variables, so a theme switch restyles without a redraw.
-const SHADES = {
+export const SHADES = {
   claude: ["var(--claude)", "var(--claude-2)", "var(--claude-3)"],
   codex: ["var(--codex)", "var(--codex-2)", "var(--codex-3)"],
   grok: ["var(--grok)", "var(--grok-2)", "var(--grok-3)"],
@@ -24,6 +25,11 @@ export function palette(ups) {
   return out;
 }
 
+export function elementShade(el, idx = 0) {
+  const shades = SHADES[el] || SHADES.api;
+  return shades[idx % shades.length];
+}
+
 // Keys match the ledger's event counts.
 const EVENTS = [
   ["overloaded", "var(--bad)", "529, 503, capacity errors"],
@@ -34,7 +40,7 @@ const EVENTS = [
 
 const UNIT_LABEL = { "1h": "min", "6h": "10m", "24h": "30m", "7d": "3h", "30d": "day" };
 
-function unitFor(span, bucketMS) {
+export function unitFor(span, bucketMS) {
   if (UNIT_LABEL[span]) return UNIT_LABEL[span];
   if (bucketMS >= 86400e3) return "day";
   if (bucketMS >= 3600e3) return `${Math.round(bucketMS / 3600e3)}h`;
@@ -42,14 +48,16 @@ function unitFor(span, bucketMS) {
   return "min";
 }
 
-function bucketLabel(t, bucketMS) {
+export function bucketLabel(t, bucketMS) {
   if (bucketMS >= 86400e3) return day(t);
   if (bucketMS >= 3600e3) return `${shortDate(t)} ${hm(t)}`;
   if (bucketMS > 60e3) return `${hm(t)}–${hm(ms(t) + bucketMS)}`;
   return hm(t);
 }
 
-function axisTicks(span, buckets) {
+const tsOf = b => (b && typeof b === "object" ? (b.t ?? b.start) : b);
+
+export function axisTicks(span, buckets) {
   switch (span) {
     case "1h": return ["−60m", "−45m", "−30m", "−15m", "now"];
     case "6h": return ["−6h", "−4h", "−2h", "now"];
@@ -58,59 +66,116 @@ function axisTicks(span, buckets) {
       const n = buckets.length;
       if (n < 4) return ["−7d", "now"];
       return [0, Math.floor(n / 4), Math.floor(n / 2), Math.floor((3 * n) / 4)]
-        .map(i => shortDate(buckets[i].t)).concat("now");
+        .map(i => shortDate(tsOf(buckets[i]))).concat("now");
     }
     case "30d": return ["−30d", "−20d", "−10d", "today"];
     default: return ["−60m", "−45m", "−30m", "−15m", "now"];
   }
 }
 
-// stack lists a bucket's bar segments: attempts per upstream, then rejections.
-const stack = (m, colors) => [...colors].map(([name, color]) => [name, color, m.attempts?.[name] || 0])
-  .concat([[...REJECTED, m.rejected || 0]]).filter(p => p[2] > 0);
+const evOf = (m, k) => (m?.events ? m.events[k] : m?.[k]) || 0;
 
-// buckets are oldest first. drawActivity returns { peak, unit }.
-export function drawActivity(svg, strip, axisEl, activity, colors) {
-  const W = 600, H = 224, top = 8;
+function metricValue(m, name, metric) {
+  if (metric === "tok") return m.tokens_by_upstream?.[name] || 0;
+  if (metric === "$") return m.cost_by_upstream?.[name] || 0;
+  return m.attempts?.[name] ?? m.by_upstream?.[name] ?? 0;
+}
+
+export function formatMetric(metric, v) {
+  if (metric === "tok") return tok(v);
+  if (metric === "$") return usd(v);
+  return int(v);
+}
+
+// buckets are oldest first. drawActivity returns { peak, unit, formattedPeak }.
+export function drawActivity(svg, strip, axisEl, activity, colors, metric = "req") {
   const span = activity.span || "1h";
   const bucketMS = activity.bucket_ms || 60e3;
   const buckets = activity.buckets || [];
-  const peak = Math.max(0, ...buckets.map(m => stack(m, colors).reduce((n, p) => n + p[2], 0)));
-  const scale = Math.max(1, peak);
-  const bw = W / Math.max(1, buckets.length);
-  const kids = [0.5, 1].map(f => s("line", { x1: 0, x2: W, y1: H - (H - top) * f, y2: H - (H - top) * f, style: { stroke: "var(--grid)" }, "vector-effect": "non-scaling-stroke" }));
-  buckets.forEach((m, i) => {
-    const parts = stack(m, colors);
-    const when = bucketLabel(m.t, bucketMS);
-    const g = s("g", null, s("title", null, `${when} · ${parts.length ? parts.map(p => `${p[0]} ${p[2]}`).join(" · ") : "no attempts"}${m.failed ? ` · ${m.failed} failed` : ""}`));
-    let y = H;
-    for (const [, color, n] of parts) {
-      const bh = (n / scale) * (H - top);
-      g.append(s("rect", { x: i * bw + 1, y: y - bh, width: Math.max(1, bw - 2), height: bh, style: { fill: color }, opacity: 0.85 }));
-      y -= bh;
-    }
-    if (m.failed) g.append(s("rect", { x: i * bw + 1, y: Math.max(0, y - 5), width: Math.max(1, bw - 2), height: 3, style: { fill: FAILED } }));
-    kids.push(g);
-  });
-  svg.setAttribute("aria-label", `Activity over the last ${span}`);
-  fill(svg, kids);
-  fill(strip, buckets.map(m => {
-    const ev = m.events || {};
-    const lead = EVENTS.reduce((best, [k]) => (ev[k] > (best ? ev[best] : 0) ? k : best), "");
-    const desc = EVENTS.filter(([k]) => ev[k]).map(([k]) => `${k} ${ev[k]}`);
-    return h("i", { class: lead || null, title: `${bucketLabel(m.t, bucketMS)} · ${desc.length ? desc.join(" · ") : "no events"}` });
+
+  const series = [...colors].map(([name, color]) => ({
+    key: name,
+    label: name,
+    color,
+    values: buckets.map(m => metricValue(m, name, metric)),
   }));
+  if (metric === "req" && buckets.some(m => m.rejected)) {
+    series.push({
+      key: REJECTED[0],
+      label: REJECTED[0],
+      color: REJECTED[1],
+      values: buckets.map(m => m.rejected || 0),
+    });
+  }
+
+  const fmt = v => formatMetric(metric, v);
+  const stripNodes = buckets.map(m => {
+    const leadEv = EVENTS.reduce((best, [k]) => (evOf(m, k) > (best ? evOf(m, best) : 0) ? k : best), "");
+    const lead = leadEv || (m.failed ? "failed" : "");
+    const desc = [];
+    if (m.failed) desc.push(`failed ${m.failed}`);
+    for (const [k] of EVENTS) {
+      const n = evOf(m, k);
+      if (n) desc.push(`${k} ${n}`);
+    }
+    return h("i", {
+      class: lead || null,
+      title: `${bucketLabel(tsOf(m), bucketMS)} · ${desc.length ? desc.join(" · ") : "no events"}`,
+    });
+  });
+  fill(strip, stripNodes);
+
+  let activeCell = -1;
+  const { peak } = renderSplineChart(svg, {
+    idPrefix: "act",
+    mode: "stacked",
+    count: buckets.length,
+    series,
+    W: 600,
+    H: 224,
+    padTop: 12,
+    padBottom: 4,
+    formatValue: fmt,
+    formatBucket: idx => bucketLabel(tsOf(buckets[idx]), bucketMS),
+    formatExtra: idx => {
+      const m = buckets[idx];
+      if (!m) return null;
+      const parts = [];
+      if (m.failed) parts.push(h("span.bad", `${int(m.failed)} failed`));
+      for (const [k, color] of EVENTS) {
+        const n = evOf(m, k);
+        if (n) parts.push(h("span", { style: { color } }, `${int(n)} ${k}`));
+      }
+      if (!parts.length) return null;
+      const out = [];
+      parts.forEach((p, i) => {
+        if (i) out.push(" · ");
+        out.push(p);
+      });
+      return out;
+    },
+    emptyHoverText: metric === "tok" ? "no tokens" : metric === "$" ? "no cost" : "no attempts",
+    showYLabels: true,
+    onHover: idx => {
+      if (activeCell >= 0 && stripNodes[activeCell]) stripNodes[activeCell].classList.remove("active");
+      activeCell = idx;
+      if (idx >= 0 && stripNodes[idx]) stripNodes[idx].classList.add("active");
+    },
+  });
+
+  const metricName = metric === "tok" ? "tokens" : metric === "$" ? "API-equivalent cost" : "attempts";
+  svg.setAttribute("aria-label", `Activity (${metricName}) over the last ${span}`);
   fill(axisEl, axisTicks(span, buckets).map(t => h("span", t)));
-  return { peak, unit: unitFor(span, bucketMS) };
+  return { peak, unit: unitFor(span, bucketMS), formattedPeak: fmt(peak) };
 }
 
 const KINDS = [["claude", "claude"], ["codex", "codex"], ["grok", "grok"], ["api", "API"], ["local", "local"]];
 
-export function legend(el, ups, buckets) {
+export function legend(el, ups, buckets, metric = "req") {
   const present = new Set(ups.map(u => u.el));
   fill(el,
     KINDS.filter(([k]) => present.has(k)).map(([k, label]) => h("span", h("i", { style: { background: `var(--${k})` } }), label)),
-    buckets.some(m => m.rejected) ? h("span", h("i", { style: { background: REJECTED[1] } }), REJECTED[0]) : null,
+    metric === "req" && buckets.some(m => m.rejected) ? h("span", h("i", { style: { background: REJECTED[1] } }), REJECTED[0]) : null,
     buckets.some(m => m.failed) ? h("span", h("i", { style: { background: FAILED, height: "3px", verticalAlign: "2px" } }), "failed") : null,
-    EVENTS.filter(([k]) => buckets.some(m => m.events?.[k])).map(([k, color, title]) => h("span", { title }, h("i", { style: { background: color } }), k)));
+    EVENTS.filter(([k]) => buckets.some(m => evOf(m, k))).map(([k, color, title]) => h("span", { title }, h("i", { style: { background: color } }), k)));
 }

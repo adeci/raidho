@@ -2,8 +2,10 @@ package ledger
 
 import (
 	"context"
+	"encoding/json"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -340,7 +342,7 @@ func TestOverviewEmpty(t *testing.T) {
 			t.Errorf("span %s: expected nil Minutes, got %d", tc.span, len(o.Minutes))
 		}
 		for i, b := range o.Activity.Buckets {
-			if b.Attempts == nil || len(b.Attempts) != 0 || b.Rejected != 0 || b.Failed != 0 || b.Events != (Events{}) {
+			if b.Attempts == nil || len(b.Attempts) != 0 || b.TokensByUpstream != nil || b.CostByUpstream != nil || b.Rejected != 0 || b.Failed != 0 || b.Events != (Events{}) {
 				t.Errorf("span %s bucket %d not clean empty: %+v", tc.span, i, b)
 			}
 		}
@@ -767,6 +769,456 @@ func TestDisambiguatedLabels(t *testing.T) {
 	models, err := led.ModelTotals(ctx, base.Since)
 	if err != nil || len(models) != 2 {
 		t.Errorf("ModelTotals = %+v, %v", models, err)
+	}
+}
+
+func TestOverviewTokensAndCostByUpstream(t *testing.T) {
+	ctx := context.Background()
+	f := newFixture(t)
+	// Add a row with CacheWriteLong and Reasoning to verify CacheWriteLong is included
+	// while Reasoning (a subset of Output) is NOT double-counted.
+	withLong := tokens(10, 20, 30, 40)
+	withLong.CacheWriteLong = new(int64(50))
+	withLong.Reasoning = new(int64(15))
+	if err := f.ledger.Insert(ctx, Row{
+		RequestID: "req-long", TS: now.Add(-30 * time.Second), KeyID: f.laptop,
+		Route: upstream.RouteMessages, Upstream: "claude", AccountID: f.max1,
+		Model: "claude-opus-5-5", Status: 200, Outcome: usage.Completed,
+		Tokens: withLong, CostMicros: new(int64(2500)),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1h fixed buckets: minute 59 has req1 (1350 tok, 5000 cost) + req-long (150 tok, 2500 cost) = 1500 tok, 7500 cost.
+	// minute 54 has req2 (15 tok, unpriced -> cost omitted).
+	// minute 9 has req5 (codex 529 -> 0 tok, 0 cost -> both omitted).
+	o1h, err := f.ledger.OverviewSpan(ctx, "1h")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !mapsEqual(o1h.Minutes[59].TokensByUpstream, map[string]int64{"claude": 1500}) ||
+		!mapsEqual(o1h.Minutes[59].CostByUpstream, map[string]int64{"claude": 7500}) {
+		t.Errorf("1h min 59 = tok:%v cost:%v", o1h.Minutes[59].TokensByUpstream, o1h.Minutes[59].CostByUpstream)
+	}
+	if !mapsEqual(o1h.Minutes[54].TokensByUpstream, map[string]int64{"claude": 15}) || o1h.Minutes[54].CostByUpstream != nil {
+		t.Errorf("1h min 54 = tok:%v cost:%v", o1h.Minutes[54].TokensByUpstream, o1h.Minutes[54].CostByUpstream)
+	}
+	if o1h.Minutes[9].TokensByUpstream != nil || o1h.Minutes[9].CostByUpstream != nil {
+		t.Errorf("1h min 9 (failed 0-token attempt) should omit tok/cost: %+v", o1h.Minutes[9])
+	}
+	rawEmpty, err := json.Marshal(o1h.Minutes[30])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(rawEmpty), "tokens_by_upstream") || strings.Contains(string(rawEmpty), "cost_by_upstream") {
+		t.Errorf("empty minute leaked tok/cost maps in JSON: %s", rawEmpty)
+	}
+
+	// 30d daily buckets: today (29) has claude 1515 tok & 7500 cost, codex 0/0, rejected 0/0;
+	// yesterday (28) has local 1100 tok & 0 cost (cost omitted); Oct 31 (7) has local 14 tok & 0 cost.
+	o30d, err := f.ledger.OverviewSpan(ctx, "30d")
+	if err != nil {
+		t.Fatal(err)
+	}
+	b29 := o30d.Activity.Buckets[29]
+	if !mapsEqual(b29.TokensByUpstream, map[string]int64{"claude": 1515}) ||
+		!mapsEqual(b29.CostByUpstream, map[string]int64{"claude": 7500}) {
+		t.Errorf("30d bucket 29 = tok:%v cost:%v", b29.TokensByUpstream, b29.CostByUpstream)
+	}
+	b28 := o30d.Activity.Buckets[28]
+	if !mapsEqual(b28.TokensByUpstream, map[string]int64{"local": 1100}) || b28.CostByUpstream != nil {
+		t.Errorf("30d bucket 28 (free upstream) = tok:%v cost:%v", b28.TokensByUpstream, b28.CostByUpstream)
+	}
+	b7 := o30d.Activity.Buckets[7]
+	if !mapsEqual(b7.TokensByUpstream, map[string]int64{"local": 14}) || b7.CostByUpstream != nil {
+		t.Errorf("30d bucket 7 = tok:%v cost:%v", b7.TokensByUpstream, b7.CostByUpstream)
+	}
+}
+
+func TestUsageSeries(t *testing.T) {
+	ctx := context.Background()
+	f := newFixture(t)
+	// Add a CacheWriteLong row on agent/claude so laptop and agent both have multi-model/long-write coverage.
+	withLong := tokens(50, 200, 10, 40)
+	withLong.CacheWriteLong = new(int64(25))
+	withLong.Reasoning = new(int64(10))
+	if err := f.ledger.Insert(ctx, Row{
+		RequestID: "req-cwlong", TS: now.Add(-15 * time.Minute), KeyID: f.agent,
+		Route: upstream.RouteMessages, Upstream: "claude", AccountID: f.max1,
+		Model: "claude-sonnet-5-0", Status: 200, Outcome: usage.Completed,
+		Tokens: withLong, CostMicros: new(int64(1200)),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Row strictly before 30d window must be excluded.
+	if err := f.ledger.Insert(ctx, Row{
+		RequestID: "too-old", TS: time.Date(2026, 10, 23, 23, 59, 59, 0, time.UTC),
+		KeyID: f.laptop, Route: upstream.RouteChat, Upstream: "local", Model: "local/qwen3",
+		Status: 200, Outcome: usage.Completed, Tokens: tokens(99, 0, 0, 1), CostMicros: new(int64(99999)),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	sumSlice := func(xs []int64) int64 {
+		var s int64
+		for _, x := range xs {
+			s += x
+		}
+		return s
+	}
+
+	t.Run("default_7d_key", func(t *testing.T) {
+		us, err := f.ledger.UsageSeries(ctx, "", "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if us.Span != "7d" || us.By != "key" || us.BucketMS != 10_800_000 || len(us.Buckets) != 56 {
+			t.Fatalf("meta = span:%q by:%q ms:%d buckets:%d", us.Span, us.By, us.BucketMS, len(us.Buckets))
+		}
+		// Must align identically with OverviewSpan("7d").
+		ov, err := f.ledger.OverviewSpan(ctx, "7d")
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i, b := range ov.Activity.Buckets {
+			if us.Buckets[i] != b.T.UnixMilli() {
+				t.Fatalf("bucket %d ts = %d, overview = %d", i, us.Buckets[i], b.T.UnixMilli())
+			}
+		}
+		if len(us.Items) != 2 || us.Items[0].Key != "laptop" || us.Items[1].Key != "agent" {
+			t.Fatalf("items = %+v", us.Items)
+		}
+		// laptop: req1 (1350 tok, 5000 cost), req2 (2 attempts, 15 tok, unpriced), req6 (0 tok, 0 cost).
+		lap := us.Items[0]
+		if lap.Upstream != "" || lap.RevokedAt != 0 || lap.Requests != 3 || lap.Attempts != 4 ||
+			lap.Input != 110 || lap.CacheRead != 1000 || lap.CacheWrite != 50 || lap.Output != 205 ||
+			lap.Tokens != 1365 || lap.CostMicros != 5000 || lap.Unpriced != 1 {
+			t.Errorf("laptop = %+v", lap)
+		}
+		if len(lap.SeriesReq) != 56 || len(lap.SeriesTok) != 56 || len(lap.SeriesCost) != 56 {
+			t.Fatalf("laptop series lens = %d/%d/%d", len(lap.SeriesReq), len(lap.SeriesTok), len(lap.SeriesCost))
+		}
+		if lap.SeriesReq[55] != 3 || lap.SeriesTok[55] != 1365 || lap.SeriesCost[55] != 5000 ||
+			sumSlice(lap.SeriesReq) != 3 || sumSlice(lap.SeriesTok) != 1365 || sumSlice(lap.SeriesCost) != 5000 {
+			t.Errorf("laptop series = req55:%d tok55:%d cost55:%d", lap.SeriesReq[55], lap.SeriesTok[55], lap.SeriesCost[55])
+		}
+
+		// agent: req-cwlong (325 tok incl 25 CacheWriteLong, 1200 cost), req4 (26h ago, bucket 46, 1100 tok, 0 cost), req5 (codex 529, 0 tok).
+		// req3 (router rejection, upstream == "") must be excluded!
+		ag := us.Items[1]
+		if ag.Requests != 3 || ag.Attempts != 3 || ag.Input != 1050 || ag.CacheRead != 200 ||
+			ag.CacheWrite != 35 || ag.Output != 140 || ag.Tokens != 1425 || ag.CostMicros != 1200 || ag.Unpriced != 0 {
+			t.Errorf("agent = %+v", ag)
+		}
+		if ag.SeriesReq[55] != 2 || ag.SeriesTok[55] != 325 || ag.SeriesCost[55] != 1200 ||
+			ag.SeriesReq[46] != 1 || ag.SeriesTok[46] != 1100 || ag.SeriesCost[46] != 0 {
+			t.Errorf("agent series buckets 55/46 mismatch: req55=%d tok55=%d req46=%d tok46=%d",
+				ag.SeriesReq[55], ag.SeriesTok[55], ag.SeriesReq[46], ag.SeriesTok[46])
+		}
+
+		// Flame for by=key: Tier 1 = keys, Tier 2 = models with Upstream populated, sorted by cost/tok/req/label.
+		if len(us.Flame) != 2 || us.Flame[0].Label != "laptop" || us.Flame[1].Label != "agent" {
+			t.Fatalf("flame = %+v", us.Flame)
+		}
+		if len(us.Flame[0].Children) != 1 || us.Flame[0].Children[0] != (FlameLeaf{
+			Label: "claude-opus-5-5", Upstream: "claude", Requests: 3, Tokens: 1365, CostMicros: 5000,
+		}) {
+			t.Errorf("laptop flame children = %+v", us.Flame[0].Children)
+		}
+		wantAgChildren := []FlameLeaf{
+			{Label: "claude-sonnet-5-0", Upstream: "claude", Requests: 1, Tokens: 325, CostMicros: 1200},
+			{Label: "local/qwen3", Upstream: "local", Requests: 1, Tokens: 1100, CostMicros: 0},
+			{Label: "gpt-6-sol", Upstream: "codex", Requests: 1, Tokens: 0, CostMicros: 0},
+		}
+		if !slices.Equal(us.Flame[1].Children, wantAgChildren) {
+			t.Errorf("agent flame children = %+v\nwant %+v", us.Flame[1].Children, wantAgChildren)
+		}
+	})
+
+	t.Run("24h_by_key_and_model_consistency", func(t *testing.T) {
+		byKey, err := f.ledger.UsageSeries(ctx, "24h", "key")
+		if err != nil {
+			t.Fatal(err)
+		}
+		byModel, err := f.ledger.UsageSeries(ctx, "24h", "model")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if byKey.BucketMS != 1_800_000 || len(byKey.Buckets) != 48 || len(byModel.Buckets) != 48 {
+			t.Fatalf("24h buckets = %d / %d", len(byKey.Buckets), len(byModel.Buckets))
+		}
+		// req4 (26h old) must be excluded in 24h.
+		var kReq, kTok, kCost, mReq, mTok, mCost int64
+		for _, it := range byKey.Items {
+			kReq += it.Requests
+			kTok += it.Tokens
+			kCost += it.CostMicros
+		}
+		for _, it := range byModel.Items {
+			mReq += it.Requests
+			mTok += it.Tokens
+			mCost += it.CostMicros
+		}
+		if kReq != 5 || kReq != mReq || kTok != 1690 || kTok != mTok || kCost != 6200 || kCost != mCost {
+			t.Errorf("24h totals mismatch: key=(%d,%d,%d) model=(%d,%d,%d)", kReq, kTok, kCost, mReq, mTok, mCost)
+		}
+		// by=model items have Upstream set and sorted: claude-opus-5-5 (5000), claude-sonnet-5-0 (1200), gpt-6-sol (0).
+		if len(byModel.Items) != 3 ||
+			byModel.Items[0].Key != "claude-opus-5-5" || byModel.Items[0].Upstream != "claude" ||
+			byModel.Items[1].Key != "claude-sonnet-5-0" || byModel.Items[1].Upstream != "claude" ||
+			byModel.Items[2].Key != "gpt-6-sol" || byModel.Items[2].Upstream != "codex" {
+			t.Errorf("24h byModel items = %+v", byModel.Items)
+		}
+		// Flame in by=model: Tier 1 = providers (claude, codex), Tier 2 = models under provider.
+		if len(byModel.Flame) != 2 ||
+			byModel.Flame[0].Label != "claude" || byModel.Flame[0].Upstream != "claude" ||
+			byModel.Flame[0].Requests != 4 || byModel.Flame[0].Tokens != 1690 || byModel.Flame[0].CostMicros != 6200 ||
+			len(byModel.Flame[0].Children) != 2 ||
+			byModel.Flame[1].Label != "codex" || byModel.Flame[1].Upstream != "codex" ||
+			byModel.Flame[1].Requests != 1 || len(byModel.Flame[1].Children) != 1 {
+			t.Errorf("24h byModel flame = %+v", byModel.Flame)
+		}
+	})
+
+	t.Run("30d_by_model", func(t *testing.T) {
+		us, err := f.ledger.UsageSeries(ctx, "30d", "model")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if us.BucketMS != 86_400_000 || len(us.Buckets) != 30 {
+			t.Fatalf("30d meta = ms:%d len:%d", us.BucketMS, len(us.Buckets))
+		}
+		// local/qwen3 has req4 (bucket 28: 1100 tok) and old (Oct 31, bucket 7: 14 tok); too-old (Oct 23) excluded!
+		var qwen *UsageSeriesItem
+		for i := range us.Items {
+			if us.Items[i].Key == "local/qwen3" {
+				qwen = &us.Items[i]
+			}
+		}
+		if qwen == nil || qwen.Requests != 2 || qwen.Tokens != 1114 ||
+			qwen.SeriesTok[28] != 1100 || qwen.SeriesTok[7] != 14 || sumSlice(qwen.SeriesTok) != 1114 {
+			t.Errorf("30d local/qwen3 = %+v", qwen)
+		}
+	})
+
+	t.Run("invalid", func(t *testing.T) {
+		for _, badSpan := range []string{"1h", "6h", "all", "365d"} {
+			if _, err := f.ledger.UsageSeries(ctx, badSpan, "key"); err == nil {
+				t.Errorf("UsageSeries(%q, key) succeeded, want error", badSpan)
+			}
+		}
+		for _, badBy := range []string{"account", "day", "weather"} {
+			if _, err := f.ledger.UsageSeries(ctx, "7d", badBy); err == nil {
+				t.Errorf("UsageSeries(7d, %q) succeeded, want error", badBy)
+			}
+		}
+	})
+}
+
+func TestUsageSeriesEmpty(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, filepath.Join(t.TempDir(), "router.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	led := New(st.DB(), func() time.Time { return now })
+
+	for _, span := range []struct {
+		name     string
+		count    int
+		bucketMS int64
+	}{
+		{"24h", 48, 1_800_000},
+		{"7d", 56, 10_800_000},
+		{"30d", 30, 86_400_000},
+	} {
+		for _, by := range []string{"key", "model"} {
+			us, err := led.UsageSeries(ctx, span.name, by)
+			if err != nil {
+				t.Fatalf("%s/%s: %v", span.name, by, err)
+			}
+			if us.Span != span.name || us.By != by || us.BucketMS != span.bucketMS || len(us.Buckets) != span.count {
+				t.Errorf("%s/%s meta = (%q, %q, %d, len=%d)", span.name, by, us.Span, us.By, us.BucketMS, len(us.Buckets))
+			}
+			if us.Items == nil || len(us.Items) != 0 || us.Flame == nil || len(us.Flame) != 0 {
+				t.Errorf("%s/%s expected empty non-nil slices, got items=%#v flame=%#v", span.name, by, us.Items, us.Flame)
+			}
+			raw, err := json.Marshal(us)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(string(raw), `"items":[]`) || !strings.Contains(string(raw), `"flame":[]`) {
+				t.Errorf("%s/%s empty slices serialized as null: %s", span.name, by, raw)
+			}
+		}
+	}
+}
+
+func TestUsageSeries30dDST(t *testing.T) {
+	loc, err := time.LoadLocation("America/New_York")
+	if err != nil {
+		t.Skip("America/New_York tzdata unavailable:", err)
+	}
+	ctx := context.Background()
+
+	runCase := func(t *testing.T, clockNow time.Time, timestamps []time.Time, wantBuckets map[int]int64) {
+		t.Helper()
+		st, err := store.Open(ctx, filepath.Join(t.TempDir(), "router.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { st.Close() })
+		led := New(st.DB(), func() time.Time { return clockNow })
+		for i, ts := range timestamps {
+			if err := led.Insert(ctx, Row{
+				RequestID: "dst" + string(rune('0'+i)), TS: ts, Route: upstream.RouteChat,
+				Upstream: "local", Model: "local/m", Status: 200, Outcome: usage.Completed,
+				Tokens: tokens(100, 0, 0, 50), CostMicros: new(int64(700)),
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		ov, err := led.OverviewSpan(ctx, "30d")
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, by := range []string{"key", "model"} {
+			us, err := led.UsageSeries(ctx, "30d", by)
+			if err != nil {
+				t.Fatalf("by=%s: %v", by, err)
+			}
+			if len(us.Buckets) != 30 {
+				t.Fatalf("by=%s: len(buckets) = %d", by, len(us.Buckets))
+			}
+			for i, b := range ov.Activity.Buckets {
+				if us.Buckets[i] != b.T.UnixMilli() {
+					t.Errorf("by=%s bucket %d ts = %d, want %d", by, i, us.Buckets[i], b.T.UnixMilli())
+				}
+			}
+			if len(us.Items) != 1 {
+				t.Fatalf("by=%s: items = %+v", by, us.Items)
+			}
+			it := us.Items[0]
+			if by == "key" && it.Key != "(none)" {
+				t.Errorf("null key_id label = %q, want (none)", it.Key)
+			}
+			for i := range 30 {
+				want := wantBuckets[i]
+				if it.SeriesReq[i] != want || it.SeriesTok[i] != want*150 || it.SeriesCost[i] != want*700 {
+					t.Errorf("by=%s bucket %d: got (%d, %d, %d), want (%d, %d, %d)",
+						by, i, it.SeriesReq[i], it.SeriesTok[i], it.SeriesCost[i], want, want*150, want*700)
+				}
+			}
+		}
+	}
+
+	t.Run("fall_back", func(t *testing.T) {
+		runCase(t,
+			time.Date(2026, 11, 22, 12, 0, 0, 0, loc),
+			[]time.Time{
+				time.Date(2026, 10, 23, 23, 30, 0, 0, loc), // before window
+				time.Date(2026, 10, 24, 0, 30, 0, 0, loc),  // bucket 0 (EDT)
+				time.Date(2026, 10, 31, 23, 30, 0, 0, loc), // bucket 7 (EDT)
+				time.Date(2026, 11, 1, 0, 30, 0, 0, loc),   // bucket 8 (EDT)
+				time.Date(2026, 11, 1, 23, 30, 0, 0, loc),  // bucket 8 (EST)
+				time.Date(2026, 11, 22, 0, 30, 0, 0, loc),  // bucket 29 (today, EST)
+			},
+			map[int]int64{0: 1, 7: 1, 8: 2, 29: 1},
+		)
+	})
+
+	t.Run("spring_forward", func(t *testing.T) {
+		runCase(t,
+			time.Date(2026, 3, 20, 12, 0, 0, 0, loc),
+			[]time.Time{
+				time.Date(2026, 3, 7, 23, 30, 0, 0, loc), // bucket 16 (EST)
+				time.Date(2026, 3, 8, 0, 30, 0, 0, loc),  // bucket 17 (EST)
+				time.Date(2026, 3, 8, 23, 30, 0, 0, loc), // bucket 17 (EDT)
+				time.Date(2026, 3, 9, 0, 30, 0, 0, loc),  // bucket 18 (EDT)
+				time.Date(2026, 3, 20, 11, 0, 0, 0, loc), // bucket 29 (today, EDT)
+			},
+			map[int]int64{16: 1, 17: 2, 18: 1, 29: 1},
+		)
+	})
+}
+
+func TestUsageSeriesDisambiguatedRevokedKeys(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, filepath.Join(t.TempDir(), "router.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	led := New(st.DB(), func() time.Time { return now })
+
+	revokedAt1 := now.Add(-10 * time.Minute)
+	revokedAtSolo := now.Add(-5 * time.Minute)
+	k1, err := st.InsertKey(ctx, store.Key{Name: "laptop", Hash: []byte("h1"), CreatedAt: now.Add(-time.Hour), Cap: 8, Allow: []string{"*"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.RevokeKey(ctx, "laptop", revokedAt1); err != nil {
+		t.Fatal(err)
+	}
+	k2, err := st.InsertKey(ctx, store.Key{Name: "laptop", Hash: []byte("h2"), CreatedAt: now.Add(-9 * time.Minute), Cap: 8, Allow: []string{"*"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	kSolo, err := st.InsertKey(ctx, store.Key{Name: "old-agent", Hash: []byte("h3"), CreatedAt: now.Add(-time.Hour), Cap: 8, Allow: []string{"*"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.RevokeKey(ctx, "old-agent", revokedAtSolo); err != nil {
+		t.Fatal(err)
+	}
+	// Revoked key with zero activity in the window must not appear.
+	if _, err := st.InsertKey(ctx, store.Key{Name: "idle-revoked", Hash: []byte("h4"), CreatedAt: now.Add(-time.Hour), Cap: 8, Allow: []string{"*"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.RevokeKey(ctx, "idle-revoked", revokedAtSolo); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, r := range []Row{
+		{RequestID: "r1", TS: now.Add(-20 * time.Minute), KeyID: k1, Route: upstream.RouteMessages, Upstream: "claude", Model: "claude-opus-5-5", Status: 200, Outcome: usage.Completed, Tokens: tokens(10, 0, 0, 5), CostMicros: new(int64(300))},
+		{RequestID: "r2", TS: now.Add(-2 * time.Minute), KeyID: k2, Route: upstream.RouteMessages, Upstream: "claude", Model: "claude-opus-5-5", Status: 200, Outcome: usage.Completed, Tokens: tokens(20, 0, 0, 10), CostMicros: new(int64(900))},
+		{RequestID: "r3", TS: now.Add(-6 * time.Minute), KeyID: kSolo, Route: upstream.RouteChat, Upstream: "local", Model: "local/qwen3", Status: 200, Outcome: usage.Completed, Tokens: tokens(100, 0, 0, 20), CostMicros: new(int64(0))},
+		// Router rejection (empty upstream) and empty model must be excluded.
+		{RequestID: "r4", TS: now.Add(-1 * time.Minute), KeyID: k1, Route: upstream.RouteMessages, Model: "claude-opus-5-5", Status: 429, Outcome: Rejected, ErrorCode: "pool_saturated"},
+		{RequestID: "r5", TS: now.Add(-1 * time.Minute), KeyID: k2, Route: upstream.RouteMessages, Upstream: "claude", Model: "", Status: 400, Outcome: usage.Failed},
+	} {
+		if err := led.Insert(ctx, r); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	us, err := led.UsageSeries(ctx, "24h", "key")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(us.Items) != 3 || len(us.Flame) != 3 {
+		t.Fatalf("got %d items / %d flame, want 3: %+v", len(us.Items), len(us.Flame), us.Items)
+	}
+	// Sorted by cost DESC: laptop (900), laptop (#1) (300), old-agent (0, 120 tok).
+	want := []struct {
+		key       string
+		revokedAt int64
+		req       int64
+		cost      int64
+	}{
+		{"laptop", 0, 1, 900},
+		{"laptop (#1)", revokedAt1.UnixMilli(), 1, 300},
+		{"old-agent", revokedAtSolo.UnixMilli(), 1, 0},
+	}
+	for i, w := range want {
+		it, fl := us.Items[i], us.Flame[i]
+		if it.Key != w.key || it.RevokedAt != w.revokedAt || it.Requests != w.req || it.CostMicros != w.cost {
+			t.Errorf("item %d = %+v, want %+v", i, it, w)
+		}
+		if fl.Label != w.key || fl.RevokedAt != w.revokedAt || fl.Requests != w.req || fl.CostMicros != w.cost || len(fl.Children) != 1 {
+			t.Errorf("flame %d = %+v, want %+v", i, fl, w)
+		}
 	}
 }
 

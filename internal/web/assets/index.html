@@ -33,7 +33,7 @@
 
       <div class="row">
         <section>
-          <h2>Activity<span class="seg compact" id="act-span" role="group" aria-label="Activity timeframe"></span><em id="apm-max"></em></h2>
+          <h2 class="act-head">Activity<span class="seg compact" id="act-metric" role="group" aria-label="Activity metric"></span><span class="seg compact" id="act-span" role="group" aria-label="Activity timeframe"></span><em id="apm-max"></em></h2>
           <div class="chart"><svg id="apm" viewBox="0 0 600 224" preserveAspectRatio="none" role="img" aria-label="Activity over the selected timeframe"></svg></div>
           <div class="strip" id="strip" aria-label="Events over the selected timeframe"></div>
           <div class="axis" id="apm-axis" aria-hidden="true"></div>
@@ -51,16 +51,22 @@
       </section>
 
       <section class="wide">
+        <h2 class="usage-head">Usage<span class="seg compact" id="u-by" role="group" aria-label="Usage grouping"></span><span class="seg compact" id="u-metric" role="group" aria-label="Usage metric"></span><span class="seg compact" id="u-span" role="group" aria-label="Usage timeframe"></span><span class="usage-focus" id="u-focus" hidden></span><em id="u-more"><a href="#usage?by=key&amp;since=7d">more</a></em></h2>
+        <div class="usage-panel" id="o-usage">
+          <div class="flame-strip" id="u-flame" role="region" aria-label="Usage breakdown"></div>
+          <div class="usage-split">
+            <div class="box usage-tbl" id="u-table"></div>
+            <div class="usage-chart" id="u-chart"></div>
+          </div>
+        </div>
+      </section>
+
+      <section class="wide">
         <h2>Live<em id="feed-em"></em></h2>
         <div class="feed" role="table" aria-label="Attempts in flight, then the last finished">
           <div class="h" role="row"><span>started</span><span>key</span><span>model</span><span class="x">account</span><span>state</span><span class="num x" title="time to first token">ttft</span><span class="num">duration</span><span class="num x" title="prompt tokens, incl. cache">in</span><span class="num x" title="share of the prompt read from cache">cache</span><span class="num" title="output tokens, incl. reasoning">out</span><span class="num">cost</span></div>
           <div id="feed" role="rowgroup"></div>
         </div>
-      </section>
-
-      <section class="wide">
-        <h2>Usage by key <small>today</small><span class="meta" id="o-keys-meta"></span><em><a href="#usage?by=key&amp;since=today">more</a></em></h2>
-        <div class="box keys-box" id="o-keys"></div>
       </section>
 
       <section class="wide">

@@ -1,7 +1,7 @@
 import { $, h, fill, tick, showView, element } from "./dom.js";
 import { get, query, conn, onConn } from "./api.js";
 import { setServerNow, ago, span } from "./fmt.js";
-import { activitySpan, initActivitySpan, renderOverview, renderSide, setInFlight } from "./overview.js";
+import { activitySpan, initActivitySpan, initActivityMetric, initUsagePanel, usageSeriesParams, renderOverview, renderUsageSeries, renderSide, setInFlight } from "./overview.js";
 import { accountsTable, modelsTable, keysTable, keyLabels, learn, elOf } from "./tables.js";
 import { Feed } from "./feed.js";
 import { UsageView, RequestsView } from "./usage.js";
@@ -48,17 +48,45 @@ const usage = new UsageView(searches.usage, refresh);
 const requests = new RequestsView(searches.requests, refresh);
 
 let keysRevokedOpen = false;
+let usageCtrl = null;
+let usageGen = 0;
+
+async function fetchUsageSeries(signal) {
+  usageCtrl?.abort();
+  const ac = (usageCtrl = new AbortController());
+  const onAbort = () => ac.abort();
+  signal?.addEventListener("abort", onAbort, { once: true });
+  const id = ++usageGen;
+  try {
+    const res = await get("/api/usage/series" + query(usageSeriesParams()), { signal: ac.signal });
+    if (id !== usageGen || ac.signal.aborted) return null;
+    return res;
+  } catch (e) {
+    if (e?.name === "AbortError") {
+      if (signal?.aborted) throw e;
+      return null;
+    }
+    throw e;
+  } finally {
+    signal?.removeEventListener("abort", onAbort);
+  }
+}
 
 const LOAD = {
   async overview(signal) {
-    const [o, accounts] = await Promise.all([get("/api/overview" + query({ span: activitySpan() }), { signal }), fetchList("accounts", 0, signal)]);
+    const [o, accounts, series] = await Promise.all([
+      get("/api/overview" + query({ span: activitySpan() }), { signal }),
+      fetchList("accounts", 0, signal),
+      fetchUsageSeries(signal),
+    ]);
     if (signal?.aborted) return;
     setServerNow(o.now);
     renderOverview(o, accounts);
+    if (series) renderUsageSeries(series);
     footer(o.prices, o.catalog);
-    const [models, keys] = await Promise.all([fetchList("models", 30e3, signal), fetchList("keys", 10e3, signal)]);
+    const models = await fetchList("models", 30e3, signal);
     if (signal?.aborted) return;
-    renderSide(models, keys);
+    renderSide(models);
   },
   async usage(signal) {
     await allLists(signal);
@@ -141,7 +169,21 @@ function connState() {
 }
 
 onConn(connState);
+initActivityMetric();
 initActivitySpan(() => refresh());
+initUsagePanel(async () => {
+  try {
+    const res = await fetchUsageSeries();
+    if (res) {
+      renderUsageSeries(res);
+      $("#error")?.remove();
+    }
+  } catch (e) {
+    if (e?.name === "AbortError") return;
+    const el = $("#error") || $("main").insertAdjacentElement("afterbegin", h("p.error", { id: "error", role: "alert" }));
+    fill(el, `Could not load usage: ${e.message}`);
+  }
+});
 feed = new Feed($("#feed"), $("#feed-em"), setInFlight);
 document.addEventListener("keydown", e => {
   const search = searches[view()];

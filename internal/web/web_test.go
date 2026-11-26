@@ -31,6 +31,7 @@ import (
 	"github.com/adeci/raidho/internal/store"
 	"github.com/adeci/raidho/internal/upstream"
 	"github.com/adeci/raidho/internal/upstream/upstreamtest"
+	"github.com/adeci/raidho/internal/usage"
 )
 
 const (
@@ -858,6 +859,8 @@ func TestOverviewSpan(t *testing.T) {
 		if err := e.server.Ledger.Insert(t.Context(), ledger.Row{
 			RequestID: fmt.Sprintf("sp%d", i), TS: ts, Route: upstream.RouteChat,
 			Upstream: "local", Model: "local/qwen3", Status: 200, Outcome: "completed",
+			Tokens:     usage.Tokens{Input: new(int64(100)), Output: new(int64(25))},
+			CostMicros: new(int64(500)),
 		}); err != nil {
 			t.Fatal(err)
 		}
@@ -900,12 +903,15 @@ func TestOverviewSpan(t *testing.T) {
 		if tc.wantMin && len(ov.Minutes) != tc.wantLen {
 			t.Errorf("%q: len(minutes) = %d, want %d", tc.query, len(ov.Minutes), tc.wantLen)
 		}
-		var sum int64
+		var sum, tokSum, costSum int64
 		for _, b := range ov.Activity.Buckets {
 			sum += b.Attempts["local"]
+			tokSum += b.TokensByUpstream["local"]
+			costSum += b.CostByUpstream["local"]
 		}
-		if sum != tc.wantSum {
-			t.Errorf("%q: bucket sum = %d, want %d", tc.query, sum, tc.wantSum)
+		if sum != tc.wantSum || tokSum != tc.wantSum*125 || costSum != tc.wantSum*500 {
+			t.Errorf("%q: bucket sums = (req:%d tok:%d cost:%d), want (%d, %d, %d)",
+				tc.query, sum, tokSum, costSum, tc.wantSum, tc.wantSum*125, tc.wantSum*500)
 		}
 	}
 
@@ -914,6 +920,135 @@ func TestOverviewSpan(t *testing.T) {
 		if w.Code != 400 || !strings.Contains(w.Header().Get("Content-Type"), "application/json") ||
 			!strings.Contains(w.Body.String(), `"error"`) {
 			t.Errorf("span=%q: %d %q %s; want 400 JSON error", bad, w.Code, w.Header().Get("Content-Type"), w.Body)
+		}
+	}
+}
+
+func TestUsageSeriesAPI(t *testing.T) {
+	e := newEnv(t)
+	now := e.clock.Now()
+
+	// Empty DB returns empty JSON arrays (never null) and valid buckets.
+	wEmpty := e.do(call{method: "GET", path: "/api/usage/series"})
+	if wEmpty.Code != 200 {
+		t.Fatalf("empty /api/usage/series: %d %s", wEmpty.Code, wEmpty.Body)
+	}
+	if !strings.Contains(wEmpty.Body.String(), `"items":[]`) || !strings.Contains(wEmpty.Body.String(), `"flame":[]`) {
+		t.Errorf("empty /api/usage/series did not encode [] arrays: %s", wEmpty.Body)
+	}
+	emptyRes := decode[ledger.UsageSeries](t, wEmpty)
+	if emptyRes.Span != "7d" || emptyRes.By != "key" || emptyRes.BucketMS != 10_800_000 || len(emptyRes.Buckets) != 56 || emptyRes.Now.IsZero() {
+		t.Errorf("empty meta = %+v", emptyRes)
+	}
+
+	// Seed an active key, a revoked key, and attempts spanning 24h/7d/30d plus a router rejection.
+	k1 := decode[CreateKeyResponse](t, e.admin("POST", "/api/admin/keys", `{"name":"laptop"}`)).Key
+	k2 := decode[CreateKeyResponse](t, e.admin("POST", "/api/admin/keys", `{"name":"old"}`)).Key
+	if w := e.admin("POST", "/api/admin/keys/old/revoke", ""); w.Code != 204 {
+		t.Fatalf("revoke old: %d %s", w.Code, w.Body)
+	}
+
+	for _, r := range []ledger.Row{
+		{
+			RequestID: "u1", TS: now.Add(-10 * time.Minute), KeyID: k1.ID, Route: upstream.RouteMessages,
+			Upstream: "claude", Model: "claude-opus-5-5", Status: 200, Outcome: usage.Completed,
+			Tokens: usage.Tokens{
+				Input: new(int64(100)), CacheRead: new(int64(400)), CacheWrite: new(int64(20)),
+				CacheWriteLong: new(int64(30)), Output: new(int64(50)), Reasoning: new(int64(25)),
+			},
+			CostMicros: new(int64(4000)),
+		},
+		{
+			RequestID: "u2", TS: now.Add(-48 * time.Hour), KeyID: k2.ID, Route: upstream.RouteChat,
+			Upstream: "local", Model: "local/qwen3", Status: 200, Outcome: usage.Completed,
+			Tokens: usage.Tokens{Input: new(int64(200)), Output: new(int64(50))}, CostMicros: new(int64(0)),
+		},
+		{
+			RequestID: "u3", TS: now.Add(-15 * 24 * time.Hour), KeyID: k1.ID, Route: upstream.RouteResponses,
+			Upstream: "codex", Model: "gpt-6-sol", Status: 200, Outcome: usage.Completed,
+			Tokens: usage.Tokens{Input: new(int64(50)), Output: new(int64(50))},
+		},
+		{
+			RequestID: "rej", TS: now.Add(-5 * time.Minute), KeyID: k1.ID, Route: upstream.RouteMessages,
+			Model: "claude-opus-5-5", Status: 429, Outcome: ledger.Rejected, ErrorCode: "pool_saturated",
+		},
+	} {
+		if err := e.server.Ledger.Insert(t.Context(), r); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	for _, tc := range []struct {
+		query     string
+		wantSpan  string
+		wantBy    string
+		wantMS    int64
+		wantLen   int
+		wantItems int
+		wantFlame int
+	}{
+		{"", "7d", "key", 10_800_000, 56, 2, 2},
+		{"?span=&by=", "7d", "key", 10_800_000, 56, 2, 2},
+		{"?span=24h&by=key", "24h", "key", 1_800_000, 48, 1, 1},
+		{"?span=24h&by=model", "24h", "model", 1_800_000, 48, 1, 1},
+		{"?span=7d&by=model", "7d", "model", 10_800_000, 56, 2, 2},
+		{"?span=30d&by=key", "30d", "key", 86_400_000, 30, 2, 2},
+		{"?span=30d&by=model", "30d", "model", 86_400_000, 30, 3, 3},
+	} {
+		w := e.do(call{method: "GET", path: "/api/usage/series" + tc.query})
+		if w.Code != 200 {
+			t.Fatalf("%q: %d %s", tc.query, w.Code, w.Body)
+		}
+		res := decode[ledger.UsageSeries](t, w)
+		if res.Now.IsZero() || res.Span != tc.wantSpan || res.By != tc.wantBy ||
+			res.BucketMS != tc.wantMS || len(res.Buckets) != tc.wantLen ||
+			len(res.Items) != tc.wantItems || len(res.Flame) != tc.wantFlame {
+			t.Errorf("%q: got span=%q by=%q ms=%d buckets=%d items=%d flame=%d; want (%q, %q, %d, %d, %d, %d)",
+				tc.query, res.Span, res.By, res.BucketMS, len(res.Buckets), len(res.Items), len(res.Flame),
+				tc.wantSpan, tc.wantBy, tc.wantMS, tc.wantLen, tc.wantItems, tc.wantFlame)
+		}
+		for _, it := range res.Items {
+			if len(it.SeriesReq) != tc.wantLen || len(it.SeriesTok) != tc.wantLen || len(it.SeriesCost) != tc.wantLen {
+				t.Errorf("%q item %q series lens = %d/%d/%d, want %d", tc.query, it.Key, len(it.SeriesReq), len(it.SeriesTok), len(it.SeriesCost), tc.wantLen)
+			}
+		}
+	}
+
+	// Verify 30d by=key details: laptop has u1 (600 tok, 4000 cost) + u3 (100 tok, unpriced); old has revoked_at > 0.
+	res30 := decode[ledger.UsageSeries](t, e.do(call{method: "GET", path: "/api/usage/series?span=30d&by=key"}))
+	if res30.Items[0].Key != "laptop" || res30.Items[0].Requests != 2 || res30.Items[0].CacheWrite != 50 ||
+		res30.Items[0].Tokens != 700 || res30.Items[0].CostMicros != 4000 || res30.Items[0].Unpriced != 1 || res30.Items[0].RevokedAt != 0 {
+		t.Errorf("30d laptop = %+v", res30.Items[0])
+	}
+	if res30.Items[1].Key != "old" || res30.Items[1].RevokedAt == 0 || res30.Flame[1].RevokedAt == 0 {
+		t.Errorf("30d old revoked key = item:%+v flame:%+v", res30.Items[1], res30.Flame[1])
+	}
+
+	// Host check guards /api/usage/series just like /api/usage.
+	req := httptest.NewRequest("GET", "/api/usage/series", nil)
+	req.Host = "evil.example"
+	wHost := httptest.NewRecorder()
+	e.site.ServeHTTP(wHost, req)
+	if wHost.Code != 421 {
+		t.Errorf("bad host on /api/usage/series: %d, want 421", wHost.Code)
+	}
+
+	// Invalid query parameters return HTTP 400 JSON errors.
+	for _, bad := range []string{
+		"?span=1h",
+		"?span=6h",
+		"?span=all",
+		"?span=365d",
+		"?by=account",
+		"?by=day",
+		"?by=weather",
+		"?span=bogus&by=key",
+		"?span=7d&by=bogus",
+	} {
+		w := e.do(call{method: "GET", path: "/api/usage/series" + bad})
+		if w.Code != 400 || !strings.Contains(w.Header().Get("Content-Type"), "application/json") ||
+			!strings.Contains(w.Body.String(), `"error"`) {
+			t.Errorf("%q: %d %q %s; want 400 JSON error", bad, w.Code, w.Header().Get("Content-Type"), w.Body)
 		}
 	}
 }
