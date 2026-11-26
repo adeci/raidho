@@ -314,11 +314,17 @@ func (s *Server) finishLogin(w http.ResponseWriter, r *http.Request) {
 }
 
 type AccountResponse struct {
-	Now     time.Time    `json:"now,omitzero"`
-	Account AdminAccount `json:"account"`
+	Now         time.Time    `json:"now,omitzero"`
+	Account     AdminAccount `json:"account"`
+	Skipped     bool         `json:"skipped,omitempty"`
+	RetryAfterS int          `json:"retry_after_s,omitempty"`
 }
 
 func (s *Server) respondAccount(w http.ResponseWriter, r *http.Request, k pool.Key) {
+	s.respondAccountWithMeta(w, r, k, false, 0)
+}
+
+func (s *Server) respondAccountWithMeta(w http.ResponseWriter, r *http.Request, k pool.Key, skipped bool, retryAfterS int) {
 	list, err := s.accountList(r)
 	if err != nil {
 		s.writeFailure(w, r, err)
@@ -326,7 +332,12 @@ func (s *Server) respondAccount(w http.ResponseWriter, r *http.Request, k pool.K
 	}
 	for _, a := range list {
 		if a.Key == k {
-			writeJSON(w, http.StatusOK, AccountResponse{Now: s.Now(), Account: AdminAccount{Account: a, Label: a.Label}})
+			writeJSON(w, http.StatusOK, AccountResponse{
+				Now:         s.Now(),
+				Account:     AdminAccount{Account: a, Label: a.Label},
+				Skipped:     skipped,
+				RetryAfterS: retryAfterS,
+			})
 			return
 		}
 	}
@@ -457,6 +468,32 @@ func (s *Server) setStatus(w http.ResponseWriter, r *http.Request, action string
 	w.WriteHeader(http.StatusNoContent)
 }
 
+type RefreshQuotasResponse struct {
+	Refreshed   []string          `json:"refreshed"`
+	Skipped     []string          `json:"skipped"`
+	Errors      map[string]string `json:"errors,omitempty"`
+	RetryAfterS int               `json:"retry_after_s,omitempty"`
+}
+
+func (s *Server) refreshAllQuotas(w http.ResponseWriter, r *http.Request) {
+	res, err := s.Pool.RefreshAllQuotas(r.Context(), pool.ManualRefreshAllCooldown)
+	if err != nil {
+		if r.Context().Err() != nil {
+			return
+		}
+		s.writeFailure(w, r, err)
+		return
+	}
+	s.Log.Info("admin accounts quota refresh",
+		"refreshed", len(res.Refreshed), "skipped", len(res.Skipped), "errors", len(res.Errors), "via", s.adminVia(r))
+	writeJSON(w, http.StatusOK, RefreshQuotasResponse{
+		Refreshed:   res.Refreshed,
+		Skipped:     res.Skipped,
+		Errors:      res.Errors,
+		RetryAfterS: res.RetryAfterS,
+	})
+}
+
 func (s *Server) refreshQuota(w http.ResponseWriter, r *http.Request) {
 	id, ok := accountID(w, r)
 	if !ok {
@@ -467,8 +504,26 @@ func (s *Server) refreshQuota(w http.ResponseWriter, r *http.Request) {
 		s.writeFailure(w, r, err)
 		return
 	}
-	if err := s.Pool.RefreshQuota(r.Context(), k); err != nil {
+	refreshed, wait, err := s.Pool.RefreshQuotaWithCooldown(r.Context(), k, pool.ManualRefreshOneCooldown)
+	if err != nil {
+		if r.Context().Err() != nil {
+			return
+		}
+		if errors.Is(err, pool.ErrUnknownAccount) {
+			s.writeFailure(w, r, err)
+			return
+		}
+		if errors.Is(err, pool.ErrAccountAuthError) {
+			writeError(w, http.StatusConflict, err.Error())
+			return
+		}
 		writeError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	if !refreshed && wait > 0 {
+		retryS := int((wait + time.Second - 1) / time.Second)
+		w.Header().Set("Retry-After", strconv.Itoa(retryS))
+		s.respondAccountWithMeta(w, r, k, true, retryS)
 		return
 	}
 	s.respondAccount(w, r, k)

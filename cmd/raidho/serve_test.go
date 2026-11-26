@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"log/slog"
@@ -25,6 +26,7 @@ import (
 	"github.com/adeci/raidho/internal/store"
 	"github.com/adeci/raidho/internal/upstream"
 	"github.com/adeci/raidho/internal/upstream/static"
+	"github.com/adeci/raidho/internal/upstream/upstreamtest"
 	"github.com/adeci/raidho/internal/usage"
 )
 
@@ -613,5 +615,88 @@ func TestRefreshLoopSingleBootPriceFetchAndReprice(t *testing.T) {
 	}
 	if got := priceFetches.Load(); got != 1 {
 		t.Fatalf("boot price fetches = %d, want 1 (no duplicate boot fetch)", got)
+	}
+}
+
+func TestUpkeepLoopBootPoll(t *testing.T) {
+	dir := t.TempDir()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	fakeNow := time.Date(2026, 11, 25, 12, 0, 0, 0, time.UTC)
+	clock := func() time.Time { return fakeNow }
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	st, err := store.Open(ctx, filepath.Join(dir, "router.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	// Seed two OAuth accounts: legacy (no polled_at) and fresh (polled 1m ago).
+	legacyID, err := st.InsertAccount(ctx, store.Account{
+		Kind: "fake", Alias: "legacy-1",
+		Credentials: upstream.Credentials{AccessToken: "at", RefreshToken: "rt", ExpiresAt: fakeNow.Add(24 * time.Hour)},
+	}, fakeNow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	freshID, err := st.InsertAccount(ctx, store.Account{
+		Kind: "fake", Alias: "fresh-1",
+		Credentials: upstream.Credentials{AccessToken: "at", RefreshToken: "rt", ExpiresAt: fakeNow.Add(24 * time.Hour)},
+	}, fakeNow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	freshJSON, _ := json.Marshal(&upstream.Quota{
+		ObservedAt: fakeNow.Add(-time.Minute),
+		PolledAt:   fakeNow.Add(-time.Minute),
+		Windows:    []upstream.Window{{Name: "7d", Used: 0.2, ResetsAt: fakeNow.Add(24 * time.Hour), Shared: true}},
+	})
+	if err := st.SaveAccountState(ctx, freshID, store.AccountState{Status: store.StatusActive, Quota: freshJSON}); err != nil {
+		t.Fatal(err)
+	}
+
+	var legacyPolled, freshPolled atomic.Int32
+	kind := &upstreamtest.Kind{
+		KindName: "fake",
+		Serves:   []upstream.Format{upstream.Messages},
+		OnFetchQuota: func(acct *upstream.Account) (*upstream.Quota, error) {
+			switch acct.ID {
+			case legacyID:
+				legacyPolled.Add(1)
+			case freshID:
+				freshPolled.Add(1)
+			}
+			return &upstream.Quota{
+				ObservedAt: fakeNow,
+				Windows:    []upstream.Window{{Name: "7d", Used: 0.1, ResetsAt: fakeNow.Add(24 * time.Hour), Shared: true}},
+			}, nil
+		},
+	}
+	pl, err := pool.New(ctx, st, metrics.New(), log, clock, kind)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	done := make(chan struct{})
+	go func() {
+		upkeepLoop(ctx, log, st, pl, 30, clock)
+		close(done)
+	}()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && legacyPolled.Load() == 0 {
+		time.Sleep(10 * time.Millisecond)
+	}
+	time.Sleep(30 * time.Millisecond)
+	cancel()
+	<-done
+
+	if got := legacyPolled.Load(); got != 1 {
+		t.Fatalf("legacy boot polls = %d, want 1", got)
+	}
+	if got := freshPolled.Load(); got != 0 {
+		t.Fatalf("fresh boot polls = %d, want 0 (skip restart storm)", got)
 	}
 }

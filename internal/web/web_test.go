@@ -1271,3 +1271,189 @@ func TestFilterToWithoutFromAndInvalidRange(t *testing.T) {
 		}
 	}
 }
+
+func TestAccountsAdminFlag(t *testing.T) {
+	e := newEnv(t)
+
+	// Unauthenticated request gets 200 with admin omitted (never 401).
+	w := e.do(call{method: "GET", path: "/api/accounts"})
+	if w.Code != 200 || strings.Contains(w.Body.String(), `"admin"`) {
+		t.Fatalf("unauthenticated /api/accounts: %d %s", w.Code, w.Body)
+	}
+
+	// Wrong bearer token still gets 200 with admin omitted.
+	w = e.do(call{method: "GET", path: "/api/accounts", header: map[string]string{"Authorization": "Bearer wrong"}})
+	if w.Code != 200 || strings.Contains(w.Body.String(), `"admin"`) {
+		t.Fatalf("wrong bearer /api/accounts: %d %s", w.Code, w.Body)
+	}
+
+	// Valid admin bearer token sets admin: true.
+	w = e.admin("GET", "/api/accounts", "")
+	if w.Code != 200 || !decode[AccountsResponse](t, w).Admin {
+		t.Fatalf("admin bearer /api/accounts: %d %s", w.Code, w.Body)
+	}
+
+	// Valid admin session cookie sets admin: true; expired cookie returns admin omitted.
+	loginW := e.do(call{method: "POST", path: "/api/admin/login", body: `{"password":"` + password + `"}`})
+	if loginW.Code != 204 {
+		t.Fatalf("login: %d %s", loginW.Code, loginW.Body)
+	}
+	cookie := loginW.Result().Cookies()[0]
+	w = e.do(call{method: "GET", path: "/api/accounts", cookie: cookie})
+	if w.Code != 200 || !decode[AccountsResponse](t, w).Admin {
+		t.Fatalf("session cookie /api/accounts: %d %s", w.Code, w.Body)
+	}
+	e.clock.Add(sessionTTL + time.Second)
+	w = e.do(call{method: "GET", path: "/api/accounts", cookie: cookie})
+	if w.Code != 200 || strings.Contains(w.Body.String(), `"admin"`) {
+		t.Fatalf("expired cookie /api/accounts: %d %s", w.Code, w.Body)
+	}
+}
+
+func TestAdminRefreshQuotaEndpointsAndCooldown(t *testing.T) {
+	e := newEnv(t)
+
+	// Unauthenticated POST is rejected with 401.
+	if w := e.do(call{method: "POST", path: "/api/admin/accounts/refresh-quota"}); w.Code != 401 {
+		t.Fatalf("unauthenticated refresh-quota: %d", w.Code)
+	}
+
+	// Enroll two OAuth accounts.
+	var fetches int
+	used := 0.2
+	e.kind.OnFetchQuota = func(acct *upstream.Account) (*upstream.Quota, error) {
+		fetches++
+		return &upstream.Quota{
+			ObservedAt: e.clock.Now(),
+			Plan:       "max",
+			Windows: []upstream.Window{
+				{Name: "5h", Used: used, ResetsAt: e.clock.Now().Add(3 * time.Hour), Shared: true},
+				{Name: "7d_fable", Used: 0.4, ResetsAt: e.clock.Now().Add(5 * 24 * time.Hour)},
+			},
+		}, nil
+	}
+	enroll := func(alias string) AdminAccount {
+		t.Helper()
+		l := decode[LoginResponse](t, e.admin("POST", "/api/admin/logins", `{"kind":"fake","alias":"`+alias+`"}`))
+		w := e.admin("POST", "/api/admin/logins/"+l.LoginID, `{"code":"good#s1"}`)
+		if w.Code != 200 {
+			t.Fatalf("enroll %s: %d %s", alias, w.Code, w.Body)
+		}
+		return decode[AccountResponse](t, w).Account
+	}
+	acct1 := enroll("fake-1")
+	_ = enroll("fake-2")
+	fetches = 0
+
+	// Immediate refresh-all hits 30s cooldown on both accounts (polled during enroll).
+	e.clock.Add(10 * time.Second)
+	w := e.admin("POST", "/api/admin/accounts/refresh-quota", `{}`)
+	if w.Code != 200 {
+		t.Fatalf("cooldown refresh-all: %d %s", w.Code, w.Body)
+	}
+	if !strings.Contains(w.Body.String(), `"refreshed":[]`) || strings.Contains(w.Body.String(), `"errors"`) {
+		t.Errorf("cooldown raw JSON shape: %s", w.Body)
+	}
+	res := decode[RefreshQuotasResponse](t, w)
+	if len(res.Refreshed) != 0 || len(res.Skipped) != 2 || res.RetryAfterS != 20 || fetches != 0 {
+		t.Fatalf("cooldown res = %+v, fetches = %d", res, fetches)
+	}
+
+	// Advance past 30s cooldown: both refresh cleanly.
+	e.clock.Add(20 * time.Second)
+	used = 0.35
+	w = e.admin("POST", "/api/admin/accounts/refresh-quota", `{}`)
+	if w.Code != 200 {
+		t.Fatalf("refresh-all: %d %s", w.Code, w.Body)
+	}
+	if !strings.Contains(w.Body.String(), `"skipped":[]`) || strings.Contains(w.Body.String(), `"errors"`) {
+		t.Errorf("fresh raw JSON shape: %s", w.Body)
+	}
+	res = decode[RefreshQuotasResponse](t, w)
+	if len(res.Refreshed) != 2 || len(res.Skipped) != 0 || res.RetryAfterS != 0 || fetches != 2 {
+		t.Fatalf("refresh-all res = %+v, fetches = %d", res, fetches)
+	}
+	// Verify polled_at is serialized on /api/accounts.
+	accts := decode[AccountsResponse](t, e.do(call{method: "GET", path: "/api/accounts"}))
+	if accts.Accounts[0].Quota == nil || accts.Accounts[0].Quota.PolledAt.IsZero() {
+		t.Fatalf("polled_at missing after refresh: %+v", accts.Accounts[0].Quota)
+	}
+
+	// Partial error returns 200 with errors map and preserves last-good quota.
+	e.clock.Add(30 * time.Second)
+	e.kind.OnFetchQuota = func(acct *upstream.Account) (*upstream.Quota, error) {
+		fetches++
+		if acct.ID == acct1.Key.Account {
+			return nil, upstream.StatusError(429, "rate_limit_error")
+		}
+		return &upstream.Quota{
+			ObservedAt: e.clock.Now(),
+			Windows:    []upstream.Window{{Name: "5h", Used: 0.5, Shared: true}},
+		}, nil
+	}
+	w = e.admin("POST", "/api/admin/accounts/refresh-quota", `{}`)
+	if w.Code != 200 {
+		t.Fatalf("partial error refresh-all: %d %s", w.Code, w.Body)
+	}
+	res = decode[RefreshQuotasResponse](t, w)
+	if len(res.Refreshed) != 1 || res.Refreshed[0] != "fake-2" || !strings.Contains(res.Errors["fake-1"], "429") {
+		t.Fatalf("partial error res = %+v", res)
+	}
+	// fake-1 kept its last-good 0.35 reading.
+	accts = decode[AccountsResponse](t, e.do(call{method: "GET", path: "/api/accounts"}))
+	if accts.Accounts[0].Quota == nil || accts.Accounts[0].Quota.Windows[0].Used != 0.35 {
+		t.Fatalf("fake-1 quota after 429 = %+v, want preserved 0.35", accts.Accounts[0].Quota)
+	}
+
+	// Per-account refresh respects 15s cooldown (200 with skipped/retry_after_s + Retry-After)
+	// and refreshes after 15s.
+	id1 := fmt.Sprint(acct1.Key.Account)
+	beforeFetches := fetches
+	e.kind.OnFetchQuota = func(acct *upstream.Account) (*upstream.Quota, error) {
+		fetches++
+		return &upstream.Quota{
+			ObservedAt: e.clock.Now(),
+			Windows:    []upstream.Window{{Name: "5h", Used: 0.6, Shared: true}},
+		}, nil
+	}
+	e.clock.Add(5 * time.Second)
+	w = e.admin("POST", "/api/admin/accounts/"+id1+"/refresh-quota", `{}`)
+	if w.Code != 200 || fetches != beforeFetches {
+		t.Fatalf("per-account within 15s cooldown: %d fetches=%d (before %d) %s", w.Code, fetches, beforeFetches, w.Body)
+	}
+	skippedResp := decode[AccountResponse](t, w)
+	if !skippedResp.Skipped || skippedResp.RetryAfterS != 10 || w.Header().Get("Retry-After") != "10" {
+		t.Fatalf("per-account cooldown response = %+v, Retry-After=%q", skippedResp, w.Header().Get("Retry-After"))
+	}
+	e.clock.Add(10 * time.Second)
+	w = e.admin("POST", "/api/admin/accounts/"+id1+"/refresh-quota", `{}`)
+	if w.Code != 200 || fetches != beforeFetches+1 {
+		t.Fatalf("per-account after 15s cooldown: %d fetches=%d %s", w.Code, fetches, w.Body)
+	}
+	gotResp := decode[AccountResponse](t, w)
+	if gotResp.Skipped || gotResp.RetryAfterS != 0 || w.Header().Get("Retry-After") != "" {
+		t.Fatalf("per-account fresh response had cooldown metadata: %+v, Retry-After=%q", gotResp, w.Header().Get("Retry-After"))
+	}
+	gotAcct := gotResp.Account
+	if gotAcct.Quota == nil || gotAcct.Quota.Windows[0].Used != 0.6 || !gotAcct.Quota.PolledAt.Equal(e.clock.Now()) {
+		t.Fatalf("per-account refreshed quota = %+v", gotAcct.Quota)
+	}
+
+	// Explicit single-account refresh works on disabled accounts, while auth_error returns 409.
+	if w := e.admin("POST", "/api/admin/accounts/"+id1+"/disable", `{}`); w.Code != 204 {
+		t.Fatalf("disable: %d %s", w.Code, w.Body)
+	}
+	e.clock.Add(15 * time.Second)
+	w = e.admin("POST", "/api/admin/accounts/"+id1+"/refresh-quota", `{}`)
+	if w.Code != 200 || decode[AccountResponse](t, w).Account.State != pool.Disabled {
+		t.Fatalf("disabled account single refresh: %d %s", w.Code, w.Body)
+	}
+	if w := e.admin("POST", "/api/admin/accounts/"+id1+"/enable", `{}`); w.Code != 204 {
+		t.Fatalf("enable: %d %s", w.Code, w.Body)
+	}
+	e.server.Pool.MarkAuthError(acct1.Key)
+	w = e.admin("POST", "/api/admin/accounts/"+id1+"/refresh-quota", `{}`)
+	if w.Code != http.StatusConflict {
+		t.Fatalf("auth_error single refresh: %d %s, want 409", w.Code, w.Body)
+	}
+}

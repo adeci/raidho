@@ -21,28 +21,39 @@ const (
 
 // Account refreshes credentials that expire within refreshAhead first.
 func (p *Pool) Account(ctx context.Context, k Key) (upstream.Account, error) {
-	return p.credentials(ctx, k, "")
+	return p.credentials(ctx, k, "", false)
 }
 
 // ForceRefresh refreshes unless another request already replaced the
 // rejected access token.
 func (p *Pool) ForceRefresh(ctx context.Context, k Key, rejected string) (upstream.Account, error) {
-	return p.credentials(ctx, k, rejected)
+	return p.credentials(ctx, k, rejected, false)
+}
+
+func statusUsable(status string, allowDisabled bool) bool {
+	return status == store.StatusActive || (allowDisabled && status == store.StatusDisabled)
+}
+
+func statusError(k Key, status string) error {
+	if status == store.StatusAuthError {
+		return fmt.Errorf("%s account %d is %s: %w", k.Upstream, k.Account, status, ErrAccountAuthError)
+	}
+	return fmt.Errorf("%s account %d is %s", k.Upstream, k.Account, status)
 }
 
 // One refresh runs per account at a time. Requests queued behind it take its
 // result instead of repeating it.
-func (p *Pool) credentials(ctx context.Context, k Key, rejected string) (upstream.Account, error) {
+func (p *Pool) credentials(ctx context.Context, k Key, rejected string, allowDisabled bool) (upstream.Account, error) {
 	p.mu.Lock()
 	m := p.members[k]
 	if m == nil {
 		p.mu.Unlock()
 		return upstream.Account{}, errUnknown(k)
 	}
-	if m.status != store.StatusActive {
+	if !statusUsable(m.status, allowDisabled) {
 		status := m.status
 		p.mu.Unlock()
-		return upstream.Account{}, fmt.Errorf("%s account %d is %s", k.Upstream, k.Account, status)
+		return upstream.Account{}, statusError(k, status)
 	}
 	acct := m.account()
 	kind, ok := m.up.(upstream.OAuth)
@@ -81,7 +92,7 @@ func (p *Pool) credentials(ctx context.Context, k Key, rejected string) (upstrea
 	now = p.now()
 	acct, status, lastErr := m.account(), m.status, m.refreshErr
 	current, finished, backoff := p.members[k] == m, m.attempts != attempts, m.refreshBackoff
-	if current && status == store.StatusActive && now.Before(backoff) && lastErr != nil && !(rejected == "" && acct.ExpiresAt.After(now)) {
+	if current && statusUsable(status, allowDisabled) && now.Before(backoff) && lastErr != nil && !(rejected == "" && acct.ExpiresAt.After(now)) {
 		if backoff.After(m.avoid) {
 			m.avoid = backoff
 		}
@@ -91,12 +102,12 @@ func (p *Pool) credentials(ctx context.Context, k Key, rejected string) (upstrea
 	case !current:
 		return upstream.Account{}, errUnknown(k)
 	case finished && lastErr != nil:
-		if _, oauthErr := errors.AsType[*upstream.OAuthError](lastErr); !oauthErr && status == store.StatusActive && rejected == "" && acct.ExpiresAt.After(now) {
+		if _, oauthErr := errors.AsType[*upstream.OAuthError](lastErr); !oauthErr && statusUsable(status, allowDisabled) && rejected == "" && acct.ExpiresAt.After(now) {
 			return acct, nil
 		}
 		return upstream.Account{}, lastErr // repeating it would resend the same refresh token
-	case status != store.StatusActive:
-		return upstream.Account{}, fmt.Errorf("%s account %d is %s", k.Upstream, k.Account, status)
+	case !statusUsable(status, allowDisabled):
+		return upstream.Account{}, statusError(k, status)
 	case !p.due(acct, rejected, now):
 		return acct, nil
 	case now.Before(backoff):

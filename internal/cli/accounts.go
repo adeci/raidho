@@ -6,6 +6,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"slices"
 	"strconv"
@@ -131,11 +132,31 @@ The new account takes traffic right away. --alias names it on the dashboard
 	},
 }, {
 	path:    "accounts refresh",
-	args:    []string{"ID"},
-	summary: "read an account's quota from the upstream's usage endpoint now",
-	help:    "Calls the upstream's usage endpoint for the account and prints the account with its fresh quota windows. ID is the account id or alias." + accountColumns,
+	args:    []string{"[ID]"},
+	summary: "read quota from the upstream usage endpoint now (one account or all)",
+	help:    "Without ID, refreshes all enabled OAuth accounts sequentially (with a 30 s per-account cooldown). With ID (account id or alias), refreshes that account and prints its fresh quota windows." + accountColumns,
 	admin:   true,
 	run: func(c *call) error {
+		if len(c.args) == 0 {
+			var res web.RefreshQuotasResponse
+			raw, err := c.api.callLong(c.ctx, "POST", "/api/admin/accounts/refresh-quota", struct{}{}, &res)
+			if err != nil {
+				return err
+			}
+			if c.o.json {
+				c.printJSON(raw)
+			} else {
+				printRefreshQuotas(c.out, res)
+			}
+			if len(res.Errors) > 0 {
+				var parts []string
+				for _, alias := range slices.Sorted(maps.Keys(res.Errors)) {
+					parts = append(parts, fmt.Sprintf("%s: %s", alias, res.Errors[alias]))
+				}
+				return errors.New(strings.Join(parts, "; "))
+			}
+			return nil
+		}
 		id, err := c.accountID(c.args[0])
 		if err != nil {
 			return err
@@ -147,9 +168,36 @@ The new account takes traffic right away. --alias names it on the dashboard
 			return err
 		}
 		adminAccountsTable(web.AdminAccountsResponse{Now: c.serverNow(res.Now), Accounts: []web.AdminAccount{res.Account}}).write(c.out)
+		if res.Skipped {
+			if res.RetryAfterS > 0 {
+				fmt.Fprintf(c.errw, "skipped refresh (fresh, wait %ds)\n", res.RetryAfterS)
+			} else {
+				fmt.Fprintln(c.errw, "skipped refresh (fresh)")
+			}
+		}
 		return nil
 	},
 }}
+
+func printRefreshQuotas(w io.Writer, res web.RefreshQuotasResponse) {
+	if len(res.Refreshed) == 0 && len(res.Skipped) == 0 && len(res.Errors) == 0 {
+		fmt.Fprintln(w, "no enabled OAuth accounts to refresh")
+		return
+	}
+	if len(res.Refreshed) > 0 {
+		fmt.Fprintf(w, "refreshed %d: %s\n", len(res.Refreshed), strings.Join(res.Refreshed, ", "))
+	}
+	if len(res.Skipped) > 0 {
+		if res.RetryAfterS > 0 {
+			fmt.Fprintf(w, "skipped %d (fresh, wait %ds): %s\n", len(res.Skipped), res.RetryAfterS, strings.Join(res.Skipped, ", "))
+		} else {
+			fmt.Fprintf(w, "skipped %d: %s\n", len(res.Skipped), strings.Join(res.Skipped, ", "))
+		}
+	}
+	if len(res.Errors) > 0 {
+		fmt.Fprintf(w, "failed %d: %s\n", len(res.Errors), strings.Join(slices.Sorted(maps.Keys(res.Errors)), ", "))
+	}
+}
 
 func runAccounts(c *call) error {
 	tok := ""

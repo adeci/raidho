@@ -1,8 +1,13 @@
 package pool
 
 import (
+	"cmp"
 	"context"
 	"fmt"
+	"maps"
+	"math/rand/v2"
+	"slices"
+	"strings"
 	"time"
 
 	"github.com/adeci/raidho/internal/store"
@@ -10,12 +15,21 @@ import (
 )
 
 const (
-	pollEvery   = 10 * time.Minute
-	coolSettle  = 10 * time.Minute
-	pollTimeout = time.Minute
+	pollEvery     = 5 * time.Minute
+	resetRetryMin = 2 * time.Minute
+	coolSettle    = 10 * time.Minute
+	pollTimeout   = time.Minute
+	pollPace      = 250 * time.Millisecond
 	// Cooling changes are written at once; quota snapshots seen on traffic
 	// at most this often.
 	quotaSaveEvery = time.Minute
+
+	// ManualRefreshAllCooldown is the per-account cooldown enforced by
+	// RefreshAllQuotas to protect per-IP upstream usage limits.
+	ManualRefreshAllCooldown = 30 * time.Second
+	// ManualRefreshOneCooldown is the per-account cooldown enforced by
+	// single-account manual quota refreshes.
+	ManualRefreshOneCooldown = 15 * time.Second
 )
 
 type coolReason uint8
@@ -184,27 +198,61 @@ func (p *Pool) save(k Key) error {
 }
 
 // ObserveQuota takes a snapshot from a response, or from the usage endpoint
-// when poll is set. Snapshots from responses are saved off the request path.
+// when poll is set. Full polls replace m.quota and stamp PolledAt; passive
+// response headers merge into a deep copy of m.quota so poll-only windows,
+// Plan and PolledAt survive live traffic. Snapshots from responses are saved
+// off the request path.
 func (p *Pool) ObserveQuota(k Key, q *upstream.Quota, poll bool) {
 	if q == nil {
 		return
 	}
 	p.mu.Lock()
 	m := p.members[k]
-	if m == nil || (m.quota != nil && q.ObservedAt.Before(m.quota.ObservedAt)) {
+	if m == nil {
 		p.mu.Unlock()
 		return
 	}
 	now := p.now()
-	m.quota = q
-	if q.Plan != "" {
-		m.plan = q.Plan
+	obs := q.ObservedAt
+	if obs.IsZero() {
+		obs = now
+	}
+	if m.quota != nil {
+		if poll {
+			if !m.quota.PolledAt.IsZero() && obs.Before(m.quota.PolledAt) {
+				p.mu.Unlock()
+				return
+			}
+		} else if obs.Before(m.quota.ObservedAt) {
+			p.mu.Unlock()
+			return
+		}
+	}
+	var next *upstream.Quota
+	isClaude := k.Upstream == string(upstream.KindClaude)
+	if poll {
+		next = cloneQuota(q)
+		next.ObservedAt = obs
+		next.PolledAt = now
+		if isClaude {
+			normalizeClaudeQuota(next)
+		} else {
+			sortQuotaWindows(next.Windows)
+		}
+		m.polled = now
+		m.nextPoll = p.nextPollTime(now)
+	} else {
+		next = mergePassiveQuota(m.quota, q, obs, isClaude)
+	}
+	m.quota = next
+	if next.Plan != "" {
+		m.plan = next.Plan
 	}
 	changed := false
 	if m.status == store.StatusActive {
-		if until := q.ExhaustedUntil(now); until.After(m.until) {
+		if until := next.ExhaustedUntil(now); until.After(m.until) {
 			m.until, m.cooledAt, m.coolReason, m.coolKnownReset, changed = until, now, coolQuotaWindow, true, true
-		} else if poll && m.until.After(now) && q.Headroom() &&
+		} else if poll && m.until.After(now) && next.Headroom() &&
 			m.coolReason != coolRetryAfter && (m.cooledAt.IsZero() || now.Sub(m.cooledAt) >= coolSettle) {
 			if m.retryAfter.After(now) {
 				if m.until.After(m.retryAfter) {
@@ -229,60 +277,384 @@ func (p *Pool) ObserveQuota(k Key, q *upstream.Quota, poll bool) {
 	}
 }
 
-// PollQuotas asks the usage endpoint, at most every 10 minutes per account,
+func cloneQuota(q *upstream.Quota) *upstream.Quota {
+	if q == nil {
+		return nil
+	}
+	cp := *q
+	if q.Windows != nil {
+		cp.Windows = slices.Clone(q.Windows)
+	} else {
+		cp.Windows = []upstream.Window{}
+	}
+	if len(q.Notes) > 0 {
+		cp.Notes = maps.Clone(q.Notes)
+	} else {
+		cp.Notes = nil
+	}
+	return &cp
+}
+
+func mergePassiveQuota(prev, incoming *upstream.Quota, obs time.Time, isClaude bool) *upstream.Quota {
+	if prev == nil {
+		next := cloneQuota(incoming)
+		next.ObservedAt = obs
+		next.PolledAt = time.Time{}
+		if isClaude {
+			normalizeClaudeQuota(next)
+		} else {
+			sortQuotaWindows(next.Windows)
+		}
+		return next
+	}
+	next := cloneQuota(prev)
+	if isClaude {
+		normalizeClaudeQuota(next)
+	}
+	next.ObservedAt = obs
+	if incoming.Plan != "" {
+		next.Plan = incoming.Plan
+	}
+	if len(incoming.Notes) > 0 {
+		next.Notes = maps.Clone(incoming.Notes)
+	}
+	byName := make(map[string]int, len(next.Windows))
+	for i, w := range next.Windows {
+		byName[w.Name] = i
+	}
+	for _, w := range incoming.Windows {
+		if isClaude {
+			w.Name = canonicalClaudeWindow(w.Name)
+			if w.Name == "5h" || w.Name == "7d" {
+				w.Shared = true
+			}
+		}
+		if idx, ok := byName[w.Name]; ok {
+			next.Windows[idx] = w
+		} else {
+			byName[w.Name] = len(next.Windows)
+			next.Windows = append(next.Windows, w)
+		}
+	}
+	sortQuotaWindows(next.Windows)
+	return next
+}
+
+func canonicalClaudeWindow(name string) string {
+	name = strings.ToLower(strings.TrimSpace(name))
+	switch name {
+	case "five_hour":
+		return "5h"
+	case "seven_day":
+		return "7d"
+	}
+	if rest, ok := strings.CutPrefix(name, "seven_day_"); ok && rest != "" {
+		name = "7d_" + rest
+	} else if rest, ok := strings.CutPrefix(name, "five_hour_"); ok && rest != "" {
+		name = "5h_" + rest
+	}
+	if name == "7d_oi" {
+		return "7d_fable"
+	}
+	return name
+}
+
+func normalizeClaudeQuota(q *upstream.Quota) {
+	if q == nil || len(q.Windows) == 0 {
+		return
+	}
+	out := make([]upstream.Window, 0, len(q.Windows))
+	byName := make(map[string]int, len(q.Windows))
+	for _, w := range q.Windows {
+		w.Name = canonicalClaudeWindow(w.Name)
+		if w.Name == "5h" || w.Name == "7d" {
+			w.Shared = true
+		}
+		if idx, ok := byName[w.Name]; ok {
+			out[idx] = w
+		} else {
+			byName[w.Name] = len(out)
+			out = append(out, w)
+		}
+	}
+	sortQuotaWindows(out)
+	q.Windows = out
+}
+
+func sortQuotaWindows(ws []upstream.Window) {
+	slices.SortFunc(ws, func(a, b upstream.Window) int {
+		if a.Shared != b.Shared {
+			if a.Shared {
+				return -1
+			}
+			return 1
+		}
+		return cmp.Compare(a.Name, b.Name)
+	})
+}
+
+func jitterDuration(base time.Duration) time.Duration {
+	// ±25% around base (for 5m: 3m45s..6m15s).
+	span := base / 4
+	offset := time.Duration(rand.Int64N(int64(2*span)+1)) - span
+	return base + offset
+}
+
+func (p *Pool) nextPollTime(from time.Time) time.Time {
+	fn := p.jitter
+	if fn == nil {
+		fn = jitterDuration
+	}
+	return from.Add(fn(pollEvery))
+}
+
+func (p *Pool) lockQuota(ctx context.Context) error {
+	select {
+	case p.quotaGate <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (p *Pool) unlockQuota() {
+	<-p.quotaGate
+}
+
+func (p *Pool) sleepPace(ctx context.Context) error {
+	if p.paceDelay <= 0 {
+		return ctx.Err()
+	}
+	timer := time.NewTimer(p.paceDelay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
+// PollQuotas asks the usage endpoint periodically (every 5 minutes with ±25%
+// jitter per account) for healthy OAuth accounts, as well as when an account
+// has no quota yet or a window reset passed (with a 2-minute retry guard), and
 // for cooling accounts (after a settle delay when the reset time is known, or
 // sooner when unknown so FetchQuota can learn the reset time, and never for
-// Retry-After cooldowns) and for healthy ones whose reading is stale.
+// Retry-After cooldowns). Multiple due accounts of the same upstream are paced
+// sequentially to respect per-IP usage rate limits.
 func (p *Pool) PollQuotas(ctx context.Context) {
+	if err := p.lockQuota(ctx); err != nil {
+		return
+	}
+	defer p.unlockQuota()
+
 	now := p.now()
 	var due []Key
 	p.mu.Lock()
 	for _, k := range p.sortedKeys() {
 		m := p.members[k]
-		if _, ok := m.up.(upstream.OAuth); !ok || now.Sub(m.polled) < pollEvery {
+		if _, ok := m.up.(upstream.OAuth); !ok {
 			continue
 		}
-		s := m.state(now)
-		switch {
-		case s == Cooling:
+		switch m.state(now) {
+		case Cooling:
 			if m.coolReason == coolRetryAfter {
 				continue
 			}
 			if m.coolKnownReset && !m.cooledAt.IsZero() && now.Sub(m.cooledAt) < coolSettle {
 				continue
 			}
-		case s == Healthy && m.stale(now):
+			if !m.polled.IsZero() && now.Before(m.effectiveNextPoll()) {
+				continue
+			}
+		case Healthy:
+			if !m.pollDue(now) {
+				continue
+			}
 		default:
 			continue
 		}
-		m.polled = now
 		due = append(due, k)
 	}
 	p.mu.Unlock()
-	for _, k := range due {
-		if err := p.RefreshQuota(ctx, k); err != nil {
+
+	for i, k := range due {
+		if ctx.Err() != nil {
+			return
+		}
+		if i > 0 && due[i-1].Upstream == k.Upstream {
+			if err := p.sleepPace(ctx); err != nil {
+				return
+			}
+		}
+		if err := p.refreshQuotaLocked(ctx, k, false); err != nil {
 			p.log.Warn("quota poll failed", "upstream", k.Upstream, "account", k.Account, "err", err)
 		}
 	}
 }
 
+// RefreshQuota unconditionally refreshes k's quota, serialized with other
+// quota polls/refreshes. Allows disabled accounts (e.g. after re-login) while
+// rejecting auth_error accounts.
 func (p *Pool) RefreshQuota(ctx context.Context, k Key) error {
-	ctx, cancel := context.WithTimeout(ctx, pollTimeout)
-	defer cancel()
+	if err := p.lockQuota(ctx); err != nil {
+		return err
+	}
+	defer p.unlockQuota()
+	return p.refreshQuotaLocked(ctx, k, true)
+}
+
+// RefreshQuotaWithCooldown refreshes k's quota unless it was polled within
+// cooldown. Explicit single-account refreshes are allowed for disabled accounts
+// (to inspect whether quota reset before re-enabling) and reject auth_error
+// accounts with ErrAccountAuthError. When skipped due to cooldown, refreshed is
+// false and wait is the remaining cooldown duration.
+func (p *Pool) RefreshQuotaWithCooldown(ctx context.Context, k Key, cooldown time.Duration) (refreshed bool, wait time.Duration, err error) {
+	if err := p.lockQuota(ctx); err != nil {
+		return false, 0, err
+	}
+	defer p.unlockQuota()
+
+	now := p.now()
 	p.mu.Lock()
 	m := p.members[k]
+	if m == nil {
+		p.mu.Unlock()
+		return false, 0, errUnknown(k)
+	}
+	_, isOAuth := m.up.(upstream.OAuth)
+	status := m.status
+	polled := m.polled
+	p.mu.Unlock()
+
+	if !isOAuth {
+		return false, 0, fmt.Errorf("%s has no usage endpoint", k.Upstream)
+	}
+	if !statusUsable(status, true) {
+		return false, 0, statusError(k, status)
+	}
+	if cooldown > 0 && !polled.IsZero() {
+		elapsed := max(0, now.Sub(polled))
+		if elapsed < cooldown {
+			return false, cooldown - elapsed, nil
+		}
+	}
+	if err := p.refreshQuotaLocked(ctx, k, true); err != nil {
+		return false, 0, err
+	}
+	return true, 0, nil
+}
+
+// RefreshAllResult summarizes a serialized batch quota refresh.
+type RefreshAllResult struct {
+	Refreshed   []string
+	Skipped     []string
+	Errors      map[string]string
+	RetryAfterS int
+}
+
+// RefreshAllQuotas sequentially refreshes all enabled OAuth accounts, skipping
+// any account polled within cooldown and pacing accounts of the same upstream.
+func (p *Pool) RefreshAllQuotas(ctx context.Context, cooldown time.Duration) (RefreshAllResult, error) {
+	res := RefreshAllResult{
+		Refreshed: []string{},
+		Skipped:   []string{},
+	}
+	if err := p.lockQuota(ctx); err != nil {
+		return res, err
+	}
+	defer p.unlockQuota()
+
+	p.mu.Lock()
+	var keys []Key
+	for _, k := range p.sortedKeys() {
+		m := p.members[k]
+		if _, ok := m.up.(upstream.OAuth); !ok || m.status != store.StatusActive {
+			continue
+		}
+		keys = append(keys, k)
+	}
+	p.mu.Unlock()
+
+	var maxWait time.Duration
+	var lastFetchedUpstream string
+	for _, k := range keys {
+		if err := ctx.Err(); err != nil {
+			return res, err
+		}
+		now := p.now()
+		p.mu.Lock()
+		m := p.members[k]
+		if m == nil || m.status != store.StatusActive {
+			p.mu.Unlock()
+			continue
+		}
+		alias := m.alias
+		polled := m.polled
+		p.mu.Unlock()
+
+		if cooldown > 0 && !polled.IsZero() {
+			elapsed := max(0, now.Sub(polled))
+			if elapsed < cooldown {
+				res.Skipped = append(res.Skipped, alias)
+				if rem := cooldown - elapsed; rem > maxWait {
+					maxWait = rem
+				}
+				continue
+			}
+		}
+		if lastFetchedUpstream == k.Upstream {
+			if err := p.sleepPace(ctx); err != nil {
+				return res, err
+			}
+		}
+		lastFetchedUpstream = k.Upstream
+		if err := p.refreshQuotaLocked(ctx, k, false); err != nil {
+			if res.Errors == nil {
+				res.Errors = map[string]string{}
+			}
+			res.Errors[alias] = err.Error()
+			continue
+		}
+		res.Refreshed = append(res.Refreshed, alias)
+	}
+	if maxWait > 0 {
+		res.RetryAfterS = int((maxWait + time.Second - 1) / time.Second)
+	}
+	return res, nil
+}
+
+// refreshQuotaLocked stamps m.polled and m.nextPoll before calling FetchQuota
+// so errors and 429s never trigger immediate retries and preserve last-good
+// m.quota. Caller must hold p.quotaGate.
+func (p *Pool) refreshQuotaLocked(ctx context.Context, k Key, allowDisabled bool) error {
+	ctx, cancel := context.WithTimeout(ctx, pollTimeout)
+	defer cancel()
+	now := p.now()
+	p.mu.Lock()
+	m := p.members[k]
+	var status string
+	var isOAuth bool
 	if m != nil {
-		m.polled = p.now()
+		status = m.status
+		_, isOAuth = m.up.(upstream.OAuth)
+		if isOAuth && statusUsable(status, allowDisabled) {
+			m.polled = now
+			m.nextPoll = p.nextPollTime(now)
+		}
 	}
 	p.mu.Unlock()
 	if m == nil {
 		return errUnknown(k)
 	}
-	kind, ok := m.up.(upstream.OAuth)
-	if !ok {
+	if !isOAuth {
 		return fmt.Errorf("%s has no usage endpoint", k.Upstream)
 	}
-	acct, err := p.Account(ctx, k)
+	if !statusUsable(status, allowDisabled) {
+		return statusError(k, status)
+	}
+	kind := m.up.(upstream.OAuth)
+	acct, err := p.credentials(ctx, k, "", allowDisabled)
 	if err != nil {
 		return err
 	}

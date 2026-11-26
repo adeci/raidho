@@ -116,7 +116,7 @@ func TestQuotaHeadersWindows(t *testing.T) {
 			reset7d,
 		},
 		{
-			// 7d_oi limits one model family: shown, never cooling the account.
+			// 7d_oi limits one model family (canonicalized to 7d_fable): shown, never cooling the account.
 			"model-family window",
 			headers(
 				"anthropic-ratelimit-unified-7d-utilization", "0.3",
@@ -127,7 +127,23 @@ func TestQuotaHeadersWindows(t *testing.T) {
 			),
 			[]upstream.Window{
 				{Name: "7d", Used: 0.3, ResetsAt: reset7d, Shared: true},
-				{Name: "7d_oi", Used: 1, ResetsAt: resetOI, Status: "rejected"},
+				{Name: "7d_fable", Used: 1, ResetsAt: resetOI, Status: "rejected"},
+			},
+			time.Time{},
+		},
+		{
+			"long-form header window names canonicalize",
+			headers(
+				"anthropic-ratelimit-unified-five_hour-utilization", "0.2",
+				"anthropic-ratelimit-unified-seven_day-utilization", "0.4",
+				"anthropic-ratelimit-unified-five_hour_opus-utilization", "0.1",
+				"anthropic-ratelimit-unified-seven_day_sonnet-utilization", "0.5",
+			),
+			[]upstream.Window{
+				{Name: "5h", Used: 0.2, Shared: true},
+				{Name: "7d", Used: 0.4, Shared: true},
+				{Name: "5h_opus", Used: 0.1},
+				{Name: "7d_sonnet", Used: 0.5},
 			},
 			time.Time{},
 		},
@@ -225,8 +241,8 @@ func TestFetchQuota(t *testing.T) {
 	want := &upstream.Quota{ObservedAt: t0, Windows: []upstream.Window{
 		{Name: "5h", Used: 0.15, ResetsAt: at("2026-11-22T13:59:59Z"), Shared: true},
 		{Name: "7d", Used: 0.06, ResetsAt: at("2026-11-25T03:59:59Z"), Shared: true},
-		{Name: "seven_day_fable", Used: 1, ResetsAt: at("2026-11-24T17:00:00Z")},
-		{Name: "seven_day_opus", Used: 0.4, ResetsAt: at("2026-11-25T03:59:59Z")},
+		{Name: "7d_fable", Used: 1, ResetsAt: at("2026-11-24T17:00:00Z")},
+		{Name: "7d_opus", Used: 0.4, ResetsAt: at("2026-11-25T03:59:59Z")},
 	}}
 	if !reflect.DeepEqual(q, want) {
 		t.Errorf("quota\n got %+v\nwant %+v", q, want)
@@ -252,6 +268,43 @@ func TestParseUsageEmptyResetAndLimitsFallback(t *testing.T) {
 	want := []upstream.Window{
 		{Name: "5h", Used: 0.25, Shared: true},
 		{Name: "7d", Used: 0.4, ResetsAt: at("2026-11-25T03:59:59Z"), Shared: true},
+	}
+	if !reflect.DeepEqual(q.Windows, want) {
+		t.Errorf("windows\n got %+v\nwant %+v", q.Windows, want)
+	}
+}
+
+func TestParseUsageDynamicScopedLimitsAndCanonicalization(t *testing.T) {
+	body := `{
+		"five_hour": {"utilization": 12.0, "resets_at": "2026-11-26T06:00:00Z"},
+		"seven_day": {"utilization": 20.0, "resets_at": "2026-12-02T06:00:00Z"},
+		"five_hour_sonnet": {"utilization": 5.0, "resets_at": "2026-11-26T06:00:00Z"},
+		"seven_day_haiku": {"utilization": 8.0, "resets_at": "2026-12-02T06:00:00Z"},
+		"limits": [
+			{"kind": "session", "percent": 12, "is_active": true, "scope": null},
+			{"kind": "weekly_all", "percent": 20, "is_active": true, "scope": null},
+			{"kind": "weekly_scoped", "percent": 65, "resets_at": "2026-12-01T12:00:00Z", "is_active": false, "scope": {"model": {"id": null, "display_name": "Fable"}}},
+			{"kind": "session_scoped", "percent": 30, "resets_at": "2026-11-26T05:00:00Z", "is_active": false, "scope": {"model": {"display_name": "Fable"}}},
+			{"kind": "custom_tier", "group": "session", "percent": 10, "scope": {"model": {"display_name": "Opus 5"}}},
+			{"kind": "monthly_scoped", "percent": 45, "scope": {"model": {"display_name": "Fable Pro"}}},
+			{"kind": "weekly_scoped", "percent": 99, "scope": {}},
+			{"kind": "weekly_scoped", "percent": 99, "scope": {"model": {"display_name": "   "}}}
+		]
+	}`
+	q, err := parseUsage([]byte(body), t0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	at := func(s string) time.Time { tm, _ := time.Parse(time.RFC3339, s); return tm }
+	want := []upstream.Window{
+		{Name: "5h", Used: 0.12, ResetsAt: at("2026-11-26T06:00:00Z"), Shared: true},
+		{Name: "7d", Used: 0.2, ResetsAt: at("2026-12-02T06:00:00Z"), Shared: true},
+		{Name: "5h_fable", Used: 0.3, ResetsAt: at("2026-11-26T05:00:00Z")},
+		{Name: "5h_opus_5", Used: 0.1},
+		{Name: "5h_sonnet", Used: 0.05, ResetsAt: at("2026-11-26T06:00:00Z")},
+		{Name: "7d_fable", Used: 0.65, ResetsAt: at("2026-12-01T12:00:00Z")},
+		{Name: "7d_haiku", Used: 0.08, ResetsAt: at("2026-12-02T06:00:00Z")},
+		{Name: "monthly_scoped_fable_pro", Used: 0.45},
 	}
 	if !reflect.DeepEqual(q.Windows, want) {
 		t.Errorf("windows\n got %+v\nwant %+v", q.Windows, want)

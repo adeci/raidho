@@ -1,7 +1,6 @@
 package claude
 
 import (
-	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -100,8 +99,11 @@ func (*Claude) Quota(h http.Header, now time.Time) *upstream.Quota {
 	if !hasUnified(h) {
 		return nil
 	}
+	ws := windows(h)
 	q := &upstream.Quota{Windows: []upstream.Window{}, ObservedAt: now, Notes: map[string]string{}}
-	for name, w := range windows(h) {
+	seen := map[string]int{}
+	for _, rawName := range slices.Sorted(maps.Keys(ws)) {
+		w := ws[rawName]
 		if w.disabled {
 			continue
 		}
@@ -112,7 +114,14 @@ func (*Claude) Quota(h http.Header, now time.Time) *upstream.Quota {
 		if !ok {
 			continue
 		}
-		q.Windows = append(q.Windows, upstream.Window{Name: name, Used: used, ResetsAt: w.reset, Shared: sharedWindow(name), Status: w.status})
+		name := canonicalWindowName(rawName)
+		win := upstream.Window{Name: name, Used: used, ResetsAt: w.reset, Shared: sharedWindow(name), Status: w.status}
+		if idx, exists := seen[name]; exists {
+			q.Windows[idx] = win
+		} else {
+			seen[name] = len(q.Windows)
+			q.Windows = append(q.Windows, win)
+		}
 	}
 	sortWindows(q.Windows)
 	for _, n := range quotaNotes {
@@ -135,10 +144,50 @@ func sortWindows(ws []upstream.Window) {
 	})
 }
 
-// windowNames maps the window names of representative-claim and the usage
-// endpoint to the header names, so a window reads the same whichever source
-// reported it.
+// windowNames maps the shared window names of representative-claim and the
+// usage endpoint to the header names, so a window reads the same whichever
+// source reported it.
 var windowNames = map[string]string{"five_hour": "5h", "seven_day": "7d"}
+
+// canonicalWindowName normalizes Claude window names across both passive
+// response headers and /api/oauth/usage so header merges update poll windows
+// in place instead of creating duplicates.
+func canonicalWindowName(name string) string {
+	name = strings.ToLower(strings.TrimSpace(name))
+	if mapped, ok := windowNames[name]; ok {
+		return mapped
+	}
+	if rest, ok := strings.CutPrefix(name, "seven_day_"); ok && rest != "" {
+		name = "7d_" + rest
+	} else if rest, ok := strings.CutPrefix(name, "five_hour_"); ok && rest != "" {
+		name = "5h_" + rest
+	}
+	if name == "7d_oi" {
+		return "7d_fable"
+	}
+	return name
+}
+
+func slug(s string) string {
+	var b strings.Builder
+	sep := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') {
+			if sep && b.Len() > 0 {
+				b.WriteByte('_')
+			}
+			b.WriteByte(c)
+			sep = false
+		} else {
+			sep = true
+		}
+	}
+	return b.String()
+}
 
 func (c *Claude) FetchQuota(ctx context.Context, acct *upstream.Account) (*upstream.Quota, error) {
 	body, err := c.get(ctx, c.apiURL+"/api/oauth/usage", acct.AccessToken, http.Header{
@@ -190,7 +239,7 @@ func parseUsage(body []byte, now time.Time) (*upstream.Quota, error) {
 			ResetsAt    *string  `json:"resets_at"`
 		}
 		if json.Unmarshal(top[key], &w) == nil && w.Utilization != nil {
-			add(cmp.Or(windowNames[key], key), *w.Utilization, parseResetTime(w.ResetsAt))
+			add(canonicalWindowName(key), *w.Utilization, parseResetTime(w.ResetsAt))
 		}
 	}
 	var listed struct {
@@ -200,7 +249,7 @@ func parseUsage(body []byte, now time.Time) (*upstream.Quota, error) {
 			Percent  *float64 `json:"percent"`
 			ResetsAt *string  `json:"resets_at"`
 			Scope    *struct {
-				Model struct {
+				Model *struct {
 					DisplayName string `json:"display_name"`
 				} `json:"model"`
 			} `json:"scope"`
@@ -212,17 +261,35 @@ func parseUsage(body []byte, now time.Time) (*upstream.Quota, error) {
 				continue
 			}
 			reset := parseResetTime(l.ResetsAt)
+			kind := strings.ToLower(strings.TrimSpace(l.Kind))
+			group := strings.ToLower(strings.TrimSpace(l.Group))
 			if l.Scope == nil {
 				switch {
-				case l.Kind == "session" || l.Group == "session":
+				case kind == "session" || group == "session":
 					add("5h", *l.Percent, reset)
-				case l.Kind == "weekly_all" || l.Group == "weekly":
+				case kind == "weekly_all" || group == "weekly":
 					add("7d", *l.Percent, reset)
 				}
 				continue
 			}
-			if l.Group == "weekly" && l.Scope.Model.DisplayName != "" {
-				add("seven_day_"+strings.ToLower(l.Scope.Model.DisplayName), *l.Percent, reset)
+			modelSlug := ""
+			if l.Scope.Model != nil {
+				modelSlug = slug(l.Scope.Model.DisplayName)
+			}
+			if modelSlug == "" {
+				continue
+			}
+			switch {
+			case kind == "weekly_scoped" || group == "weekly":
+				add(canonicalWindowName("7d_"+modelSlug), *l.Percent, reset)
+			case kind == "session_scoped" || group == "session":
+				add(canonicalWindowName("5h_"+modelSlug), *l.Percent, reset)
+			default:
+				if kindSlug := slug(kind); kindSlug != "" {
+					add(kindSlug+"_"+modelSlug, *l.Percent, reset)
+				} else {
+					add(modelSlug, *l.Percent, reset)
+				}
 			}
 		}
 	}

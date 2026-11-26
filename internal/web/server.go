@@ -130,6 +130,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/admin/keys/{name}/allow", s.admin(s.allowKey))
 	mux.HandleFunc("POST /api/admin/logins", s.admin(s.startLogin))
 	mux.HandleFunc("POST /api/admin/logins/{id}", s.admin(s.finishLogin))
+	mux.HandleFunc("POST /api/admin/accounts/refresh-quota", s.admin(s.refreshAllQuotas))
 	mux.HandleFunc("POST /api/admin/accounts/{id}/relogin", s.admin(s.relogin))
 	mux.HandleFunc("POST /api/admin/accounts/{id}/alias", s.admin(s.setAlias))
 	mux.HandleFunc("POST /api/admin/accounts/{id}/enable", s.admin(s.enable))

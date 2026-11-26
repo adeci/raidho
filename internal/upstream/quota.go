@@ -10,11 +10,12 @@ type Quota struct {
 	Plan       string    `json:"plan,omitempty"`
 	Windows    []Window  `json:"windows"`
 	ObservedAt time.Time `json:"observed_at"`
+	PolledAt   time.Time `json:"polled_at,omitzero"`
 	// Notes are other quota facts the upstream states, shown verbatim.
 	Notes map[string]string `json:"notes,omitempty"`
 }
 
-// Window is named as the upstream names it, e.g. "5h", "7d_oi" or "primary".
+// Window is named canonically per upstream, e.g. "5h", "7d", "7d_fable" or "primary".
 type Window struct {
 	Name string `json:"name"`
 	// Used is the fraction consumed; 1 or more is exhausted.

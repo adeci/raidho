@@ -2,11 +2,15 @@ package pool
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"log/slog"
 	"path/filepath"
+	"reflect"
+	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -282,11 +286,11 @@ func TestQuotaObservations(t *testing.T) {
 	}
 }
 
-// A healthy account is asked for its quota again when a window reset since
-// the reading, and when it served requests for ten minutes without a
-// response replacing the reading.
+// A healthy account is polled periodically (every 5m ± 25%), when a window
+// resets since ObservedAt (with a 2m retry guard), and when quota is absent.
 func TestPollsStaleQuota(t *testing.T) {
 	e := newEnv(t, 1)
+	e.pool.jitter = func(d time.Duration) time.Duration { return d } // deterministic 5m
 	a1 := e.keys[0]
 	ctx := context.Background()
 	polls := 0
@@ -305,26 +309,22 @@ func TestPollsStaleQuota(t *testing.T) {
 			t.Errorf("%s: %d polls, want %d", why, polls, want)
 		}
 	}
-	use := func() {
-		t.Helper()
-		p, err := e.pool.Select(fake, "", 1, nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		e.pool.Release(p.Key)
-	}
+	// Initial full poll with a window resetting in 3m.
 	e.pool.ObserveQuota(a1, &upstream.Quota{ObservedAt: t0, Windows: []upstream.Window{
-		{Name: "7d", Used: 0.98, ResetsAt: t0.Add(time.Hour), Shared: true},
+		{Name: "7d", Used: 0.98, ResetsAt: t0.Add(3 * time.Minute), Shared: true},
 	}}, true)
-	step(0, 0, "a current reading")
-	step(2*time.Hour, 1, "the window reset")
-	step(time.Hour, 1, "idle with a current reading")
-	use()
-	step(0, 2, "used since an old reading")
-	step(time.Minute, 2, "a reading a minute old")
-	use()
-	step(10*time.Minute, 3, "used since a reading ten minutes old")
-	step(10*time.Minute, 3, "idle again")
+	step(0, 0, "freshly polled")
+	step(2*time.Minute, 0, "before periodic deadline and before reset")
+	step(time.Minute, 1, "window reset passed with >=2m since poll")
+	step(4*time.Minute, 1, "within 5m periodic interval")
+	step(time.Minute, 2, "periodic 5m poll even while idle")
+	// Passive headers do NOT suppress the next periodic 5m poll.
+	e.clock.Add(3 * time.Minute)
+	e.pool.ObserveQuota(a1, &upstream.Quota{ObservedAt: e.clock.Now(), Windows: []upstream.Window{
+		{Name: "7d", Used: 0.08, ResetsAt: e.clock.Now().Add(7 * 24 * time.Hour), Shared: true},
+	}}, false)
+	step(time.Minute, 2, "4m since last full poll")
+	step(time.Minute, 3, "5m since last full poll despite passive header")
 }
 
 func TestAvoidAfterCapacityError(t *testing.T) {
@@ -831,5 +831,456 @@ func TestSetStatusRollbackAndReloginSerialization(t *testing.T) {
 	v := e.pool.Views()[0]
 	if v.State != Healthy || v.Plan != "pro" || v.Label != "user@example.com" {
 		t.Fatalf("after Relogin + reload: %+v", v)
+	}
+}
+
+func TestPassiveQuotaMergeNonDestructive(t *testing.T) {
+	e := newEnv(t, 2)
+	a1, a2 := e.keys[0], e.keys[1]
+	reset5h := t0.Add(3 * time.Hour)
+	reset7d := t0.Add(4 * 24 * time.Hour)
+	resetFable := t0.Add(6 * 24 * time.Hour)
+
+	// Full poll populates Plan, PolledAt, 5h, 7d and poll-only 7d_fable.
+	e.pool.ObserveQuota(a1, &upstream.Quota{
+		Plan: "max",
+		Windows: []upstream.Window{
+			{Name: "7d_fable", Used: 0.5, ResetsAt: resetFable},
+			{Name: "7d", Used: 0.04, ResetsAt: reset7d, Shared: true},
+			{Name: "5h", Used: 0.15, ResetsAt: reset5h, Shared: true},
+		},
+	}, true)
+	before := e.pool.Views()[0].Quota
+	if before == nil || !before.ObservedAt.Equal(t0) || !before.PolledAt.Equal(t0) {
+		t.Fatalf("after full poll: %+v", before)
+	}
+
+	// Passive response header arrives 1m later with only 7d + new overage window,
+	// empty Plan, and response Notes. It must preserve 5h, 7d_fable, Plan, and PolledAt.
+	e.clock.Add(time.Minute)
+	e.pool.ObserveQuota(a1, &upstream.Quota{
+		ObservedAt: e.clock.Now(),
+		Windows: []upstream.Window{
+			{Name: "overage", Used: 0.05, Status: "allowed"},
+			{Name: "7d", Used: 0.12, ResetsAt: reset7d, Shared: true, Status: "allowed"},
+		},
+		Notes: map[string]string{"status": "allowed", "representative_claim": "seven_day"},
+	}, false)
+	e.pool.Wait()
+
+	after := e.pool.Views()[0].Quota
+	wantWindows := []upstream.Window{
+		{Name: "5h", Used: 0.15, ResetsAt: reset5h, Shared: true},
+		{Name: "7d", Used: 0.12, ResetsAt: reset7d, Shared: true, Status: "allowed"},
+		{Name: "7d_fable", Used: 0.5, ResetsAt: resetFable},
+		{Name: "overage", Used: 0.05, Status: "allowed"},
+	}
+	if !reflect.DeepEqual(after.Windows, wantWindows) {
+		t.Errorf("merged windows\n got %+v\nwant %+v", after.Windows, wantWindows)
+	}
+	if after.Plan != "max" {
+		t.Errorf("Plan = %q, want max", after.Plan)
+	}
+	if !after.PolledAt.Equal(t0) {
+		t.Errorf("PolledAt = %v, want preserved %v", after.PolledAt, t0)
+	}
+	if !after.ObservedAt.Equal(t0.Add(time.Minute)) {
+		t.Errorf("ObservedAt = %v, want %v", after.ObservedAt, t0.Add(time.Minute))
+	}
+	if after.Notes["status"] != "allowed" || after.Notes["representative_claim"] != "seven_day" {
+		t.Errorf("Notes = %+v", after.Notes)
+	}
+	// Earlier snapshot pointer must not have been mutated in place.
+	if len(before.Windows) != 3 || before.Windows[1].Used != 0.04 {
+		t.Errorf("prior snapshot was mutated in place: %+v", before)
+	}
+
+	// Passive header on nil quota stores zero PolledAt.
+	e.pool.ObserveQuota(a2, &upstream.Quota{
+		ObservedAt: e.clock.Now(),
+		PolledAt:   e.clock.Now(), // must be ignored on passive header
+		Windows:    []upstream.Window{{Name: "7d", Used: 0.2, Shared: true}},
+	}, false)
+	e.pool.Wait()
+	v2 := e.pool.Views()[1].Quota
+	if v2 == nil || !v2.PolledAt.IsZero() || len(v2.Windows) != 1 || v2.Windows[0].Name != "7d" {
+		t.Fatalf("passive on nil quota = %+v", v2)
+	}
+}
+
+func TestPeriodicPollingJitterBootAnd429Preservation(t *testing.T) {
+	ctx := context.Background()
+
+	// Verify jitter bounds [3m45s, 6m15s] and non-degeneracy.
+	minD, maxD := pollEvery-pollEvery/4, pollEvery+pollEvery/4
+	seen := map[time.Duration]bool{}
+	for range 200 {
+		d := jitterDuration(pollEvery)
+		if d < minD || d > maxD {
+			t.Fatalf("jitterDuration(%v) = %v, outside [%v, %v]", pollEvery, d, minD, maxD)
+		}
+		seen[d] = true
+	}
+	if len(seen) < 10 {
+		t.Errorf("jitterDuration produced too few distinct values: %d", len(seen))
+	}
+
+	t.Run("nil quota polls immediately and respects 2m retry guard on 429", func(t *testing.T) {
+		e := newEnv(t, 1)
+		polls := 0
+		e.kind.OnFetchQuota = func(*upstream.Account) (*upstream.Quota, error) {
+			polls++
+			return nil, upstream.StatusError(429, "rate_limit_error")
+		}
+		e.pool.PollQuotas(ctx)
+		if polls != 1 {
+			t.Fatalf("boot poll for nil quota: %d polls, want 1", polls)
+		}
+		e.clock.Add(time.Minute)
+		e.pool.PollQuotas(ctx)
+		if polls != 1 {
+			t.Fatalf("retried nil quota within 2m guard: %d polls", polls)
+		}
+		e.clock.Add(time.Minute)
+		e.pool.PollQuotas(ctx)
+		if polls != 2 {
+			t.Fatalf("did not retry nil quota after 2m guard: %d polls", polls)
+		}
+	})
+
+	t.Run("window reset passed respects 2m retry guard and 429 preserves last-good quota", func(t *testing.T) {
+		e := newEnv(t, 1)
+		e.pool.jitter = func(d time.Duration) time.Duration { return d }
+		a1 := e.keys[0]
+		e.pool.ObserveQuota(a1, &upstream.Quota{
+			ObservedAt: t0,
+			Plan:       "max",
+			Windows: []upstream.Window{
+				{Name: "5h", Used: 0.4, ResetsAt: t0.Add(30 * time.Second), Shared: true},
+				{Name: "7d_fable", Used: 0.7, ResetsAt: t0.Add(5 * 24 * time.Hour)},
+			},
+		}, true)
+		polls := 0
+		e.kind.OnFetchQuota = func(*upstream.Account) (*upstream.Quota, error) {
+			polls++
+			return nil, upstream.StatusError(429, "rate_limit_error")
+		}
+		// Reset passed at +30s, but at +1m we are still under the 2m retry guard.
+		e.clock.Add(time.Minute)
+		e.pool.PollQuotas(ctx)
+		if polls != 0 {
+			t.Fatalf("polled at +1m inside 2m retry guard: %d polls", polls)
+		}
+		// At +2m the retry guard clears and poll runs (returning 429).
+		e.clock.Add(time.Minute)
+		e.pool.PollQuotas(ctx)
+		if polls != 1 {
+			t.Fatalf("did not poll at +2m after reset: %d polls", polls)
+		}
+		// Last-good quota must be completely preserved on 429.
+		q := e.pool.Views()[0].Quota
+		if q == nil || len(q.Windows) != 2 || q.Windows[0].Used != 0.4 || q.Windows[1].Name != "7d_fable" {
+			t.Fatalf("429 clobbered last-good quota: %+v", q)
+		}
+		// Must not retry immediately at +1m after the 429.
+		e.clock.Add(time.Minute)
+		e.pool.PollQuotas(ctx)
+		if polls != 1 {
+			t.Fatalf("retried 429 after 1m: %d polls", polls)
+		}
+	})
+
+	t.Run("persisted PolledAt restored on reload skips fresh and refreshes legacy", func(t *testing.T) {
+		e := newEnv(t, 2)
+		a1, a2 := e.keys[0], e.keys[1]
+		// a1 gets a full poll at t0 (persists polled_at).
+		e.pool.ObserveQuota(a1, &upstream.Quota{
+			ObservedAt: t0,
+			Windows:    []upstream.Window{{Name: "7d", Used: 0.2, ResetsAt: t0.Add(24 * time.Hour), Shared: true}},
+		}, true)
+		// a2 simulates a legacy DB row with quota JSON lacking polled_at.
+		legacyJSON, _ := json.Marshal(&upstream.Quota{
+			ObservedAt: t0,
+			Windows:    []upstream.Window{{Name: "7d", Used: 0.04, ResetsAt: t0.Add(24 * time.Hour), Shared: true}},
+		})
+		if err := e.store.SaveAccountState(ctx, a2.Account, store.AccountState{Status: store.StatusActive, Quota: legacyJSON}); err != nil {
+			t.Fatal(err)
+		}
+
+		// Reload 1 minute later: a1 has fresh PolledAt (skip boot poll), a2 has zero PolledAt (poll immediately).
+		e.clock.Add(time.Minute)
+		e.reload(t)
+		var polled []int64
+		e.kind.OnFetchQuota = func(acct *upstream.Account) (*upstream.Quota, error) {
+			polled = append(polled, acct.ID)
+			return &upstream.Quota{ObservedAt: e.clock.Now(), Windows: []upstream.Window{{Name: "7d", Used: 0.1, ResetsAt: e.clock.Now().Add(24 * time.Hour), Shared: true}}}, nil
+		}
+		e.pool.PollQuotas(ctx)
+		if !slices.Equal(polled, []int64{a2.Account}) {
+			t.Fatalf("boot poll after reload = %v, want only legacy account [%d]", polled, a2.Account)
+		}
+		// Advance past max jitter (6m15s from t0 -> +6m from t0+1m = t0+7m): a1 is now due!
+		e.clock.Add(6 * time.Minute)
+		e.pool.PollQuotas(ctx)
+		if !slices.Contains(polled, a1.Account) {
+			t.Fatalf("a1 not polled after max jitter interval: polled=%v", polled)
+		}
+	})
+}
+
+func TestPollQuotasPacingAndCancellation(t *testing.T) {
+	e := newEnv(t, 2)
+	e.pool.paceDelay = 40 * time.Millisecond
+	var times []time.Time
+	e.kind.OnFetchQuota = func(*upstream.Account) (*upstream.Quota, error) {
+		times = append(times, time.Now())
+		return &upstream.Quota{ObservedAt: e.clock.Now(), Windows: []upstream.Window{{Name: "5h", Used: 0.1, Shared: true}}}, nil
+	}
+	e.pool.PollQuotas(context.Background())
+	if len(times) != 2 {
+		t.Fatalf("polled %d accounts, want 2", len(times))
+	}
+	if gap := times[1].Sub(times[0]); gap < 30*time.Millisecond {
+		t.Errorf("same-upstream pacing gap = %v, want >= 30ms", gap)
+	}
+
+	// Context canceled during pacing stops before second account.
+	e2 := newEnv(t, 2)
+	e2.pool.paceDelay = time.Second
+	ctx, cancel := context.WithCancel(context.Background())
+	var count int
+	e2.kind.OnFetchQuota = func(*upstream.Account) (*upstream.Quota, error) {
+		count++
+		cancel()
+		return &upstream.Quota{ObservedAt: e2.clock.Now(), Windows: []upstream.Window{{Name: "5h", Used: 0.1, Shared: true}}}, nil
+	}
+	e2.pool.PollQuotas(ctx)
+	if count != 1 {
+		t.Errorf("canceled during pacing polled %d accounts, want 1", count)
+	}
+}
+
+func TestRefreshAllQuotasCooldownAndSerialization(t *testing.T) {
+	ctx := context.Background()
+	e := newEnv(t, 4)
+	e.pool.paceDelay = 0
+	a1, a2, a3, a4 := e.keys[0], e.keys[1], e.keys[2], e.keys[3]
+	if err := e.pool.Disable(a3); err != nil {
+		t.Fatal(err)
+	}
+	e.pool.MarkAuthError(a4)
+	staticUp := &upstreamtest.Kind{KindName: "local", Serves: []upstream.Format{upstream.Chat}}
+	e.pool.PutStatic(upstreamtest.Static(staticUp))
+
+	var calls atomic.Int32
+	e.kind.OnFetchQuota = func(acct *upstream.Account) (*upstream.Quota, error) {
+		calls.Add(1)
+		return &upstream.Quota{
+			ObservedAt: e.clock.Now(),
+			Windows:    []upstream.Window{{Name: "5h", Used: 0.25, Shared: true}},
+		}, nil
+	}
+
+	// First refresh hits only the two enabled active OAuth accounts (a1, a2).
+	res, err := e.pool.RefreshAllQuotas(ctx, ManualRefreshAllCooldown)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(res.Refreshed, []string{"a1", "a2"}) || len(res.Skipped) != 0 || res.Errors != nil || res.RetryAfterS != 0 {
+		t.Fatalf("first RefreshAllQuotas = %+v", res)
+	}
+	if calls.Load() != 2 {
+		t.Fatalf("upstream calls = %d, want 2", calls.Load())
+	}
+
+	// Within 30s cooldown (after 10s), both are skipped with retry_after_s = 20 and 0 upstream calls.
+	e.clock.Add(10 * time.Second)
+	res, err = e.pool.RefreshAllQuotas(ctx, ManualRefreshAllCooldown)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Refreshed) != 0 || !slices.Equal(res.Skipped, []string{"a1", "a2"}) || res.RetryAfterS != 20 {
+		t.Fatalf("cooldown RefreshAllQuotas = %+v", res)
+	}
+	if calls.Load() != 2 {
+		t.Fatalf("upstream calls during cooldown = %d, want 2", calls.Load())
+	}
+
+	// Concurrent calls serialize so the second sees the first's fresh poll and makes 0 duplicate calls.
+	e.clock.Add(25 * time.Second) // past 30s cooldown
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var firstOnce sync.Once
+	e.kind.OnFetchQuota = func(acct *upstream.Account) (*upstream.Quota, error) {
+		calls.Add(1)
+		if acct.ID == a1.Account {
+			firstOnce.Do(func() {
+				close(started)
+				<-release
+			})
+		}
+		return &upstream.Quota{ObservedAt: e.clock.Now(), Windows: []upstream.Window{{Name: "5h", Used: 0.3, Shared: true}}}, nil
+	}
+	var wg sync.WaitGroup
+	var r1, r2 RefreshAllResult
+	wg.Go(func() { r1, _ = e.pool.RefreshAllQuotas(ctx, ManualRefreshAllCooldown) })
+	<-started
+	wg.Go(func() { r2, _ = e.pool.RefreshAllQuotas(ctx, ManualRefreshAllCooldown) })
+	time.Sleep(20 * time.Millisecond)
+	close(release)
+	wg.Wait()
+	if calls.Load() != 4 {
+		t.Fatalf("concurrent calls made %d upstream fetches, want 4 (2 + 2, zero duplicates)", calls.Load())
+	}
+	if !slices.Equal(r1.Refreshed, []string{"a1", "a2"}) || !slices.Equal(r2.Skipped, []string{"a1", "a2"}) || r2.RetryAfterS != 30 {
+		t.Fatalf("serialized results r1=%+v r2=%+v", r1, r2)
+	}
+
+	// Error on one account records Errors[alias], refreshes the other, preserves last-good quota, and stamps cooldown.
+	e.clock.Add(30 * time.Second)
+	e.kind.OnFetchQuota = func(acct *upstream.Account) (*upstream.Quota, error) {
+		if acct.ID == a1.Account {
+			return nil, upstream.StatusError(429, "rate_limit_error")
+		}
+		return &upstream.Quota{ObservedAt: e.clock.Now(), Windows: []upstream.Window{{Name: "5h", Used: 0.5, Shared: true}}}, nil
+	}
+	res, err = e.pool.RefreshAllQuotas(ctx, ManualRefreshAllCooldown)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(res.Refreshed, []string{"a2"}) || len(res.Skipped) != 0 || !strings.Contains(res.Errors["a1"], "429") {
+		t.Fatalf("partial error RefreshAllQuotas = %+v", res)
+	}
+	// a1 preserved its last-good quota (0.3).
+	if q := e.pool.Views()[0].Quota; q == nil || len(q.Windows) != 1 || q.Windows[0].Used != 0.3 {
+		t.Fatalf("a1 quota after 429 = %+v, want preserved 0.3", q)
+	}
+	// Immediate retry skips BOTH a1 and a2 (a1's failed attempt stamped cooldown).
+	res, err = e.pool.RefreshAllQuotas(ctx, ManualRefreshAllCooldown)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Refreshed) != 0 || !slices.Equal(res.Skipped, []string{"a1", "a2"}) {
+		t.Fatalf("immediate retry after 429 = %+v, want both skipped", res)
+	}
+
+	// Single-account RefreshQuotaWithCooldown respects 15s cooldown.
+	e.clock.Add(10 * time.Second)
+	refreshed, wait, err := e.pool.RefreshQuotaWithCooldown(ctx, a2, ManualRefreshOneCooldown)
+	if err != nil || refreshed || wait != 5*time.Second {
+		t.Fatalf("within 15s cooldown: refreshed=%v wait=%v err=%v", refreshed, wait, err)
+	}
+	e.clock.Add(5 * time.Second)
+	refreshed, wait, err = e.pool.RefreshQuotaWithCooldown(ctx, a2, ManualRefreshOneCooldown)
+	if err != nil || !refreshed || wait != 0 {
+		t.Fatalf("after 15s cooldown: refreshed=%v wait=%v err=%v", refreshed, wait, err)
+	}
+
+	// Explicit single-account refresh works on disabled accounts (preserving disabled status)
+	// and rejects auth_error accounts with ErrAccountAuthError.
+	refreshed, wait, err = e.pool.RefreshQuotaWithCooldown(ctx, a3, ManualRefreshOneCooldown)
+	if err != nil || !refreshed || wait != 0 {
+		t.Fatalf("disabled account single refresh: refreshed=%v wait=%v err=%v", refreshed, wait, err)
+	}
+	if st, _ := e.state(a3); st != Disabled {
+		t.Fatalf("disabled account state changed to %s after refresh", st)
+	}
+	if _, _, err := e.pool.RefreshQuotaWithCooldown(ctx, a4, ManualRefreshOneCooldown); !errors.Is(err, ErrAccountAuthError) {
+		t.Fatalf("auth_error single refresh err = %v, want ErrAccountAuthError", err)
+	}
+}
+
+func TestPassiveHeaderDoesNotMaskPollOnlyWindowReset(t *testing.T) {
+	ctx := context.Background()
+	e := newEnv(t, 1)
+	e.pool.jitter = func(d time.Duration) time.Duration { return d }
+	a1 := e.keys[0]
+
+	// Full poll at t0 with poll-only 7d_fable resetting at t0+2m.
+	e.pool.ObserveQuota(a1, &upstream.Quota{
+		ObservedAt: t0,
+		Windows: []upstream.Window{
+			{Name: "7d", Used: 0.2, ResetsAt: t0.Add(4 * 24 * time.Hour), Shared: true},
+			{Name: "7d_fable", Used: 0.9, ResetsAt: t0.Add(2 * time.Minute)},
+		},
+	}, true)
+
+	// At t0+2m30s (after 7d_fable reset, before 5m periodic deadline), a passive header
+	// arrives updating ObservedAt to t0+2m30s with only 7d.
+	e.clock.Add(2*time.Minute + 30*time.Second)
+	e.pool.ObserveQuota(a1, &upstream.Quota{
+		ObservedAt: e.clock.Now(),
+		Windows:    []upstream.Window{{Name: "7d", Used: 0.22, ResetsAt: t0.Add(4 * 24 * time.Hour), Shared: true}},
+	}, false)
+
+	polls := 0
+	e.kind.OnFetchQuota = func(*upstream.Account) (*upstream.Quota, error) {
+		polls++
+		return &upstream.Quota{
+			ObservedAt: e.clock.Now(),
+			Windows: []upstream.Window{
+				{Name: "7d", Used: 0.22, ResetsAt: t0.Add(4 * 24 * time.Hour), Shared: true},
+				{Name: "7d_fable", Used: 0, ResetsAt: e.clock.Now().Add(7 * 24 * time.Hour)},
+			},
+		}, nil
+	}
+	e.pool.PollQuotas(ctx)
+	if polls != 1 {
+		t.Fatalf("polls = %d, want 1 (passive ObservedAt must not mask poll-only window reset)", polls)
+	}
+}
+
+func TestLegacyClaudeWindowNamesCanonicalizedOnLoadAndMerge(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, filepath.Join(t.TempDir(), "router.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	clock := upstreamtest.NewClock(t0)
+	claudeKind := &upstreamtest.Kind{KindName: string(upstream.KindClaude), Serves: []upstream.Format{upstream.Messages}}
+	id, err := st.InsertAccount(ctx, store.Account{
+		Kind: string(upstream.KindClaude), Alias: "claude-1",
+		Credentials: upstream.Credentials{AccessToken: "at", RefreshToken: "rt", ExpiresAt: t0.Add(24 * time.Hour)},
+	}, t0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacyJSON, _ := json.Marshal(&upstream.Quota{
+		ObservedAt: t0,
+		Windows: []upstream.Window{
+			{Name: "seven_day", Used: 0.1, ResetsAt: t0.Add(5 * 24 * time.Hour), Shared: true},
+			{Name: "seven_day_fable", Used: 0.5, ResetsAt: t0.Add(6 * 24 * time.Hour)},
+			{Name: "7d_oi", Used: 0.6, ResetsAt: t0.Add(6 * 24 * time.Hour)},
+			{Name: "five_hour_sonnet", Used: 0.2},
+		},
+	})
+	if err := st.SaveAccountState(ctx, id, store.AccountState{Status: store.StatusActive, Quota: legacyJSON}); err != nil {
+		t.Fatal(err)
+	}
+	p, err := New(ctx, st, metrics.New(), slog.New(slog.DiscardHandler), clock.Now, claudeKind)
+	if err != nil {
+		t.Fatal(err)
+	}
+	k := Key{Upstream: string(upstream.KindClaude), Account: id}
+	q := p.Views()[0].Quota
+	wantLoaded := []string{"7d", "5h_sonnet", "7d_fable"}
+	var gotLoaded []string
+	for _, w := range q.Windows {
+		gotLoaded = append(gotLoaded, w.Name)
+	}
+	if !slices.Equal(gotLoaded, wantLoaded) {
+		t.Fatalf("loaded Claude windows = %v, want %v", gotLoaded, wantLoaded)
+	}
+	// Passive merge with canonical 7d_fable updates in place with zero duplicates.
+	clock.Add(time.Minute)
+	p.ObserveQuota(k, &upstream.Quota{
+		ObservedAt: clock.Now(),
+		Windows:    []upstream.Window{{Name: "7d_fable", Used: 0.75, ResetsAt: t0.Add(6 * 24 * time.Hour)}},
+	}, false)
+	p.Wait()
+	q2 := p.Views()[0].Quota
+	if len(q2.Windows) != 3 || q2.Windows[2].Name != "7d_fable" || q2.Windows[2].Used != 0.75 {
+		t.Fatalf("merged Claude windows = %+v", q2.Windows)
 	}
 }

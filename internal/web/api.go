@@ -82,6 +82,7 @@ type Account struct {
 type AccountsResponse struct {
 	Now      time.Time `json:"now"`
 	Accounts []Account `json:"accounts"`
+	Admin    bool      `json:"admin,omitempty"`
 }
 
 func (s *Server) accounts(w http.ResponseWriter, r *http.Request) {
@@ -90,7 +91,11 @@ func (s *Server) accounts(w http.ResponseWriter, r *http.Request) {
 		s.writeFailure(w, r, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, AccountsResponse{Now: s.Now(), Accounts: list})
+	writeJSON(w, http.StatusOK, AccountsResponse{
+		Now:      s.Now(),
+		Accounts: list,
+		Admin:    s.adminVia(r) != "",
+	})
 }
 
 func (s *Server) accountList(r *http.Request) ([]Account, error) {

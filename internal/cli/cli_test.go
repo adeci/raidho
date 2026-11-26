@@ -120,6 +120,10 @@ var fixtures = map[string]any{
 	"POST /api/admin/models/refresh":     web.RefreshModelsResponse{Now: now, Catalog: []catalog.Status{{Upstream: "claude", Models: 4, RefreshedAt: now.Add(-3 * time.Minute)}}, Error: "groq: 503"},
 	"POST /api/admin/prices/refresh":     web.RefreshPricesResponse{Now: now, Status: prices.Status{FetchedAt: now.Add(-2 * time.Minute), Models: 7}, Repriced: 5},
 	"POST /api/admin/accounts/3/relogin": web.LoginResponse{LoginID: "relog", Kind: "claude", URL: "https://claude.test/authorize"},
+	"POST /api/admin/accounts/refresh-quota": web.RefreshQuotasResponse{
+		Refreshed: []string{"work", "codex-1"},
+		Skipped:   []string{},
+	},
 	"POST /api/admin/accounts/3/refresh-quota": web.AccountResponse{
 		Now: now,
 		Account: web.AdminAccount{
@@ -414,6 +418,62 @@ func TestCommands(t *testing.T) {
 			name: "accounts refresh uses server now and shows label", args: []string{"accounts", "refresh", "3"}, token: "tok",
 			out:   []string{"LABEL", "work@example.com", "5h 60% (2h 00m)", "30s ago"},
 			calls: []string{"POST /api/admin/accounts/3/refresh-quota"},
+		},
+		{
+			name: "accounts refresh single skipped cooldown prints note", args: []string{"accounts", "refresh", "3"}, token: "tok",
+			handlers: map[string]http.HandlerFunc{
+				"POST /api/admin/accounts/3/refresh-quota": func(w http.ResponseWriter, r *http.Request) {
+					json.NewEncoder(w).Encode(web.AccountResponse{
+						Now:         now,
+						Skipped:     true,
+						RetryAfterS: 12,
+						Account: web.AdminAccount{
+							Label: "work@example.com",
+							Account: web.Account{View: pool.View{
+								Key: pool.Key{Upstream: "claude", Account: 3}, Kind: upstream.KindClaude, Alias: "work", Plan: "max", State: pool.Healthy,
+							}},
+						},
+					})
+				},
+			},
+			out:    []string{"LABEL", "work@example.com"},
+			errOut: []string{"skipped refresh (fresh, wait 12s)"},
+			calls:  []string{"POST /api/admin/accounts/3/refresh-quota"},
+		},
+		{
+			name: "accounts refresh all", args: []string{"accounts", "refresh"}, token: "tok",
+			out:   []string{"refreshed 2: work, codex-1"},
+			calls: []string{"POST /api/admin/accounts/refresh-quota"},
+		},
+		{
+			name: "accounts refresh all skipped cooldown", args: []string{"accounts", "refresh"}, token: "tok",
+			handlers: map[string]http.HandlerFunc{
+				"POST /api/admin/accounts/refresh-quota": func(w http.ResponseWriter, r *http.Request) {
+					json.NewEncoder(w).Encode(web.RefreshQuotasResponse{Refreshed: []string{}, Skipped: []string{"work"}, RetryAfterS: 18})
+				},
+			},
+			out:   []string{"skipped 1 (fresh, wait 18s): work"},
+			calls: []string{"POST /api/admin/accounts/refresh-quota"},
+		},
+		{
+			name: "accounts refresh all partial error exits 1", args: []string{"accounts", "refresh"}, token: "tok",
+			handlers: map[string]http.HandlerFunc{
+				"POST /api/admin/accounts/refresh-quota": func(w http.ResponseWriter, r *http.Request) {
+					json.NewEncoder(w).Encode(web.RefreshQuotasResponse{
+						Refreshed: []string{"codex-1"}, Skipped: []string{},
+						Errors: map[string]string{"work": "status 429"},
+					})
+				},
+			},
+			code:   exitError,
+			out:    []string{"refreshed 1: codex-1", "failed 1: work"},
+			errOut: []string{"work: status 429"},
+			calls:  []string{"POST /api/admin/accounts/refresh-quota"},
+		},
+		{
+			name: "accounts refresh too many args", args: []string{"accounts", "refresh", "a", "b"}, token: "tok",
+			code:   exitUsage,
+			errOut: []string{"want 0 to 1 argument(s) ([ID]), got 2"},
 		},
 		{
 			name: "accounts enable by alias", args: []string{"accounts", "enable", "work"}, token: "tok", out: []string{"account work: enabled"},
@@ -914,6 +974,13 @@ func TestUnaryTimeout(t *testing.T) {
 			route:    "POST /api/admin/prices/refresh",
 			resp:     web.RefreshPricesResponse{Now: now, Status: prices.Status{FetchedAt: now, Models: 7}, Repriced: 2},
 			args:     []string{"prices", "refresh"},
+			wantCode: exitOK,
+		},
+		{
+			name:     "accounts refresh all ignores unaryTimeout",
+			route:    "POST /api/admin/accounts/refresh-quota",
+			resp:     web.RefreshQuotasResponse{Refreshed: []string{"work"}, Skipped: []string{}},
+			args:     []string{"accounts", "refresh"},
 			wantCode: exitOK,
 		},
 		{

@@ -134,10 +134,22 @@ func run(ctx context.Context, args []string, in io.Reader, out, errw io.Writer, 
 		writeHelp(out, c)
 		return exitOK
 	}
-	if err == nil && len(pos) != len(c.args) {
-		err = fmt.Errorf("want %d argument(s) (%s), got %d", len(c.args), strings.Join(c.args, " "), len(pos))
-		if len(c.args) == 0 {
-			err = fmt.Errorf("unexpected argument %q", pos[0])
+	if err == nil {
+		minArgs := 0
+		for _, a := range c.args {
+			if !strings.HasPrefix(a, "[") {
+				minArgs++
+			}
+		}
+		if len(pos) < minArgs || len(pos) > len(c.args) {
+			switch {
+			case len(c.args) == 0:
+				err = fmt.Errorf("unexpected argument %q", pos[0])
+			case minArgs == len(c.args):
+				err = fmt.Errorf("want %d argument(s) (%s), got %d", len(c.args), strings.Join(c.args, " "), len(pos))
+			default:
+				err = fmt.Errorf("want %d to %d argument(s) (%s), got %d", minArgs, len(c.args), strings.Join(c.args, " "), len(pos))
+			}
 		}
 	}
 	if err != nil {

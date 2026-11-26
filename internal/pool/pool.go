@@ -31,7 +31,10 @@ const (
 	Disabled  State = "disabled"
 )
 
-var ErrUnknownAccount = errors.New("no such account")
+var (
+	ErrUnknownAccount   = errors.New("no such account")
+	ErrAccountAuthError = errors.New("account requires re-login")
+)
 
 func errUnknown(k Key) error {
 	return fmt.Errorf("%s account %d: %w", k.Upstream, k.Account, ErrUnknownAccount)
@@ -57,6 +60,7 @@ type member struct {
 	used           time.Time // the last attempt's start
 	quota          *upstream.Quota
 	polled         time.Time
+	nextPoll       time.Time
 	created        time.Time
 	quotaSaved     time.Time
 
@@ -117,24 +121,48 @@ func (m *member) state(now time.Time) State {
 	return Healthy
 }
 
-// stale reports a quota reading that traffic has not kept current: a window
-// reset since it was taken, or the account served requests for pollEvery
-// without a response replacing it, as when the kind reads no quota from
-// responses.
-func (m *member) stale(now time.Time) bool {
+func (m *member) effectiveNextPoll() time.Time {
+	if !m.nextPoll.IsZero() {
+		return m.nextPoll
+	}
+	if m.polled.IsZero() {
+		return time.Time{}
+	}
+	return m.polled.Add(pollEvery)
+}
+
+func (m *member) windowResetPassed(now time.Time) bool {
 	q := m.quota
 	if q == nil {
 		return false
 	}
-	if m.used.After(q.ObservedAt) && now.Sub(q.ObservedAt) >= pollEvery {
-		return true
+	ref := q.PolledAt
+	if ref.IsZero() {
+		ref = q.ObservedAt
 	}
 	for _, w := range q.Windows {
-		if w.ResetsAt.After(q.ObservedAt) && !w.ResetsAt.After(now) {
+		if !w.ResetsAt.IsZero() && w.ResetsAt.After(ref) && !w.ResetsAt.After(now) {
 			return true
 		}
 	}
 	return false
+}
+
+// pollDue reports whether a healthy OAuth account is due for a usage-endpoint
+// poll: never polled yet, its jittered periodic deadline arrived, or its quota
+// is missing or had a window reset pass since ObservedAt (with a retry guard
+// since the last poll attempt).
+func (m *member) pollDue(now time.Time) bool {
+	if m.polled.IsZero() {
+		return true
+	}
+	if !now.Before(m.effectiveNextPoll()) {
+		return true
+	}
+	if now.Sub(m.polled) < resetRetryMin {
+		return false
+	}
+	return m.quota == nil || m.windowResetPassed(now)
 }
 
 func (m *member) account() upstream.Account {
@@ -162,19 +190,23 @@ type Pool struct {
 	log     *slog.Logger
 	now     func() time.Time
 
-	// Lock order: member.refresh, then saving, then mu.
-	mu       sync.Mutex
-	ups      map[string]upstream.Upstream
-	members  map[Key]*member
-	sessions map[sessionKey]binding
-	affinity map[affinity]binding
+	// Lock order: quotaGate, then member.refresh, then saving, then mu.
+	quotaGate chan struct{}
+	mu        sync.Mutex
+	ups       map[string]upstream.Upstream
+	members   map[Key]*member
+	sessions  map[sessionKey]binding
+	affinity  map[affinity]binding
 
 	saving sync.Mutex
 	writes sync.WaitGroup
 
+	// Test hooks.
 	// onRefreshQueue, when set in tests, is called just before waiting on
 	// member.refresh after capturing member.attempts.
 	onRefreshQueue func()
+	jitter         func(time.Duration) time.Duration
+	paceDelay      time.Duration
 }
 
 // Wait waits for background state writes.
@@ -185,10 +217,12 @@ func (p *Pool) Wait() { p.writes.Wait() }
 func New(ctx context.Context, st *store.Store, m *metrics.Registry, log *slog.Logger, now func() time.Time, kinds ...upstream.OAuth) (*Pool, error) {
 	p := &Pool{
 		store: st, metrics: m, log: log, now: now,
-		ups:      map[string]upstream.Upstream{},
-		members:  map[Key]*member{},
-		sessions: map[sessionKey]binding{},
-		affinity: map[affinity]binding{},
+		quotaGate: make(chan struct{}, 1),
+		ups:       map[string]upstream.Upstream{},
+		members:   map[Key]*member{},
+		sessions:  map[sessionKey]binding{},
+		affinity:  map[affinity]binding{},
+		paceDelay: pollPace,
 	}
 	for _, k := range kinds {
 		p.ups[k.Name()] = k
@@ -214,7 +248,14 @@ func New(ctx context.Context, st *store.Store, m *metrics.Registry, log *slog.Lo
 		if a.Quota != nil {
 			var q upstream.Quota
 			if json.Unmarshal(a.Quota, &q) == nil {
+				if a.Kind == string(upstream.KindClaude) {
+					normalizeClaudeQuota(&q)
+				}
 				m.quota = &q
+				if !q.PolledAt.IsZero() {
+					m.polled = q.PolledAt
+					m.nextPoll = p.nextPollTime(q.PolledAt)
+				}
 			}
 		}
 		p.members[m.key] = m

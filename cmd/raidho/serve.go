@@ -438,6 +438,10 @@ func upkeepLoop(ctx context.Context, log *slog.Logger, st *store.Store, pl *pool
 		}
 	}
 	prune()
+	if ctx.Err() != nil {
+		return
+	}
+	pl.PollQuotas(ctx)
 	lastPrune := now()
 	minute := time.NewTicker(time.Minute)
 	defer minute.Stop()
