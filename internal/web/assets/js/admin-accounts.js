@@ -1,7 +1,7 @@
 import { $, h, fill, copy, glyph, element, seg } from "./dom.js";
 import { get, post, del } from "./api.js";
 import { stamp, ms, now } from "./fmt.js";
-import { stateCell, quotaCell, checkedCell, emptyRow } from "./tables.js";
+import { stateCell, quotaCell, checkedCell, emptyRow, formatQuotaRefresh } from "./tables.js";
 import { editable } from "./admin-keys.js";
 
 const path = id => `/api/admin/accounts/${id}`;
@@ -89,9 +89,25 @@ function loginPanel(l, done, onUnauthorized) {
 
 let wired = false;
 let kind = "claude";
+let refreshAllBusy = false;
+let refreshAllClear = 0;
+
+function setRefreshAllMsg(text, tone = "", detail = "") {
+  clearTimeout(refreshAllClear);
+  refreshAllClear = 0;
+  const msg = $("#refresh-all-msg");
+  if (!msg) return;
+  msg.className = "refresh-msg" + (tone ? " " + tone : "");
+  msg.textContent = text;
+  msg.title = detail || "";
+  if (text) refreshAllClear = setTimeout(() => setRefreshAllMsg(""), 8000);
+}
 
 export const accountsView = {
-  cancel() { cancelPanel?.(); },
+  cancel() {
+    cancelPanel?.();
+    setRefreshAllMsg("");
+  },
   async load({ act, status, refresh, onUnauthorized }, signal) {
     const el = $("#account-status");
     const enrolled = (a, verb) => { status(el, `${verb} ${a.alias}.`, true); refresh(); };
@@ -107,13 +123,46 @@ export const accountsView = {
           loginPanel(l, a => enrolled(a, "Added"), onUnauthorized);
         }
       });
+      $("#refresh-all-quotas").addEventListener("click", async e => {
+        if (refreshAllBusy) return;
+        refreshAllBusy = true;
+        const btn = e.currentTarget;
+        btn.disabled = true;
+        btn.textContent = "Refreshing…";
+        setRefreshAllMsg("");
+        try {
+          let formatted;
+          try {
+            const res = await post("/api/admin/accounts/refresh-quota");
+            formatted = formatQuotaRefresh(res);
+          } catch (err) {
+            if (err?.status === 401) {
+              onUnauthorized();
+            } else {
+              const msg = err?.message || "Refresh failed";
+              setRefreshAllMsg(msg, "error");
+              status(el, msg, false);
+            }
+            return;
+          }
+          const { text, tone, ok, detail } = formatted;
+          setRefreshAllMsg(text, tone, detail);
+          if (!ok) status(el, detail ? `${text}: ${detail.replace(/\n/g, "; ")}` : text, false);
+          else status(el, "", true);
+          try { await refresh(); } catch {}
+        } finally {
+          refreshAllBusy = false;
+          btn.disabled = false;
+          btn.textContent = "Refresh all quotas";
+        }
+      });
     }
     if ($("#account-table form")) return null;
     const res = await get("/api/admin/accounts", { signal });
     if (signal?.aborted) return null;
     const accounts = res.accounts.filter(a => a.kind !== "static");
     fill($("#account-table"), h("table",
-      h("thead", h("tr", h("th", "account"), h("th", "login"), h("th", "state"), h("th", "quota"), h("th.n", "checked"), h("th", "added"), h("th"))),
+      h("thead", h("tr", h("th", "account"), h("th", "login"), h("th", "state"), h("th", "quota"), h("th.n", { title: "when quota was last observed or polled" }, "checked"), h("th", "added"), h("th"))),
       h("tbody", accounts.length ? accounts.map(a => h("tr",
         h("td", glyph(element(a.kind)), editable(a.alias, { maxlength: 64, "aria-label": `alias of ${a.alias}` },
           v => act(el, () => post(path(a.account_id) + "/alias", { alias: v }), `Renamed to ${v}.`)), h("div.sub", a.plan || "—")),
@@ -128,7 +177,19 @@ export const accountsView = {
             const l = await act(el, () => post(path(a.account_id) + "/relogin"));
             if (l) loginPanel(l, updated => enrolled(updated, "Updated"), onUnauthorized);
           } }, "re-login"),
-          h("button.btn.small", { type: "button", onclick: () => act(el, () => post(path(a.account_id) + "/refresh-quota"), "Quota refreshed.") }, "refresh quota"),
+          h("button.btn.small", { type: "button", onclick: async e => {
+            const b = e.currentTarget;
+            b.disabled = true;
+            b.textContent = "refreshing…";
+            try {
+              await act(el, () => post(path(a.account_id) + "/refresh-quota"), r => (r?.skipped
+                ? (r.retry_after_s > 0 ? `${a.alias} fresh · wait ${r.retry_after_s}s.` : `${a.alias} already fresh.`)
+                : `Refreshed ${a.alias} quota.`));
+            } finally {
+              b.disabled = false;
+              b.textContent = "refresh quota";
+            }
+          } }, "refresh quota"),
           h("button.btn.small.danger", { type: "button", onclick: () => {
             if (confirm(`Remove ${a.alias}?`)) act(el, () => del(path(a.account_id)), `Removed ${a.alias}.`);
           } }, "remove"))))) : emptyRow(7, "No accounts."))));

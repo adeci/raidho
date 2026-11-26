@@ -53,7 +53,19 @@ export function span(d) {
 }
 
 export const until = t => (t ? span(ms(t) - now()) : "—");
-export const ago = t => (t ? span(now() - ms(t)) + " ago" : "never");
+
+// ago formats a past timestamp as a concise relative age.
+export function ago(t) {
+  const ts = ms(t);
+  if (!ts) return "never";
+  const s = Math.max(0, Math.floor((now() - ts) / 1000));
+  if (s < 60) return "just now";
+  const m = Math.floor(s / 60);
+  if (m < 60) return `${m}m ago`;
+  const hrs = Math.floor(m / 60);
+  if (hrs < 24) return `${hrs}h ago`;
+  return `${Math.floor(hrs / 24)}d ago`;
+}
 
 export function dur(d) {
   if (d === null || d === undefined) return "—";
@@ -68,6 +80,7 @@ export const hms = t => { const d = new Date(ms(t)); return `${hm(d)}:${two(d.ge
 export const day = t => { const d = new Date(ms(t)); return `${d.getFullYear()}-${two(d.getMonth() + 1)}-${two(d.getDate())}`; };
 export const shortDate = t => new Date(ms(t)).toLocaleDateString("en-US", { month: "short", day: "numeric" });
 export const stamp = t => (t ? `${day(t)} ${hm(t)}` : "—");
+export const stampSec = t => (t ? `${day(t)} ${hms(t)}` : "—");
 
 export function when(t) {
   const d = new Date(ms(t));

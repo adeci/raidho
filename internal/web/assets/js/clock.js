@@ -1,6 +1,6 @@
 import { s, h, fill, glyph, element } from "./dom.js";
-import { stateSpan, windowNow, windowLevel, windowHours, splitWindows, resetsIn } from "./tables.js";
-import { now, ms, span, when, pct, int, plural, hm, until } from "./fmt.js";
+import { stateSpan, windowNow, windowLevel, windowHours, splitWindows, resetsIn, windowLabel, shortWinTag } from "./tables.js";
+import { now, ms, span, when, pct, int, plural, hm, until, ago } from "./fmt.js";
 import { showTooltip, hideTooltip } from "./spline.js";
 
 // The pool clock is a split-hemisphere dial with now at the top. The left half
@@ -87,11 +87,25 @@ function accountTooltip(item, liveRec, t0) {
       const cls = lv === "out" ? "bad" : lv === "low" ? "warn" : null;
       const rst = w.reset ? "reset" : w.resets_at ? `${span(ms(w.resets_at) - t0)} (${when(w.resets_at)})` : "";
       const val = `${pct(leftOf(w))}${rst ? ` · ${rst}` : ""}`;
-      return h("div.tip-row", h("span.tip-name.dim", w.name), h("span.tip-val", { class: cls }, val));
+      return h("div.tip-row", h("span.tip-name.dim", windowLabel(w.name)), h("span.tip-val", { class: cls }, val));
     };
     if (shortWin) rows.push(qRow(shortWin));
     if (longWin) rows.push(qRow(longWin));
     for (const w of extraWins) rows.push(qRow(w));
+  }
+  const obsAt = a.quota?.observed_at || a.quota?.polled_at || "";
+  if (obsAt) {
+    const stale = t0 - ms(obsAt) > STALE;
+    const obsAgo = ago(obsAt);
+    rows.push(h("div.tip-row", h("span.tip-name.dim", "updated"), h("span.tip-val", { class: stale ? "warn" : "dim" }, obsAgo)));
+    const polledAt = a.quota?.polled_at || "";
+    if (polledAt) {
+      const pollAgo = ago(polledAt);
+      if (pollAgo !== obsAgo) {
+        const pollStale = t0 - ms(polledAt) > STALE;
+        rows.push(h("div.tip-row", h("span.tip-name.dim", "polled"), h("span.tip-val", { class: pollStale ? "warn" : "dim" }, pollAgo)));
+      }
+    }
   }
   const streaming = liveRec?.streaming || 0;
   const waiting = liveRec?.waiting || 0;
@@ -237,7 +251,7 @@ function ringLabel(a, r, size) {
     style: { fill: a.state === "cooling" ? "var(--warn)" : "var(--ring-label)" } }, text);
 }
 
-// ringBand plots a single concentric arc (track + optional glow + headroom) for one window.
+// ringBand plots a single concentric arc (track + optional live glow/flow + headroom) for one window.
 function ringBand(r, width, a, w, healthyColor, cls, withGlow = false) {
   const left = leftOf(w);
   const tint = winTint(a, w, healthyColor);
@@ -245,9 +259,20 @@ function ringBand(r, width, a, w, healthyColor, cls, withGlow = false) {
   if (left > 0) {
     const d = arc(r, 0, Math.max(0.1, left * 12));
     if (withGlow) {
-      out.push(s("path", { class: "clk-arc-glow", d, fill: "none", style: { stroke: tint }, "stroke-width": f2(width + 3.2), "stroke-linecap": "round" }));
+      out.push(s("path", { class: "clk-arc-glow", d, fill: "none", style: { stroke: tint }, "stroke-width": f2(width + 3.6) }));
     }
     out.push(s("path", { class: `clk-arc ${cls}`, d, fill: "none", style: { stroke: tint }, "stroke-width": f2(width) }));
+    if (withGlow) {
+      out.push(s("path", {
+        class: "clk-arc-flow",
+        d,
+        pathLength: "100",
+        fill: "none",
+        "stroke-width": f2(Math.max(2, width - 1.4)),
+        "stroke-linecap": "butt",
+        "aria-hidden": "true",
+      }));
+    }
   }
   return out;
 }
@@ -264,10 +289,6 @@ function rings(items, st) {
     const rMid = RINGS_OUT - pitch * (i + 0.5);
     const rMain = sub ? rMid + pairH / 2 - mainW / 2 : rMid;
     const rSub = rMid - pairH / 2 + subW / 2;
-    const left = leftOf(primary);
-    const tipHrs = left > 0 ? Math.max(0.1, left * 12) : 0.1;
-    const [tx, ty] = pt(rMain, tipHrs);
-    const tipColor = winTint(a, primary, "var(--ok)");
 
     const parts = [
       s("path", { class: "clk-hit", d: arc(rMid, 0, 12), fill: "none", stroke: "transparent", "stroke-width": f2(Math.max(pitch, 13)) }),
@@ -276,11 +297,7 @@ function rings(items, st) {
     if (sub) {
       parts.push(...ringBand(rSub, subW, a, sub, "var(--accent)", "clk-arc-sub", false));
     }
-    parts.push(
-      s("g", { class: "clk-spark", "aria-hidden": "true" },
-        s("circle", { class: "clk-spark-halo", cx: f2(tx), cy: f2(ty), r: f2(mainW * 1.15), style: { fill: tipColor } }),
-        s("circle", { class: "clk-spark-core", cx: f2(tx), cy: f2(ty), r: f2(mainW * 0.56), style: { fill: tipColor, stroke: "var(--bg)" }, "stroke-width": 1 })),
-      ringLabel(a, rMid, size));
+    parts.push(ringLabel(a, rMid, size));
 
     const ringG = s("g", {
       class: "clk-ring",
@@ -318,10 +335,6 @@ function rings(items, st) {
   return kids;
 }
 
-function shortWinTag(name) {
-  return name.replace(/^7d_/, "").replace(/^codex_/, "");
-}
-
 function winLine(w, t0, sub = false) {
   const level = windowLevel(w);
   const pctCls = level === "out" ? "bad" : level === "low" ? "warn" : null;
@@ -344,7 +357,8 @@ function table(items, t0, st) {
       h("th.n.clk-5h", { title: "short burst window (% left and time to reset)" }, "5h"),
       h("th.n.clk-7d", { title: "primary weekly window (% left and time to reset)" }, "7d"))),
     h("tbody", items.map(({ a, ws }) => {
-      const stale = a.quota && t0 - ms(a.quota.observed_at) > STALE;
+      const obsAt = a.quota?.observed_at || a.quota?.polled_at;
+      const stale = obsAt && t0 - ms(obsAt) > STALE;
       const name = h("td.clk-acct",
         h("div.clk-acct-row",
           glyph(element(a.kind)),
@@ -394,18 +408,35 @@ function table(items, t0, st) {
 }
 
 // legend explains the dial; rest are the accounts it leaves out.
-function legend(trafficMax, items, dialed, rest) {
+function legend(trafficMax, items, dialed, rest, t0) {
   const subNames = [...new Set(dialed.filter(it => it.sub).map(it => it.sub.name))];
   const levels = new Set(items.flatMap(it => it.ws.map(windowLevel)));
   const hasWarn = levels.has("low") || items.some(it => it.a.state === "cooling");
   const hasBad = levels.has("out");
   const floor = rest.every(it => it.t) ? Math.min(...rest.map(it => it.left)) : 0;
+  const obs = items.map(it => ms(it.a.quota?.observed_at || it.a.quota?.polled_at)).filter(Boolean);
+  let ageEl = null;
+  if (obs.length) {
+    const newest = Math.max(...obs);
+    const oldest = Math.min(...obs);
+    const newTxt = ago(newest);
+    const oldTxt = ago(oldest);
+    const newStale = t0 - newest > STALE;
+    const oldStale = t0 - oldest > STALE;
+    ageEl = newTxt === oldTxt
+      ? h("span", { class: oldStale ? "warn" : null }, `quota updated ${newTxt}`)
+      : h("span",
+        h("span", { class: newStale ? "warn" : null }, `quota updated ${newTxt}`),
+        " · ",
+        h("span", { class: oldStale ? "warn" : null }, `oldest ${oldTxt}`));
+  }
   return h("div.legend",
     h("span", trafficMax ? ["past 12 h · max ", h("b", int(trafficMax)), " / 15m"] : "no traffic in 12 h"),
     dialed.length ? h("span", h("i", { style: { background: "var(--ok)" } }), subNames.length ? "% left (main window)" : "% left") : null,
     subNames.length ? h("span", h("i", { style: { background: "var(--accent)", height: "4px", verticalAlign: "2px" } }), subNames.length === 1 ? `${subNames[0]} window` : "short window") : null,
     hasWarn ? h("span", h("i", { style: { background: "var(--warn)" } }), "under 30% or cooling") : null,
     hasBad ? h("span", h("i", { style: { background: "var(--bad)" } }), "under 10% / depleted") : null,
+    ageEl,
     rest.length ? h("span", `the dial shows the ${dialed.length} with the least left${floor > 0 ? `; the rest have ${pct(floor)} or more` : ""}`) : null);
 }
 
@@ -512,7 +543,7 @@ export function drawClock(el, { quarters, colors, accounts, active }) {
 
   // The table scrolls on its own; a redraw keeps its place.
   const top = el.querySelector(".tbl")?.scrollTop || 0;
-  fill(el, svg, h("div.key", h("div.tbl", table(items, t0, st)), legend(t.max, items, dialed, rest)));
+  fill(el, svg, h("div.key", h("div.tbl", table(items, t0, st)), legend(t.max, items, dialed, rest, t0)));
   el.querySelector(".tbl").scrollTop = top;
   clockStates.set(el, st);
   setPoolLive(el, st.activeMap);

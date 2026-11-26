@@ -1,8 +1,8 @@
 import { $, h, fill, tick, showView, element } from "./dom.js";
-import { get, query, conn, onConn } from "./api.js";
+import { get, post, query, conn, onConn } from "./api.js";
 import { setServerNow, ago, span } from "./fmt.js";
 import { activitySpan, initActivitySpan, initActivityMetric, initUsagePanel, usageSeriesParams, renderOverview, renderUsageSeries, renderSide, setInFlight } from "./overview.js";
-import { accountsTable, modelsTable, keysTable, keyLabels, learn, elOf } from "./tables.js";
+import { accountsTable, modelsTable, keysTable, keyLabels, learn, elOf, formatQuotaRefresh } from "./tables.js";
 import { Feed } from "./feed.js";
 import { UsageView, RequestsView } from "./usage.js";
 import { Search } from "./search.js";
@@ -12,6 +12,61 @@ const EVERY = { overview: 10e3, usage: 30e3, accounts: 5e3, models: 60e3, keys: 
 
 const data = { accounts: [], models: [], keys: [], upstreams: [], at: {} };
 let feed = null;
+let refreshBusy = false;
+let refreshClear = 0;
+
+function setAdmin(flag) {
+  const show = !!flag;
+  for (const el of document.querySelectorAll("[data-admin-quota]")) el.hidden = !show;
+}
+
+function setRefreshMsg(text, tone = "", detail = "", autoClear = true) {
+  clearTimeout(refreshClear);
+  refreshClear = 0;
+  for (const el of document.querySelectorAll("[data-refresh-msg]")) {
+    el.className = "refresh-msg" + (tone ? " " + tone : "");
+    el.textContent = text;
+    el.title = detail || "";
+  }
+  if (text && autoClear) {
+    refreshClear = setTimeout(() => setRefreshMsg(""), 8000);
+  }
+}
+
+async function refreshQuotas() {
+  if (refreshBusy) return;
+  refreshBusy = true;
+  const btns = [...document.querySelectorAll("[data-refresh-quota]")];
+  for (const b of btns) {
+    b.disabled = true;
+    b.textContent = "Refreshing…";
+  }
+  setRefreshMsg("", "", "", false);
+  try {
+    let result;
+    try {
+      const res = await post("/api/admin/accounts/refresh-quota");
+      result = formatQuotaRefresh(res);
+    } catch (e) {
+      if (e?.status === 401) {
+        setAdmin(false);
+        setRefreshMsg("", "", "", false);
+      } else {
+        setRefreshMsg(e?.message || "Refresh failed", "error", "", true);
+      }
+      return;
+    }
+    data.at.accounts = 0;
+    try { await refresh(); } catch {}
+    setRefreshMsg(result.text, result.tone, result.detail, true);
+  } finally {
+    refreshBusy = false;
+    for (const b of btns) {
+      b.disabled = false;
+      b.textContent = "Refresh quota";
+    }
+  }
+}
 
 // fetchList returns the cached list unless it is older than maxAge ms.
 async function fetchList(name, maxAge, signal) {
@@ -20,7 +75,10 @@ async function fetchList(name, maxAge, signal) {
   setServerNow(res.now);
   data[name] = res[name];
   data.at[name] = Date.now();
-  if (name === "accounts" && learn(res.accounts)) feed?.redraw();
+  if (name === "accounts") {
+    setAdmin(!!res.admin);
+    if (learn(res.accounts)) feed?.redraw();
+  }
   if (name === "models") data.upstreams = res.upstreams;
   return data[name];
 }
@@ -188,6 +246,7 @@ initUsagePanel(async () => {
   }
 });
 feed = new Feed($("#feed"), $("#feed-em"), setInFlight);
+for (const btn of document.querySelectorAll("[data-refresh-quota]")) btn.addEventListener("click", refreshQuotas);
 document.addEventListener("keydown", e => {
   const search = searches[view()];
   if (e.key !== "/" || e.ctrlKey || e.metaKey || e.altKey || !search || e.target.closest?.("input")) return;

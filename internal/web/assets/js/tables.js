@@ -1,5 +1,5 @@
 import { h, s, glyph, element, oauthKinds, countdown } from "./dom.js";
-import { int, tok, usd, money, perM, pct, ago, ms, now, hms, stamp, dur } from "./fmt.js";
+import { int, tok, usd, money, perM, pct, ago, ms, now, hms, stamp, stampSec, dur } from "./fmt.js";
 
 // els maps upstream names to their element. Only the accounts list tells
 // which static upstreams are local servers.
@@ -35,7 +35,55 @@ export function stateCell(a) {
 }
 
 const HOUR = 3600e3;
+const STALE_MS = 30 * 60e3;
 const UNIT_HRS = { m: 1 / 60, h: 1, d: 24, w: 168 };
+
+// windowLabel formats a quota window name cleanly with its period preserved
+// (e.g. "7d_fable" -> "7d fable", "5h_fable" -> "5h fable", "codex_bengalfox_5h" -> "bengalfox 5h").
+export function windowLabel(name) {
+  const txt = String(name || "");
+  if (txt === "five_hour") return "5h";
+  if (txt === "seven_day") return "7d";
+  return txt
+    .replace(/^seven_day_/, "7d_")
+    .replace(/^five_hour_/, "5h_")
+    .replace(/^codex_/, "")
+    .replace(/_/g, " ");
+}
+
+// shortWinTag strips the redundant 7d prefix for compact tags inside the Pool
+// clock's 7d column while keeping 5h prefixes distinct (e.g. "7d_fable" -> "fable",
+// "5h_fable" -> "5h fable").
+export function shortWinTag(name) {
+  return windowLabel(name).replace(/^7d /, "");
+}
+
+// formatQuotaRefresh summarizes POST /api/admin/accounts/refresh-quota results.
+export function formatQuotaRefresh(res) {
+  const refreshed = Array.isArray(res?.refreshed) ? res.refreshed : [];
+  const skipped = Array.isArray(res?.skipped) ? res.skipped : [];
+  const errs = res?.errors && typeof res.errors === "object" ? Object.entries(res.errors) : [];
+  const retry = Number(res?.retry_after_s) || 0;
+  const detail = errs.map(([k, v]) => `${k}: ${v}`).join("\n");
+  const clip = txt => (txt.length > 48 ? txt.slice(0, 47) + "…" : txt);
+
+  if (errs.length) {
+    const parts = [];
+    if (refreshed.length) parts.push(`Refreshed ${refreshed.length}`);
+    parts.push(errs.length === 1 ? `1 failed (${errs[0][0]}: ${clip(String(errs[0][1]))})` : `${errs.length} failed`);
+    if (skipped.length) parts.push(`${skipped.length} fresh`);
+    return { text: parts.join(" · "), tone: "error", ok: false, detail };
+  }
+  if (refreshed.length) {
+    const parts = [`Refreshed ${refreshed.length}`];
+    if (skipped.length) parts.push(`${skipped.length} fresh`);
+    return { text: parts.join(" · "), tone: "ok", ok: true, detail: "" };
+  }
+  if (skipped.length) {
+    return { text: retry > 0 ? `Fresh · wait ${retry}s` : "Already fresh", tone: "dim", ok: true, detail: "" };
+  }
+  return { text: "No OAuth accounts", tone: "dim", ok: true, detail: "" };
+}
 
 // windowNow reads a quota window as of now: once its reset time has passed it
 // is reset, so full, until the server reads the quota again.
@@ -44,8 +92,8 @@ export const windowNow = w => (w.resets_at && ms(w.resets_at) <= now() ? { ...w,
 // windowHours estimates a window's duration in hours to order burst vs primary windows.
 export function windowHours(w, t0 = now()) {
   if (w.name === "month") return 30 * 24;
-  if (w.name === "secondary") return 7 * 24;
-  if (w.name === "primary") return 5;
+  if (w.name === "secondary" || w.name === "seven_day") return 7 * 24;
+  if (w.name === "primary" || w.name === "five_hour") return 5;
   const m = /^(\d+)([mhdw])$/.exec(w.name);
   if (m) return Number(m[1]) * UNIT_HRS[m[2]];
   return w.resets_at ? Math.max(0, (ms(w.resets_at) - t0) / HOUR) : 0;
@@ -62,7 +110,7 @@ export function splitWindows(ws, t0 = now()) {
   const extraShared = [];
   for (const w of byLen) {
     const hrs = windowHours(w, t0);
-    if (!shortWin && hrs <= 24 && w.name !== "7d" && w.name !== "secondary" && w.name !== "month") {
+    if (!shortWin && hrs <= 24 && w.name !== "7d" && w.name !== "seven_day" && w.name !== "secondary" && w.name !== "month") {
       shortWin = w;
     } else if (!longWin) {
       longWin = w;
@@ -94,10 +142,13 @@ function meter(raw, slotCls = null) {
   const left = Math.max(0, 1 - w.used);
   const level = windowLevel(w);
   const pctCls = level === "out" ? "bad" : level === "low" ? "warn" : null;
+  const lbl = windowLabel(w.name);
   const title = w.reset ? `${w.name}: reset ${stamp(w.resets_at)}, not read since`
     : `${w.name}: ${pct(w.used)} used${w.resets_at ? ", resets " + stamp(w.resets_at) : ""}${w.status ? ", " + w.status : ""}`;
   return h("div.q", { class: slotCls, title },
-    h("div.t", h("span", h("i", w.name + " "), h("b", { class: pctCls }, pct(left))), resetsIn(w) || h("span", "")),
+    h("div.t",
+      h("span.q-lbl", h("i", lbl), h("b", { class: pctCls }, pct(left))),
+      resetsIn(w) || null),
     h("div.bar", h("i", { class: level, style: { width: (left * 100).toFixed(1) + "%" } })));
 }
 
@@ -108,16 +159,26 @@ export function quotaCell(a) {
   const ws = q.windows.map(windowNow);
   const { shortWin, longWin, extraWins } = splitWindows(ws, t0);
   const notes = Object.entries(q.notes || {}).map(([k, v]) => `${k}: ${v}`).join("\n");
+  const obsAt = q.observed_at || q.polled_at;
   const slots = [
     shortWin ? meter(shortWin, "q-slot") : h("div.q.q-slot.q-empty", { "aria-hidden": "true" }, h("span.dim", "—")),
     longWin ? meter(longWin, "q-slot") : h("div.q.q-slot.q-empty", { "aria-hidden": "true" }, h("span.dim", "—")),
     ...extraWins.map(w => meter(w, "q-extra")),
   ];
   return h("td", { title: notes || null },
-    h("div.qs", { class: t0 - ms(q.observed_at) > 30 * 60e3 ? "stale" : null }, slots));
+    h("div.qs", { class: obsAt && t0 - ms(obsAt) > STALE_MS ? "stale" : null }, slots));
 }
 
-export const checkedCell = a => h("td.n.dim", a.quota?.observed_at ? ago(a.quota.observed_at) : "—");
+export function checkedCell(a) {
+  const q = a.quota;
+  const obsAt = q?.observed_at || q?.polled_at || "";
+  if (a.kind === "static" || !obsAt) return h("td.n.dim", "—");
+  const stale = now() - ms(obsAt) > STALE_MS;
+  const lines = [];
+  if (q.observed_at) lines.push(`observed ${stampSec(q.observed_at)}`);
+  if (q.polled_at) lines.push(`polled ${stampSec(q.polled_at)}`);
+  return h("td.n", { class: stale ? "warn" : "dim", title: lines.join("\n") || null }, `updated ${ago(obsAt)}`);
+}
 
 export const keyCell = k => h("td.m", k.name, k.revoked_at ? h("div.sub", "revoked " + stamp(k.revoked_at)) : null);
 
@@ -143,7 +204,7 @@ export function accountsTable(list) {
       h("th", "account"), h("th", "state"), h("th.n", "live"),
       h("th.n", { title: "sessions bound here (24 h)" }, "sess"),
       h("th", "quota"),
-      h("th.n", "checked"),
+      h("th.n", { title: "when quota was last observed or polled" }, "checked"),
       h("th.n", "month attempts"), h("th.n", { title: "incl. cache" }, "month in / out"), h("th.n", "month cost"))),
     h("tbody", list.length ? list.map(a => h("tr",
       accountName(a), stateCell(a), h("td.n", int(a.in_flight)), h("td.n", int(a.sessions)), quotaCell(a), checkedCell(a),
