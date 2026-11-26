@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/adeci/raidho/internal/capture"
 	"github.com/adeci/raidho/internal/ledger"
 	"github.com/adeci/raidho/internal/live"
 	"github.com/adeci/raidho/internal/metrics"
@@ -19,10 +20,20 @@ import (
 )
 
 type result struct {
-	status int
-	report usage.Report
-	ttft   time.Duration
-	output bool // ttft is set
+	status          int
+	report          usage.Report
+	ttft            time.Duration
+	output          bool // ttft is set
+	respHeader      http.Header
+	respContentType string
+	stream          bool
+	respBody        []byte
+	respRawBytes    int64
+	respTruncated   bool
+}
+
+func (p *Proxy) shouldCapture(rq *request) bool {
+	return p.Capture != nil && rq.key.Capture && rq.route != upstream.RouteCountTokens
 }
 
 // attempt retries once on the same account after a 401/403 and a successful
@@ -39,7 +50,11 @@ func (p *Proxy) attempt(w http.ResponseWriter, r *http.Request, rq *request, pic
 		}
 		start, liveID := p.begin(rq, pick)
 		fail := func(status int, outcome, code string) {
-			p.finish(rq, pick, start, liveID, result{status: status, report: usage.Report{Outcome: outcome, ErrorCode: code}})
+			p.finish(rq, pick, start, liveID, result{
+				status: status,
+				report: usage.Report{Outcome: outcome, ErrorCode: code},
+				stream: rq.stream,
+			})
 		}
 		var acct upstream.Account
 		if nextAcct != nil {
@@ -88,25 +103,59 @@ func (p *Proxy) attempt(w http.ResponseWriter, r *http.Request, rq *request, pic
 		if readErr != nil {
 			resp.Body.Close()
 			cancel()
+			outcome, code := usage.UpstreamError, codeNetwork
 			if r.Context().Err() != nil {
-				fail(resp.StatusCode, usage.ClientClosed, "")
-				return true, nil
+				outcome, code = usage.ClientClosed, ""
 			}
-			fail(resp.StatusCode, usage.UpstreamError, codeNetwork)
-			return false, nil
+			res := result{
+				status:          resp.StatusCode,
+				report:          usage.Report{Outcome: outcome, ErrorCode: code},
+				respHeader:      resp.Header,
+				respContentType: resp.Header.Get("Content-Type"),
+				stream:          rq.stream,
+			}
+			if p.shouldCapture(rq) {
+				res.respBody = body
+				res.respRawBytes = int64(len(body))
+			}
+			p.finish(rq, pick, start, liveID, res)
+			return outcome == usage.ClientClosed, nil
 		}
 		now := p.Now()
 		outcome := up.Classify(resp.StatusCode, resp.Header, body, now)
-		res := result{status: resp.StatusCode, report: usage.Report{Outcome: usage.Failed, ErrorCode: usage.ErrorCode(body)}}
+		res := result{
+			status:          resp.StatusCode,
+			report:          usage.Report{Outcome: usage.Failed, ErrorCode: usage.ErrorCode(body)},
+			respHeader:      resp.Header,
+			respContentType: resp.Header.Get("Content-Type"),
+			stream:          rq.stream,
+		}
 		if outcome.Action == upstream.Return {
-			writeUpstream(w, resp.StatusCode, resp.Header, io.MultiReader(bytes.NewReader(body), resp.Body))
+			var reader io.Reader = io.MultiReader(bytes.NewReader(body), resp.Body)
+			var bodyTap *capture.BodyTap
+			if p.shouldCapture(rq) {
+				bodyTap = capture.NewBodyTap(capture.DefaultMaxResponseBytes)
+				_, _ = bodyTap.Write(body)
+				reader = io.MultiReader(bytes.NewReader(body), io.TeeReader(resp.Body, bodyTap))
+			}
+			writeUpstream(w, resp.StatusCode, resp.Header, reader)
 			resp.Body.Close()
 			cancel()
+			if bodyTap != nil {
+				res.respBody = bodyTap.Bytes()
+				res.respRawBytes = bodyTap.RawBytes()
+				res.respTruncated = bodyTap.Truncated()
+			}
 			p.finish(rq, pick, start, liveID, res)
 			return true, nil
 		}
 		resp.Body.Close()
 		cancel()
+		if p.shouldCapture(rq) {
+			res.respBody = body
+			res.respRawBytes = int64(len(body))
+			res.respTruncated = len(body) >= maxErrorBody
+		}
 		p.finish(rq, pick, start, liveID, res)
 		kept := &response{status: resp.StatusCode, header: resp.Header, body: body}
 
@@ -161,7 +210,8 @@ func (p *Proxy) relay(w http.ResponseWriter, r *http.Request, rq *request, resp 
 	defer resp.Body.Close()
 	copyResponseHeaders(w.Header(), resp.Header)
 	// ChatGPT streams events as text/plain.
-	ct := strings.ToLower(strings.TrimSpace(resp.Header.Get("Content-Type")))
+	rawCT := resp.Header.Get("Content-Type")
+	ct := strings.ToLower(strings.TrimSpace(rawCT))
 	stream := strings.HasPrefix(ct, "text/event-stream") || rq.stream && !strings.HasPrefix(ct, "application/json")
 	if stream {
 		w.Header().Set("X-Accel-Buffering", "no") // nginx must pass events on as they come
@@ -169,13 +219,25 @@ func (p *Proxy) relay(w http.ResponseWriter, r *http.Request, rq *request, resp 
 	w.WriteHeader(resp.StatusCode)
 	rc := http.NewResponseController(w)
 	tap := usage.NewTap(dialect(rq.route), stream)
-	res := result{status: resp.StatusCode}
+	var bodyTap *capture.BodyTap
+	if p.shouldCapture(rq) {
+		bodyTap = capture.NewBodyTap(capture.DefaultMaxResponseBytes)
+	}
+	res := result{
+		status:          resp.StatusCode,
+		respHeader:      resp.Header,
+		respContentType: rawCT,
+		stream:          stream,
+	}
 	buf := make([]byte, 32<<10)
 	end := usage.EOF
 	for {
 		n, err := resp.Body.Read(buf)
 		if n > 0 {
 			tap.Write(buf[:n])
+			if bodyTap != nil {
+				_, _ = bodyTap.Write(buf[:n])
+			}
 			if !res.output && tap.SawOutput() {
 				res.output, res.ttft = true, p.Now().Sub(start)
 				p.Live.Output(liveID, res.ttft)
@@ -201,6 +263,11 @@ func (p *Proxy) relay(w http.ResponseWriter, r *http.Request, rq *request, resp 
 			}
 			break
 		}
+	}
+	if bodyTap != nil {
+		res.respBody = bodyTap.Bytes()
+		res.respRawBytes = bodyTap.RawBytes()
+		res.respTruncated = bodyTap.Truncated()
 	}
 	res.report = tap.Report(end)
 	if rq.route == upstream.RouteCountTokens {
@@ -244,6 +311,45 @@ func (p *Proxy) finish(rq *request, pick pool.Pick, start time.Time, liveID int6
 		row.TTFT = new(res.ttft.Milliseconds())
 	}
 	p.record(rq, row, liveID, pick.Alias)
+	if p.shouldCapture(rq) {
+		var ttftMS int64
+		if row.TTFT != nil {
+			ttftMS = *row.TTFT
+		}
+		// Enqueue calls capture.Options.OnDrop (wired to Metrics.CaptureDropped)
+		// whenever the queue is full or closed, so drops are counted once.
+		p.Capture.Enqueue(capture.Pending{
+			TS:              start,
+			RequestID:       rq.id,
+			KeyID:           rq.key.ID,
+			KeyName:         rq.key.Name,
+			Route:           string(rq.route),
+			Format:          string(rq.route.Format()),
+			Model:           rq.model,
+			Upstream:        pick.Key.Upstream,
+			Account:         pick.Alias,
+			StickyKey:       rq.session,
+			Stream:          res.stream,
+			Status:          res.status,
+			Outcome:         rep.Outcome,
+			ErrorCode:       rep.ErrorCode,
+			TTFTMS:          ttftMS,
+			DurationMS:      row.Duration.Milliseconds(),
+			InTok:           usage.Val(rep.Tokens.Input),
+			CacheReadTok:    usage.Val(rep.Tokens.CacheRead),
+			CacheWriteTok:   usage.Val(rep.Tokens.CacheWrite) + usage.Val(rep.Tokens.CacheWriteLong),
+			OutTok:          usage.Val(rep.Tokens.Output),
+			ReasoningTok:    usage.Val(rep.Tokens.Reasoning),
+			CostMicros:      usage.Val(row.CostMicros),
+			ReqHeaders:      rq.header,
+			ReqBody:         rq.body,
+			RespHeaders:     res.respHeader,
+			RespContentType: res.respContentType,
+			RespBody:        res.respBody,
+			RespRawBytes:    res.respRawBytes,
+			RespTruncated:   res.respTruncated,
+		})
+	}
 }
 
 func (p *Proxy) reject(w http.ResponseWriter, rq *request, status int, code, message string) {

@@ -44,15 +44,40 @@ type AdminAccountsResponse struct {
 	Accounts []AdminAccount `json:"accounts"`
 }
 
+type AdminKey struct {
+	KeyInfo
+	Capture bool `json:"capture"`
+}
+
+type AdminKeysResponse struct {
+	Now  time.Time  `json:"now"`
+	Keys []AdminKey `json:"keys"`
+}
+
+func (s *Server) adminKeyList(w http.ResponseWriter, r *http.Request) {
+	now := s.Now()
+	list, err := s.keysInfo(r.Context(), now)
+	if err != nil {
+		s.writeFailure(w, r, err)
+		return
+	}
+	out := make([]AdminKey, 0, len(list))
+	for _, k := range list {
+		out = append(out, AdminKey{KeyInfo: k, Capture: k.Key.Capture})
+	}
+	writeJSON(w, http.StatusOK, AdminKeysResponse{Now: now, Keys: out})
+}
+
 type CreateKeyRequest struct {
 	Name string `json:"name"`
 	Cap  int    `json:"inflight_cap,omitempty"` // default 16
 	// Allow lists the models the key may use; empty allows every model.
-	Allow []string `json:"allow,omitempty"`
+	Allow   []string `json:"allow,omitempty"`
+	Capture bool     `json:"capture,omitempty"`
 }
 
 type CreateKeyResponse struct {
-	Key keys.Key `json:"key"`
+	Key AdminKey `json:"key"`
 	// Secret is shown this once; only its SHA-256 is stored.
 	Secret string `json:"secret"`
 }
@@ -74,13 +99,16 @@ func (s *Server) createKey(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	secret, key, err := s.Keys.Create(r.Context(), req.Name, req.Cap, req.Allow)
+	secret, key, err := s.Keys.Create(r.Context(), req.Name, req.Cap, req.Allow, req.Capture)
 	if err != nil {
 		s.writeFailure(w, r, err)
 		return
 	}
-	s.Log.Info("admin key created", "key", key.Name, "cap", key.Cap, "allow", key.Allow, "via", s.adminVia(r))
-	writeJSON(w, http.StatusCreated, CreateKeyResponse{Key: key, Secret: secret})
+	s.Log.Info("admin key created", "key", key.Name, "cap", key.Cap, "allow", key.Allow, "capture", key.Capture, "via", s.adminVia(r))
+	writeJSON(w, http.StatusCreated, CreateKeyResponse{
+		Key:    AdminKey{KeyInfo: KeyInfo{Key: key}, Capture: key.Capture},
+		Secret: secret,
+	})
 }
 
 func (s *Server) revokeKey(w http.ResponseWriter, r *http.Request) {
@@ -135,6 +163,39 @@ func (s *Server) allowKey(w http.ResponseWriter, r *http.Request) {
 	}
 	s.Log.Info("admin key allow updated", "key", name, "allow", req.Allow, "via", s.adminVia(r))
 	w.WriteHeader(http.StatusNoContent)
+}
+
+type CaptureRequest struct {
+	Capture bool `json:"capture"`
+}
+
+type AdminKeyResponse struct {
+	Key AdminKey `json:"key"`
+}
+
+func (s *Server) captureKey(w http.ResponseWriter, r *http.Request) {
+	var req CaptureRequest
+	if !readJSON(w, r, &req) {
+		return
+	}
+	name := r.PathValue("name")
+	if err := s.Keys.SetCapture(r.Context(), name, req.Capture); err != nil {
+		s.writeFailure(w, r, err)
+		return
+	}
+	s.Log.Info("admin key capture updated", "key", name, "capture", req.Capture, "via", s.adminVia(r))
+	list, err := s.keysInfo(r.Context(), s.Now())
+	if err != nil {
+		s.writeFailure(w, r, err)
+		return
+	}
+	for _, k := range list {
+		if k.Name == name && k.RevokedAt.IsZero() {
+			writeJSON(w, http.StatusOK, AdminKeyResponse{Key: AdminKey{KeyInfo: k, Capture: k.Key.Capture}})
+			return
+		}
+	}
+	writeError(w, http.StatusNotFound, fmt.Sprintf("no active key %q", name))
 }
 
 // A claude login finishes with the pasted code#state, a codex or grok one by

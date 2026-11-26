@@ -18,6 +18,7 @@ Non-goals: format translation, scheduling local models, public internet exposure
 cmd/raidho            serve and hash-password; every other command goes to internal/cli
 internal/cli          the CLI, a client of the JSON API
 internal/store        SQLite (ncruces/go-sqlite3), migrations by PRAGMA user_version
+internal/capture      admin-only per-key payload capture SQLite store (zstd blob dedup)
 internal/keys         client keys
 internal/pool         accounts, health, cooldowns, session and key affinity
 internal/upstream     claude, codex, grok, static; identity constants in ids.go
@@ -37,9 +38,9 @@ clients/pi            the extension that makes raidho a provider in pi and omp
 
 - **Listener:** `127.0.0.1:<port>` behind a TLS reverse proxy on a private network, e.g. nginx on a tailnet as `raidho.example.com`.
 - **Host and origin:** with a hostname configured, requests for any other `Host` except `localhost`, `127.0.0.1` and `::1` get 421; without one, the reverse proxy is trusted to route by name. Every route goes through `http.CrossOriginProtection`: cross-origin browser requests other than GET, HEAD and OPTIONS get 403. No CORS headers.
-- **Client keys** (`/v1/*`, `/messages*`): `raidho_` + 32 bytes from the OS CSPRNG, hex. Only the SHA-256 is stored; the key is shown once. Accepted from `Authorization: Bearer` or `x-api-key`, either one. Each key has a name, created/revoked times, a cap on its requests in flight (default 16) and the models it may use.
+- **Client keys** (`/v1/*`, `/messages*`): `raidho_` + 32 bytes from the OS CSPRNG, hex. Only the SHA-256 is stored; the key is shown once. Accepted from `Authorization: Bearer` or `x-api-key`, either one. Each key has a name, created/revoked times, a cap on its requests in flight (default 16), the models it may use, and an admin-only payload capture flag (off by default).
 - **Key models:** a comma-separated list of `UPSTREAM` or `UPSTREAM/MODEL` rules, `MODEL` being the id the upstream lists and `*` matching any run of characters in either part: `claude`, `claude/claude-opus-*`, `unlid/glm-*`, `*/gpt-5*-mini`. `*` alone, the default, allows every model. A model outside the rules gets what an unknown model gets, 404 `model_not_found`, and the ledger records `model_not_allowed`: on a 403, or on another code, harnesses retry, fall back to another provider or report a failed login. `GET /v1/models` lists only what the key allows, so a harness that discovers its models from the router sees exactly its key's.
-- **Viewer** (`/`, `/api/*` GET): no login. Shows accounts by alias, never their e-mail.
+- **Viewer** (`/`, `/api/*` GET): no login. Shows accounts by alias, never their e-mail, and never exposes per-key capture state or payloads.
 - **Admin** (`/admin`, `/api/admin/*`): a password login page. The password's argon2id hash comes from the environment, a `*_FILE` path, or systemd `LoadCredential`; a login sets an HttpOnly, Secure, SameSite=Strict session cookie for 12 h; failed logins are throttled. The CLI uses a separate admin token (hash supplied the same way) as a Bearer.
 
 ## Client routes
@@ -136,6 +137,16 @@ input, cache_read, cache_write, cache_write_long, output, reasoning, cost_micros
 - `count_tokens` records no tokens.
 - Request counts use `COUNT(DISTINCT request_id)`. Rows are kept 730 days by default (`--retention-days`).
 
+## Capture
+
+Optional per-key payload capture, off by default and strictly admin-only (never surfaced on `/api/keys`, `/`, or logs).
+
+- **Per-key toggle:** enabled at creation (`POST /api/admin/keys` with `"capture": true`) or toggled live via `POST /api/admin/keys/{name}/capture` (`{"capture": true|false}`). Toggles apply immediately to new requests; requests already in flight keep their request-start snapshot. `GET /api/admin/keys` includes `"capture"`; public `GET /api/keys` never does.
+- **Scope:** captures every upstream attempt (2xx streaming/non-streaming, non-2xx error bodies, and prepare/network/refresh failures) for keys with capture enabled, skipping `count_tokens`. Stores the client request body and credential-free headers (plus sanitized response headers stripping `Set-Cookie`, `anthropic-organization-id`, and `openai-organization`).
+- **Storage (`<state-dir>/captures.db`):** separate 0600 SQLite database (WAL, `auto_vacuum=INCREMENTAL`, `WITHOUT ROWID` blob references), written asynchronously by a single writer goroutine behind a 256 MiB byte-budgeted queue (overflows increment `raidho_capture_dropped_total`; responses are tapped up to 32 MiB on the hot path with zero allocation when capture is off). Requests are deduplicated at element granularity (`system[]`, `tools[]`, `messages[]`/`input[]`, plus recursive base64 attachments) into content-addressed zstd blobs; raw wire responses/SSE are stored compressed and assembled on read (`show`/`export`, with `?raw=1` optionally including the raw stream).
+- **Retention:** pruned daily alongside the ledger via `--capture-retention-days` (default `90`, `0` disables age expiry) and `--capture-max-gb` (default `0`, unlimited; measured by live SQLite pages), or on demand via `POST /api/admin/captures/prune`. Excluded from `router.db` backups.
+- **Admin API:** `GET /api/admin/captures` (paginated summaries filtered by `key`, `model`, `session`, `request_id`, `outcome`, `from`, `to`, `since`, `before`, `limit`), `GET /api/admin/captures/{id}` (numeric capture ID or all attempts for a `request_id`, optional `?raw=1`), `GET /api/admin/captures/stats`, `GET /api/admin/captures/export` (streaming NDJSON with keyset pagination and optional `?raw=1`), `POST /api/admin/captures/prune`.
+
 ## Dashboard
 
 Plain HTML, CSS and a little JS embedded in the binary; fonts vendored (IBM Plex Sans, IBM Plex Mono). Dark ink-indigo palette by default and a light counterpart behind a header toggle, brass rules, verdigris/amber/rust states, element glyph per upstream kind (fire claude, water codex, aether grok, air API key, earth local). The mark is the rune ᚱ centered in a ring with three small circles on it; the login page draws it in. Numbers in mono, tables first, no decoration that carries no data.
@@ -148,7 +159,7 @@ Plain HTML, CSS and a little JS embedded in the binary; fonts vendored (IBM Plex
 - **Models (overview):** horizontal provider tabs (each upstream with its element glyph and model count, plus `all` when multiple upstreams exist, showing the active upstream's formats in the header and remembering the selected tab across reloads) above a fixed-height scrollable table with a sticky header so switching tabs or filtering never shifts the page. Lists models sorted by release date descending (undated after dated, id tie-breaker) with redundant `<upstream>/` prefixes stripped on single-provider tabs (full ids stay in tooltips, search and the `all` tab alongside formats), release date, context, price per million tokens (a dash without a known price, tagged `free` when all its rates are zero) and today's requests and cost. Models the upstream serves but keeps out of its own list come last, dimmed and tagged `hidden`, and do not count toward the tab total. A filter updates every tab's match count live and surfaces cross-provider matches in `all` when the active provider has none.
 - **Models (tab):** every model under its upstream (headed with its formats), sorted by release date descending (hidden last), in a fixed-layout table (horizontally scrollable below 820 px): id, display name where it says more than the id (hidden below 1200 px), release date, limits, prices and today's use. Long ids and names truncate with ellipsis and full tooltips so every column fits without clipping.
 - **Usage:** a 52-week daily activity heatmap calendar (via `/api/usage/heatmap`, toggleable between `$` and `tok`, respecting active key/model/account filters; clicking a day focuses the time range to that local day), above filters by time, key, model and account, grouping by any of them or by day, and per-request detail.
-- **Admin:** keys (create, revoke, models, in-flight cap), accounts (enroll, alias, enable, disable, re-login, remove, refresh quota), static upstreams (add, edit, remove), refresh models and prices.
+- **Admin:** keys (create, revoke, models, in-flight cap, capture toggle, aggregate capture stats), accounts (enroll, alias, enable, disable, re-login, remove, refresh quota), static upstreams (add, edit, remove), refresh models and prices.
 
 Between its 10 s polls, which stay the source of truth, the overview updates the in-flight count and peak from the live stream. Usage and Requests take a quick or absolute time range kept in the URL hash, and every list tab has a row search that `/` focuses.
 
@@ -157,7 +168,7 @@ Between its 10 s polls, which stay the source of truth, the overview updates the
 The same binary: `raidho <noun> <verb> [flags]`, talking to the server's JSON API at `--url`, else `RAIDHO_URL`, else `http://127.0.0.1:8484`. Admin commands send `RAIDHO_ADMIN_TOKEN` as a Bearer. Every command takes `--json`; human output is aligned tables. `--help` on every level explains what each command shows. Exit status: 0; 1 when the server or the network reports an error; 2 for a bad command line or a missing admin token.
 
 ```
-raidho serve [--listen A] [--hostname H] [--state-dir D] [--retention-days N]
+raidho serve [--listen A] [--hostname H] [--state-dir D] [--retention-days N] [--capture-retention-days N] [--capture-max-gb F]
 raidho hash-password                read a password on stdin, print its argon2id hash
 raidho status                       pool summary, like the overview
 raidho usage [--since 24h] [--by key|model|account|day] [--key K] [--model M] [--account A]
@@ -165,7 +176,8 @@ raidho requests [--since 1h] [--key K] [--model M] [--account A] [--limit 50] [-
 raidho live [--last 10]             tail the live feed
 raidho models [refresh]
 raidho accounts [add claude|codex|grok [--alias NAME] | alias ID NAME | enable|disable|relogin|remove ID | refresh [ID]]
-raidho keys [create NAME [--cap N] [--allow RULES] | revoke NAME | cap NAME N | allow NAME RULES]
+raidho keys [--admin | create NAME [--cap N] [--allow RULES] [--capture] | revoke NAME | cap NAME N | allow NAME RULES | capture NAME on|off]
+raidho captures [list | show ID [--raw] | export [--key K] [--model M] [--session S] [--request-id ID] [--outcome O] [--since D] [--from T] [--to T] [--limit N] [--raw] [--out PATH] | stats | prune [--days N] [--max-gb F]]
 raidho upstreams [add NAME --base-url U [--auth bearer|x-api-key|none] [--formats chat,responses,messages] [--price-provider P] | edit NAME [--base-url U] [--auth ...] [--formats ...] [--price-provider P] [--read-key] | remove NAME]
 raidho prices [refresh]
 ```
@@ -199,19 +211,20 @@ raidho prices [refresh]
 | `--hostname` | `RAIDHO_HOSTNAME` | none: any `Host` |
 | `--state-dir` | `RAIDHO_STATE_DIR` | `$XDG_STATE_HOME/raidho`, else `~/.local/state/raidho` |
 | `--retention-days` | `RAIDHO_RETENTION_DAYS` | 730 |
+| `--capture-retention-days` | `RAIDHO_CAPTURE_RETENTION_DAYS` | 90 (`0` disables age expiry) |
+| `--capture-max-gb` | `RAIDHO_CAPTURE_MAX_GB` | 0 (unlimited) |
 | | `RAIDHO_ADMIN_PASSWORD_HASH`, `RAIDHO_ADMIN_PASSWORD_HASH_FILE` (or `$CREDENTIALS_DIRECTORY/admin_password_hash`) | none: no password login |
 | | `RAIDHO_ADMIN_TOKEN_HASH`, `RAIDHO_ADMIN_TOKEN_HASH_FILE` (or `$CREDENTIALS_DIRECTORY/admin_token_hash`) | none: no admin token |
 | | `RAIDHO_CLAUDE_API_URL`, `RAIDHO_CLAUDE_AUTH_URL`, `RAIDHO_CODEX_API_URL`, `RAIDHO_CODEX_AUTH_URL`, `RAIDHO_GROK_API_URL` (also replaces the billing host), `RAIDHO_GROK_AUTH_URL`, `RAIDHO_MODELS_DEV_URL` | the real services; tests point them at mocks |
 
-- **NixOS module** `services.raidho`: `enable`, `package`, `listen` (default `127.0.0.1:8484`), `hostname` (default null), `retentionDays` (default 730), `environmentFile`, `adminPasswordHashFile` and `adminTokenHashFile` (typed as `str` so secret paths are never copied into the Nix store; the hash files are loaded via systemd `LoadCredential`). The service runs as a static system user `raidho:raidho` with `StateDirectory` (0700) and systemd hardening; the CLI goes on the system path.
-- **Backup:** copy `router.db` with `sqlite3 .backup` while it runs.
-- **Health:** `/healthz`; `/metrics` in Prometheus text: accounts by upstream and state, attempts in flight, attempts by upstream and outcome, tokens by upstream and class, cost by upstream, OAuth refresh failures by error, and drift counters (401/403 surviving a refresh, Claude 429 without unified headers, "Third-party apps" 400s, org-disabled 401/403s, gate rejections of `claude-cli/` agents, Claude and Grok refresh errors other than `invalid_grant`, completed streams without usage, catalog and price fetch failures).
+- **NixOS module** `services.raidho`: `enable`, `package`, `listen` (default `127.0.0.1:8484`), `hostname` (default null), `retentionDays` (default 730), `captureRetentionDays` (default 90), `captureMaxGB` (default 0), `environmentFile`, `adminPasswordHashFile` and `adminTokenHashFile` (typed as `str` so secret paths are never copied into the Nix store; the hash files are loaded via systemd `LoadCredential`). The service runs as a static system user `raidho:raidho` with `StateDirectory` (0700) and systemd hardening; the CLI goes on the system path.
+- **Backup:** copy `router.db` with `sqlite3 .backup` while it runs (`captures.db` is excluded).
+- **Health:** `/healthz`; `/metrics` in Prometheus text: accounts by upstream and state, attempts in flight, attempts by upstream and outcome, tokens by upstream and class, cost by upstream, OAuth refresh failures by error, dropped captures (`raidho_capture_dropped_total`), and drift counters (401/403 surviving a refresh, Claude 429 without unified headers, "Third-party apps" 400s, org-disabled 401/403s, gate rejections of `claude-cli/` agents, Claude and Grok refresh errors other than `invalid_grant`, completed streams without usage, catalog and price fetch failures).
 - **Limits:** 64 MiB request body, 10 s connect timeout, no stream timeout, upstream canceled when the client disconnects. Logs never contain bodies, keys or tokens.
 - **Tests:** unit tests per package against recorded requests and responses; a NixOS VM test against mock upstreams.
 
 ## Later
 
-- Prompt capture: per key, off by default, admin-only, its own SQLite file with retention.
 - Secret scrubbing: Gitleaks rules; detect and alert, optionally block; never rewrite.
 - Codex's own model catalog at a `model_catalog_url`, so its model picker follows the key.
 

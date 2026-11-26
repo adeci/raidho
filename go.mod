@@ -3,6 +3,7 @@ module github.com/adeci/raidho
 go 1.27
 
 require (
+	github.com/klauspost/compress v1.20.5
 	github.com/ncruces/go-sqlite3 v0.38.0
 	golang.org/x/crypto v0.59.0
 )

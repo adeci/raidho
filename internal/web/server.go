@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"log/slog"
 	"net"
@@ -17,6 +18,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/adeci/raidho/internal/capture"
 	"github.com/adeci/raidho/internal/catalog"
 	"github.com/adeci/raidho/internal/keys"
 	"github.com/adeci/raidho/internal/ledger"
@@ -41,6 +43,11 @@ type Deps struct {
 	AdminTokenHash    string
 
 	Store   *store.Store
+	Capture *capture.Store
+	// Default prune parameters when POST /api/admin/captures/prune omits them.
+	CaptureRetentionDays int
+	CaptureMaxGB         float64
+
 	Keys    *keys.Keys
 	Pool    *pool.Pool
 	Catalog *catalog.Catalog
@@ -124,10 +131,17 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/admin/logout", s.logout)
 	mux.HandleFunc("GET /api/admin/session", s.admin(s.session))
 	mux.HandleFunc("GET /api/admin/accounts", s.admin(s.adminAccounts))
+	mux.HandleFunc("GET /api/admin/keys", s.admin(s.adminKeyList))
 	mux.HandleFunc("POST /api/admin/keys", s.admin(s.createKey))
 	mux.HandleFunc("POST /api/admin/keys/{name}/revoke", s.admin(s.revokeKey))
 	mux.HandleFunc("POST /api/admin/keys/{name}/cap", s.admin(s.capKey))
 	mux.HandleFunc("POST /api/admin/keys/{name}/allow", s.admin(s.allowKey))
+	mux.HandleFunc("POST /api/admin/keys/{name}/capture", s.admin(s.captureKey))
+	mux.HandleFunc("GET /api/admin/captures", s.admin(s.listCaptures))
+	mux.HandleFunc("GET /api/admin/captures/stats", s.admin(s.captureStats))
+	mux.HandleFunc("GET /api/admin/captures/export", s.admin(s.exportCaptures))
+	mux.HandleFunc("GET /api/admin/captures/{id}", s.admin(s.getCapture))
+	mux.HandleFunc("POST /api/admin/captures/prune", s.admin(s.pruneCaptures))
 	mux.HandleFunc("POST /api/admin/logins", s.admin(s.startLogin))
 	mux.HandleFunc("POST /api/admin/logins/{id}", s.admin(s.finishLogin))
 	mux.HandleFunc("POST /api/admin/accounts/refresh-quota", s.admin(s.refreshAllQuotas))
@@ -284,6 +298,16 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 	json.NewEncoder(w).Encode(v)
 }
 
+func writeJSONNoEscape(w http.ResponseWriter, status int, v any) {
+	h := w.Header()
+	h.Set("Content-Type", "application/json")
+	h.Set("Cache-Control", "no-store")
+	w.WriteHeader(status)
+	enc := json.NewEncoder(w)
+	enc.SetEscapeHTML(false)
+	enc.Encode(v)
+}
+
 func writeError(w http.ResponseWriter, status int, message string) {
 	writeJSON(w, status, map[string]string{"error": message})
 }
@@ -293,10 +317,12 @@ func writeError(w http.ResponseWriter, status int, message string) {
 // returned raw to callers.
 func (s *Server) writeFailure(w http.ResponseWriter, r *http.Request, err error) {
 	switch {
-	case errors.Is(err, store.ErrNotFound), errors.Is(err, pool.ErrUnknownAccount):
+	case errors.Is(err, store.ErrNotFound), errors.Is(err, pool.ErrUnknownAccount), errors.Is(err, capture.ErrNotFound):
 		writeError(w, http.StatusNotFound, err.Error())
 	case errors.Is(err, store.ErrExists):
 		writeError(w, http.StatusConflict, err.Error())
+	case errors.Is(err, capture.ErrClosed):
+		writeError(w, http.StatusServiceUnavailable, "capture store unavailable")
 	default:
 		s.Log.Error("request failed", "method", r.Method, "path", r.URL.Path, "err", err)
 		writeError(w, http.StatusInternalServerError, "internal server error")
@@ -307,6 +333,22 @@ func readJSON(w http.ResponseWriter, r *http.Request, v any) bool {
 	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(v); err != nil {
+		writeError(w, http.StatusBadRequest, "request body: "+err.Error())
+		return false
+	}
+	return true
+}
+
+func readOptionalJSON(w http.ResponseWriter, r *http.Request, v any) bool {
+	if r.Body == nil {
+		return true
+	}
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(v); err != nil {
+		if errors.Is(err, io.EOF) {
+			return true
+		}
 		writeError(w, http.StatusBadRequest, "request body: "+err.Error())
 		return false
 	}

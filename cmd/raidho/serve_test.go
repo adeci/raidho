@@ -18,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/adeci/raidho/internal/capture"
 	"github.com/adeci/raidho/internal/catalog"
 	"github.com/adeci/raidho/internal/ledger"
 	"github.com/adeci/raidho/internal/metrics"
@@ -487,22 +488,52 @@ func TestUpkeepLoopUsesInjectedClock(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	capStore, err := capture.Open(ctx, filepath.Join(dir, "captures.db"), capture.Options{
+		Log: log,
+		Now: func() time.Time { return fakeNow },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer capStore.Close()
+	if !capStore.Enqueue(capture.Pending{
+		TS: time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC), RequestID: "cap-old",
+		Route: "chat", Format: "chat", Status: 200, Outcome: "completed",
+		ReqBody: []byte(`{"model":"m","messages":[]}`), RespBody: []byte(`{"ok":true}`),
+	}) || !capStore.Enqueue(capture.Pending{
+		TS: fakeNow.AddDate(0, 0, -5), RequestID: "cap-keep",
+		Route: "chat", Format: "chat", Status: 200, Outcome: "completed",
+		ReqBody: []byte(`{"model":"m","messages":[]}`), RespBody: []byte(`{"ok":true}`),
+	}) {
+		t.Fatal("enqueue captures failed")
+	}
+	if err := capStore.Flush(ctx); err != nil {
+		t.Fatal(err)
+	}
+
 	done := make(chan struct{})
 	go func() {
-		upkeepLoop(ctx, log, st, pl, 30, func() time.Time { return fakeNow })
+		upkeepLoop(ctx, log, st, capStore, pl, 30, 30, 0, func() time.Time { return fakeNow })
 		close(done)
 	}()
 
 	// Wait briefly for the initial prune() to complete, then cancel the loop.
-	deadline := time.Now().Add(2 * time.Second)
+	deadline := time.Now().Add(10 * time.Second)
 	for time.Now().Before(deadline) {
 		rows, err := led.Attempts(ctx, ledger.Filter{Since: time.Date(2019, 1, 1, 0, 0, 0, 0, time.UTC), Until: fakeNow.Add(time.Hour)}, 0, 10)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if len(rows) == 1 {
+		caps, err := capStore.List(ctx, capture.Filter{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(rows) == 1 && len(caps) == 1 {
 			if rows[0].RequestID != "keep" {
 				t.Fatalf("remaining row = %q, want keep", rows[0].RequestID)
+			}
+			if caps[0].RequestID != "cap-keep" {
+				t.Fatalf("remaining capture = %q, want cap-keep", caps[0].RequestID)
 			}
 			cancel()
 			<-done
@@ -681,7 +712,7 @@ func TestUpkeepLoopBootPoll(t *testing.T) {
 
 	done := make(chan struct{})
 	go func() {
-		upkeepLoop(ctx, log, st, pl, 30, clock)
+		upkeepLoop(ctx, log, st, nil, pl, 30, 0, 0, clock)
 		close(done)
 	}()
 
@@ -698,5 +729,57 @@ func TestUpkeepLoopBootPoll(t *testing.T) {
 	}
 	if got := freshPolled.Load(); got != 0 {
 		t.Fatalf("fresh boot polls = %d, want 0 (skip restart storm)", got)
+	}
+}
+
+func TestParseConfigCaptureFlags(t *testing.T) {
+	getenv := func(m map[string]string) func(string) string {
+		return func(k string) string { return m[k] }
+	}
+
+	// Defaults: 90 days, unlimited (0 GiB).
+	cfg, err := parseConfigEnv(nil, getenv(nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.captureRetentionDays != 90 || cfg.captureMaxGB != 0 {
+		t.Fatalf("defaults = days:%d maxGB:%v, want 90/0", cfg.captureRetentionDays, cfg.captureMaxGB)
+	}
+
+	// Env vars override defaults; flags override env vars.
+	cfg, err = parseConfigEnv(nil, getenv(map[string]string{
+		"RAIDHO_CAPTURE_RETENTION_DAYS": "0",
+		"RAIDHO_CAPTURE_MAX_GB":         "12.5",
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.captureRetentionDays != 0 || cfg.captureMaxGB != 12.5 {
+		t.Fatalf("env = days:%d maxGB:%v, want 0/12.5", cfg.captureRetentionDays, cfg.captureMaxGB)
+	}
+
+	cfg, err = parseConfigEnv([]string{"--capture-retention-days", "14", "--capture-max-gb", "4.25"}, getenv(map[string]string{
+		"RAIDHO_CAPTURE_RETENTION_DAYS": "30",
+		"RAIDHO_CAPTURE_MAX_GB":         "10",
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.captureRetentionDays != 14 || cfg.captureMaxGB != 4.25 {
+		t.Fatalf("flags = days:%d maxGB:%v, want 14/4.25", cfg.captureRetentionDays, cfg.captureMaxGB)
+	}
+
+	// Reject negative values and non-numeric env vars.
+	if _, err := parseConfigEnv([]string{"--capture-retention-days", "-1"}, getenv(nil)); err == nil {
+		t.Error("expected error for negative --capture-retention-days")
+	}
+	if _, err := parseConfigEnv([]string{"--capture-max-gb", "-1"}, getenv(nil)); err == nil {
+		t.Error("expected error for negative --capture-max-gb")
+	}
+	if _, err := parseConfigEnv(nil, getenv(map[string]string{"RAIDHO_CAPTURE_RETENTION_DAYS": "abc"})); err == nil {
+		t.Error("expected error for bad RAIDHO_CAPTURE_RETENTION_DAYS")
+	}
+	if _, err := parseConfigEnv(nil, getenv(map[string]string{"RAIDHO_CAPTURE_MAX_GB": "NaN"})); err == nil {
+		t.Error("expected error for NaN RAIDHO_CAPTURE_MAX_GB")
 	}
 }

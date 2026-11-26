@@ -3,6 +3,7 @@ package metrics
 import (
 	"bytes"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -52,5 +53,37 @@ func TestForgetUpstream(t *testing.T) {
 	}
 	if strings.Contains(out, Tokens) || strings.Contains(out, CostMicros) {
 		t.Errorf("empty metric families were not pruned:\n%s", out)
+	}
+	if !strings.Contains(out, "raidho_capture_dropped_total 0") {
+		t.Errorf("ForgetUpstream dropped raidho_capture_dropped_total:\n%s", out)
+	}
+}
+
+func TestCaptureDropped(t *testing.T) {
+	r := New()
+	var buf bytes.Buffer
+	if err := r.Write(&buf, nil); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(buf.String(), "raidho_capture_dropped_total 0\n") {
+		t.Fatalf("missing initial capture dropped counter:\n%s", buf.String())
+	}
+
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() {
+			for range 100 {
+				r.CaptureDropped()
+			}
+		})
+	}
+	wg.Wait()
+
+	buf.Reset()
+	if err := r.Write(&buf, nil); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(buf.String(), "raidho_capture_dropped_total 800\n") {
+		t.Fatalf("capture dropped counter mismatch:\n%s", buf.String())
 	}
 }

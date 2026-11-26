@@ -138,6 +138,14 @@ func (c *client) doCall(parentCtx, reqCtx context.Context, method, path string, 
 	return data, nil
 }
 
+func (c *client) openStream(ctx context.Context, path, accept string) (io.ReadCloser, error) {
+	resp, err := c.send(ctx, ctx, http.MethodGet, path, nil, accept)
+	if err != nil {
+		return nil, err
+	}
+	return resp.Body, nil
+}
+
 type event struct {
 	name string
 	data []byte

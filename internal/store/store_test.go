@@ -236,3 +236,62 @@ func TestPrune(t *testing.T) {
 		t.Fatalf("pruned %d, %v; want 2", n, err)
 	}
 }
+
+func TestMigrateKeyCaptureAndToggle(t *testing.T) {
+	ctx := context.Background()
+	all := migrations
+	defer func() { migrations = all }()
+	migrations = all[:2]
+	st, path := open(t)
+	now := time.UnixMilli(1763800000000)
+	if _, err := st.DB().ExecContext(ctx,
+		`INSERT INTO keys (name, hash, created_at, inflight_cap, allow) VALUES ('legacy', X'01020304', ?, 16, '*')`,
+		ms(now)); err != nil {
+		t.Fatal(err)
+	}
+	st.Close()
+
+	migrations = all
+	st, err := Open(ctx, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if v := version(t, st); v != len(migrations) {
+		t.Fatalf("version = %d; want %d", v, len(migrations))
+	}
+
+	list, err := st.Keys(ctx)
+	if err != nil || len(list) != 1 || list[0].Name != "legacy" || list[0].Capture {
+		t.Fatalf("legacy keys after v3 migration = %+v, %v", list, err)
+	}
+
+	if _, err := st.InsertKey(ctx, Key{
+		Name: "captured", Hash: []byte{5, 6, 7, 8}, CreatedAt: now, Cap: 8, Allow: []string{"*"}, Capture: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SetKeyCapture(ctx, "legacy", true); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SetKeyCapture(ctx, "captured", false); err != nil {
+		t.Fatal(err)
+	}
+	list, err = st.Keys(ctx)
+	if err != nil || len(list) != 2 {
+		t.Fatalf("keys = %+v, %v", list, err)
+	}
+	if !list[0].Capture || list[1].Capture {
+		t.Fatalf("capture flags = [%v, %v], want [true, false]", list[0].Capture, list[1].Capture)
+	}
+
+	if err := st.RevokeKey(ctx, "legacy", now); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SetKeyCapture(ctx, "legacy", false); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("SetKeyCapture on revoked key = %v, want ErrNotFound", err)
+	}
+	if err := st.SetKeyCapture(ctx, "missing", true); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("SetKeyCapture on missing key = %v, want ErrNotFound", err)
+	}
+}

@@ -102,4 +102,7 @@ ALTER TABLE models ADD COLUMN facts TEXT NOT NULL DEFAULT ''; -- JSON, see model
 UPDATE attempts SET cost_micros = NULL
 	WHERE upstream IN (SELECT name FROM static_upstreams WHERE price_provider = '');
 `,
+	`
+ALTER TABLE keys ADD COLUMN capture INTEGER NOT NULL DEFAULT 0;
+`,
 }

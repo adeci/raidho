@@ -16,12 +16,17 @@ type Key struct {
 	RevokedAt time.Time // zero while active
 	Cap       int
 	Allow     []string
+	Capture   bool
 }
 
 func (s *Store) InsertKey(ctx context.Context, k Key) (int64, error) {
+	capture := 0
+	if k.Capture {
+		capture = 1
+	}
 	res, err := s.db.ExecContext(ctx,
-		`INSERT INTO keys (name, hash, created_at, inflight_cap, allow) VALUES (?, ?, ?, ?, ?)`,
-		k.Name, k.Hash, ms(k.CreatedAt), k.Cap, strings.Join(k.Allow, ","))
+		`INSERT INTO keys (name, hash, created_at, inflight_cap, allow, capture) VALUES (?, ?, ?, ?, ?, ?)`,
+		k.Name, k.Hash, ms(k.CreatedAt), k.Cap, strings.Join(k.Allow, ","), capture)
 	if isUnique(err) {
 		return 0, fmt.Errorf("key %q: %w", k.Name, ErrExists)
 	}
@@ -46,9 +51,18 @@ func (s *Store) SetKeyAllow(ctx context.Context, name string, allow []string) er
 		`UPDATE keys SET allow = ? WHERE name = ? AND revoked_at IS NULL`, strings.Join(allow, ","), name)
 }
 
+func (s *Store) SetKeyCapture(ctx context.Context, name string, capture bool) error {
+	v := 0
+	if capture {
+		v = 1
+	}
+	return s.update(ctx, "set key capture",
+		`UPDATE keys SET capture = ? WHERE name = ? AND revoked_at IS NULL`, v, name)
+}
+
 func (s *Store) Keys(ctx context.Context) ([]Key, error) {
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT id, name, hash, created_at, revoked_at, inflight_cap, allow FROM keys ORDER BY id`)
+		`SELECT id, name, hash, created_at, revoked_at, inflight_cap, allow, capture FROM keys ORDER BY id`)
 	if err != nil {
 		return nil, fmt.Errorf("list keys: %w", err)
 	}
@@ -59,10 +73,11 @@ func (s *Store) Keys(ctx context.Context) ([]Key, error) {
 		var created int64
 		var revoked sql.NullInt64
 		var allow string
-		if err := rows.Scan(&k.ID, &k.Name, &k.Hash, &created, &revoked, &k.Cap, &allow); err != nil {
+		var capture int
+		if err := rows.Scan(&k.ID, &k.Name, &k.Hash, &created, &revoked, &k.Cap, &allow, &capture); err != nil {
 			return nil, fmt.Errorf("list keys: %w", err)
 		}
-		k.CreatedAt, k.RevokedAt, k.Allow = fromMS(created), nullMS(revoked), strings.Split(allow, ",")
+		k.CreatedAt, k.RevokedAt, k.Allow, k.Capture = fromMS(created), nullMS(revoked), strings.Split(allow, ","), capture != 0
 		keys = append(keys, k)
 	}
 	return keys, rows.Err()

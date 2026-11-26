@@ -9,12 +9,15 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/adeci/raidho/internal/capture"
 	"github.com/adeci/raidho/internal/catalog"
 	"github.com/adeci/raidho/internal/keys"
 	"github.com/adeci/raidho/internal/ledger"
@@ -108,10 +111,70 @@ var fixtures = map[string]any{
 			Account: web.Account{View: pool.View{Key: pool.Key{Upstream: "local"}, Kind: upstream.KindStatic, Alias: "local", State: pool.Healthy}, Auth: "none"},
 		},
 	}},
-	"POST /api/admin/keys":               web.CreateKeyResponse{Key: keys.Key{Name: "ci", Cap: 4, Allow: []string{"claude/*"}}, Secret: "raidho_" + strings.Repeat("ab", 32)},
-	"POST /api/admin/keys/ci/revoke":     nil,
-	"POST /api/admin/keys/ci/cap":        nil,
-	"POST /api/admin/keys/ci/allow":      nil,
+	"GET /api/admin/keys": web.AdminKeysResponse{Now: now, Keys: []web.AdminKey{
+		{
+			KeyInfo: web.KeyInfo{
+				Key:        keys.Key{ID: 1, Name: "ci", CreatedAt: time.Date(2026, 11, 20, 9, 30, 0, 0, time.Local), Cap: 16, Allow: []string{"claude/*", "unlid/glm-*"}, InFlight: 1},
+				LastUsedAt: now.Add(-5 * time.Minute),
+				Today:      ledger.Totals{Requests: 12, CostMicros: 1_500_000},
+				Month:      ledger.Totals{Requests: 340, CostMicros: 41_000_000, Unpriced: 2},
+			},
+			Capture: true,
+		},
+		{
+			KeyInfo: web.KeyInfo{
+				Key: keys.Key{ID: 2, Name: "old", CreatedAt: time.Date(2026, 10, 1, 8, 0, 0, 0, time.Local), RevokedAt: time.Date(2026, 11, 1, 10, 0, 0, 0, time.Local), Cap: 4, Allow: []string{"*"}},
+			},
+		},
+	}},
+	"POST /api/admin/keys": web.CreateKeyResponse{
+		Key:    web.AdminKey{KeyInfo: web.KeyInfo{Key: keys.Key{Name: "ci", Cap: 4, Allow: []string{"claude/*"}}}},
+		Secret: "raidho_" + strings.Repeat("ab", 32),
+	},
+	"POST /api/admin/keys/ci/revoke":  nil,
+	"POST /api/admin/keys/ci/cap":     nil,
+	"POST /api/admin/keys/ci/allow":   nil,
+	"POST /api/admin/keys/ci/capture": web.AdminKeyResponse{Key: web.AdminKey{KeyInfo: web.KeyInfo{Key: keys.Key{Name: "ci", Cap: 16, Allow: []string{"*"}}}, Capture: true}},
+	"GET /api/admin/captures": web.CapturesResponse{
+		NextBefore: 41,
+		Captures: []capture.Summary{
+			{
+				ID: 42, TS: now, RequestID: "0123456789abcdef", KeyID: 1, KeyName: "ci",
+				Route: "messages", Format: "messages", Model: "claude-opus-5-5", Upstream: "claude", Account: "work",
+				StickyKey: "sess-1", Stream: true, Status: 200, Outcome: "completed",
+				TTFTMS: 900, DurationMS: 4100, InTok: 1200, CacheReadTok: 80000, CacheWriteTok: 500, OutTok: 950,
+				CostMicros: 61_000, ReqRawBytes: 4096, RespRawBytes: 8192,
+			},
+		},
+	},
+	"GET /api/admin/captures/42": web.CaptureResponse{
+		Capture: capture.Record{
+			Summary: capture.Summary{
+				ID: 42, TS: now, RequestID: "0123456789abcdef", KeyID: 1, KeyName: "ci",
+				Route: "messages", Format: "messages", Model: "claude-opus-5-5", Upstream: "claude", Account: "work",
+				StickyKey: "sess-1", Stream: true, Status: 200, Outcome: "completed",
+				TTFTMS: 900, DurationMS: 4100, InTok: 1200, CacheReadTok: 80000, CacheWriteTok: 500, OutTok: 950,
+				CostMicros: 61_000, ReqRawBytes: 4096, RespRawBytes: 8192,
+			},
+			Request:     json.RawMessage(`{"model":"claude-opus-5-5","messages":[{"role":"user","content":"<system-reminder>hi</system-reminder>"}]}`),
+			Response:    json.RawMessage(`{"id":"msg_1","content":[{"type":"text","text":"hello"}]}`),
+			RawResponse: "event: message_stop\ndata: {}\n\n",
+		},
+	},
+	"GET /api/admin/captures/req-multi": web.RequestCapturesResponse{
+		RequestID: "req-multi",
+		Captures: []capture.Record{
+			{Summary: capture.Summary{ID: 10, TS: now, RequestID: "req-multi", KeyName: "ci", Model: "claude-opus-5-5", Upstream: "claude", Account: "a1", Status: 503, Outcome: "failed", ErrorCode: "overloaded"}},
+			{Summary: capture.Summary{ID: 11, TS: now, RequestID: "req-multi", KeyName: "ci", Model: "claude-opus-5-5", Upstream: "claude", Account: "a2", Status: 200, Outcome: "completed"}},
+		},
+	},
+	"GET /api/admin/captures/stats": capture.Stats{
+		Captures: 42, Blobs: 120, RawBytes: 10 << 20, StoredBytes: 1 << 20, DBBytes: 2 << 20,
+		OldestAt: now.Add(-24 * time.Hour), NewestAt: now, Dropped: 3,
+	},
+	"POST /api/admin/captures/prune": capture.PruneResult{
+		CapturesDeleted: 5, BlobsDeleted: 12, BytesBefore: 4 << 20, BytesAfter: 2 << 20,
+	},
 	"POST /api/admin/accounts/3/enable":  nil,
 	"POST /api/admin/accounts/3/alias":   nil,
 	"DELETE /api/admin/upstreams/groq":   nil,
@@ -175,7 +238,9 @@ func newFake(t *testing.T, handlers map[string]http.HandlerFunc) (*httptest.Serv
 		case v == nil:
 			w.WriteHeader(http.StatusNoContent)
 		default:
-			json.NewEncoder(w).Encode(v)
+			enc := json.NewEncoder(w)
+			enc.SetEscapeHTML(false)
+			enc.Encode(v)
 		}
 	}))
 	t.Cleanup(srv.Close)
@@ -246,7 +311,29 @@ func TestCommands(t *testing.T) {
 		},
 		{
 			name: "keys", args: []string{"keys"},
-			out: []string{"NAME", "ci    active", "claude/*,unlid/glm-*", "all", "16", "2026-11-20 09:30", "5m 00s ago", "$41.00 +2 unpriced", "revoked 2026-11-01 10:00", "never"},
+			out:   []string{"NAME", "ci    active", "claude/*,unlid/glm-*", "all", "16", "2026-11-20 09:30", "5m 00s ago", "$41.00 +2 unpriced", "revoked 2026-11-01 10:00", "never"},
+			calls: []string{"GET /api/keys"},
+		},
+		{
+			name: "keys with token shows capture", args: []string{"keys"}, token: "tok",
+			out:   []string{"CAPTURE", "ci", "on", "revoked 2026-11-01 10:00", "-"},
+			calls: []string{"GET /api/admin/keys"},
+		},
+		{
+			name: "keys falls back on 401 without --admin", args: []string{"keys"}, token: "bad",
+			handlers: map[string]http.HandlerFunc{"GET /api/admin/keys": errorWith(401, "admin login required")},
+			out:      []string{"NAME", "ci"},
+			calls:    []string{"GET /api/admin/keys", "GET /api/keys"},
+		},
+		{
+			name: "keys --admin requires token", args: []string{"keys", "--admin"},
+			code: exitUsage, errOut: []string{"set RAIDHO_ADMIN_TOKEN"},
+		},
+		{
+			name: "keys --admin does not fall back on 401", args: []string{"keys", "--admin"}, token: "bad",
+			handlers: map[string]http.HandlerFunc{"GET /api/admin/keys": errorWith(401, "admin login required")},
+			code:     exitError, errOut: []string{"admin login required"},
+			calls: []string{"GET /api/admin/keys"},
 		},
 		{
 			name: "keys create", args: []string{"keys", "create", "ci", "--cap", "4", "--allow", "claude"}, token: "tok",
@@ -256,6 +343,104 @@ func TestCommands(t *testing.T) {
 					t.Errorf("request = %+v", r)
 				}
 			},
+		},
+		{
+			name: "keys create with --capture", args: []string{"keys", "create", "ci", "--capture"}, token: "tok",
+			handlers: map[string]http.HandlerFunc{
+				"POST /api/admin/keys": func(w http.ResponseWriter, r *http.Request) {
+					json.NewEncoder(w).Encode(web.CreateKeyResponse{
+						Key:    web.AdminKey{KeyInfo: web.KeyInfo{Key: keys.Key{Name: "ci", Cap: 16, Allow: []string{"*"}}}, Capture: true},
+						Secret: "raidho_" + strings.Repeat("cd", 32),
+					})
+				},
+			},
+			out: []string{"raidho_cdcd"}, errOut: []string{"capture on"}, calls: []string{"POST /api/admin/keys"},
+			check: func(t *testing.T, reqs []seen) {
+				if reqs[0].body["capture"] != true {
+					t.Errorf("body = %+v", reqs[0].body)
+				}
+			},
+		},
+		{
+			name: "keys capture on", args: []string{"keys", "capture", "ci", "on"}, token: "tok",
+			out: []string{"key ci: capture on"}, calls: []string{"POST /api/admin/keys/ci/capture"},
+			check: func(t *testing.T, reqs []seen) {
+				if reqs[0].body["capture"] != true {
+					t.Errorf("body = %+v", reqs[0].body)
+				}
+			},
+		},
+		{
+			name: "keys capture off", args: []string{"keys", "capture", "ci", "off"}, token: "tok",
+			out: []string{"key ci: capture off"}, calls: []string{"POST /api/admin/keys/ci/capture"},
+			check: func(t *testing.T, reqs []seen) {
+				if reqs[0].body["capture"] != false {
+					t.Errorf("body = %+v", reqs[0].body)
+				}
+			},
+		},
+		{
+			name: "keys capture bad value", args: []string{"keys", "capture", "ci", "maybe"}, token: "tok",
+			code: exitUsage, errOut: []string{`capture "maybe": want on or off`},
+		},
+		{
+			name: "captures requires token", args: []string{"captures", "list"},
+			code: exitUsage, errOut: []string{"set RAIDHO_ADMIN_TOKEN"},
+		},
+		{
+			name: "captures list", args: []string{"captures", "list", "--key", "ci", "--session", "sess-1", "--outcome", "completed", "--limit", "10"}, token: "tok",
+			out:   []string{"ID", "42", "01234567", "ci", "claude-opus-5-5", "claude › work", "200 completed", "4.1s", "4.0 KB", "8.0 KB", "$0.061", "more: --before 41"},
+			calls: []string{"GET /api/admin/captures"},
+			check: func(t *testing.T, reqs []seen) {
+				q := reqs[0].query
+				if q["key"] != "ci" || q["session"] != "sess-1" || q["outcome"] != "completed" || q["limit"] != "10" {
+					t.Errorf("query = %v", q)
+				}
+			},
+		},
+		{
+			name: "captures show numeric with --raw", args: []string{"captures", "show", "42", "--raw"}, token: "tok",
+			out:   []string{"capture #42 (request 0123456789abcdef)", "sess-1", "<system-reminder>hi</system-reminder>", "hello", "raw_response:", "event: message_stop"},
+			calls: []string{"GET /api/admin/captures/42"},
+			check: func(t *testing.T, reqs []seen) {
+				if reqs[0].query["raw"] != "1" {
+					t.Errorf("query = %v", reqs[0].query)
+				}
+			},
+		},
+		{
+			name: "captures show by request_id", args: []string{"captures", "show", "req-multi"}, token: "tok",
+			out:   []string{"capture #10 (attempt 1/2, request req-multi)", "503 failed overloaded", "capture #11 (attempt 2/2, request req-multi)", "200 completed"},
+			calls: []string{"GET /api/admin/captures/req-multi"},
+		},
+		{
+			name: "captures stats", args: []string{"captures", "stats"}, token: "tok",
+			out:   []string{"42 (120 blobs)", "10.0 MB raw", "1.0 MB stored (10.0× dedup)", "2.0 MB", "dropped:   3"},
+			calls: []string{"GET /api/admin/captures/stats"},
+		},
+		{
+			name: "captures prune default", args: []string{"captures", "prune"}, token: "tok",
+			out:   []string{"pruned 5 capture(s), 12 blob(s) (db 4.0 MB -> 2.0 MB)"},
+			calls: []string{"POST /api/admin/captures/prune"},
+			check: func(t *testing.T, reqs []seen) {
+				if len(reqs[0].body) != 0 {
+					t.Errorf("expected empty prune body when flags omitted, got %v", reqs[0].body)
+				}
+			},
+		},
+		{
+			name: "captures prune explicit flags", args: []string{"captures", "prune", "--days", "30", "--max-gb", "2.5"}, token: "tok",
+			out:   []string{"pruned 5 capture(s)"},
+			calls: []string{"POST /api/admin/captures/prune"},
+			check: func(t *testing.T, reqs []seen) {
+				if reqs[0].body["older_than_days"] != 30.0 || reqs[0].body["max_gb"] != 2.5 {
+					t.Errorf("body = %v", reqs[0].body)
+				}
+			},
+		},
+		{
+			name: "captures prune negative days", args: []string{"captures", "prune", "--days", "-1"}, token: "tok",
+			code: exitUsage, errOut: []string{"--days must be non-negative"},
 		},
 		{
 			name: "keys allow", args: []string{"keys", "allow", "ci", "claude,unlid/glm-*"}, token: "tok",
@@ -997,6 +1182,13 @@ func TestUnaryTimeout(t *testing.T) {
 			args:     []string{"upstreams", "edit", "groq", "--formats", "chat,responses"},
 			wantCode: exitOK,
 		},
+		{
+			name:     "captures prune ignores unaryTimeout",
+			route:    "POST /api/admin/captures/prune",
+			resp:     capture.PruneResult{CapturesDeleted: 1},
+			args:     []string{"captures", "prune"},
+			wantCode: exitOK,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			srv, _ := newFake(t, map[string]http.HandlerFunc{
@@ -1052,5 +1244,94 @@ func TestQuotaText(t *testing.T) {
 				t.Errorf("quotaText = %q, want %q", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestCapturesExport(t *testing.T) {
+	ndjson := "{\"id\":1,\"request_id\":\"r1\"}\n{\"id\":2,\"request_id\":\"r2\"}\n"
+	srv, f := newFake(t, map[string]http.HandlerFunc{
+		"GET /api/admin/captures/export": func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/x-ndjson")
+			io.WriteString(w, ndjson)
+		},
+	})
+
+	// Export to stdout with filters + --raw.
+	res := runCLI(context.Background(), srv.URL, "tok", "",
+		"captures", "export", "--key", "ci", "--session", "s1", "--request-id", "r1", "--outcome", "completed", "--limit", "5", "--raw")
+	if res.code != exitOK || res.out != ndjson {
+		t.Fatalf("stdout export: code=%d out=%q err=%q", res.code, res.out, res.errOut)
+	}
+	q := f.requests()[0].query
+	if q["key"] != "ci" || q["session"] != "s1" || q["request_id"] != "r1" || q["outcome"] != "completed" || q["limit"] != "5" || q["raw"] != "1" {
+		t.Fatalf("export query = %v", q)
+	}
+
+	// Export to --out file verifies 0600 permissions (even when replacing a
+	// pre-existing 0644 file) and full content with no leftover temp files.
+	dir := t.TempDir()
+	outPath := filepath.Join(dir, "out.ndjson")
+	if err := os.WriteFile(outPath, []byte("old-content\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(outPath, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	res = runCLI(context.Background(), srv.URL, "tok", "", "captures", "export", "--out", outPath)
+	if res.code != exitOK || res.out != "" || !strings.Contains(res.errOut, outPath) {
+		t.Fatalf("file export: code=%d out=%q err=%q", res.code, res.out, res.errOut)
+	}
+	data, err := os.ReadFile(outPath)
+	if err != nil || string(data) != ndjson {
+		t.Fatalf("out file = %q, %v", data, err)
+	}
+	fi, err := os.Stat(outPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if perm := fi.Mode().Perm(); perm != 0o600 {
+		t.Fatalf("export file perm = %04o, want 0600", perm)
+	}
+
+	// Mid-stream server error sentinel must exit non-zero, not emit the error
+	// sentinel to stdout, and leave any existing --out file untouched.
+	errSrv, _ := newFake(t, map[string]http.HandlerFunc{
+		"GET /api/admin/captures/export": func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/x-ndjson")
+			io.WriteString(w, "{\"id\":1,\"request_id\":\"r1\"}\n{\"error\":\"export failed\"}\n")
+		},
+	})
+	res = runCLI(context.Background(), errSrv.URL, "tok", "", "captures", "export")
+	if res.code != exitError || !strings.Contains(res.errOut, "export failed") || strings.Contains(res.out, "export failed") {
+		t.Fatalf("mid-stream stdout error: code=%d out=%q err=%q", res.code, res.out, res.errOut)
+	}
+	res = runCLI(context.Background(), errSrv.URL, "tok", "", "captures", "export", "--out", outPath)
+	if res.code != exitError || !strings.Contains(res.errOut, "export failed") {
+		t.Fatalf("mid-stream file error: code=%d out=%q err=%q", res.code, res.out, res.errOut)
+	}
+	// Pre-existing outPath stays intact and no temp files remain.
+	data, err = os.ReadFile(outPath)
+	if err != nil || string(data) != ndjson {
+		t.Fatalf("existing outPath was clobbered on error: %q, %v", data, err)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil || len(entries) != 1 || entries[0].Name() != "out.ndjson" {
+		t.Fatalf("leftover files after failed export: %+v, %v", entries, err)
+	}
+
+	// Truncated incomplete JSON line at EOF must also fail cleanly.
+	truncSrv, _ := newFake(t, map[string]http.HandlerFunc{
+		"GET /api/admin/captures/export": func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/x-ndjson")
+			io.WriteString(w, "{\"id\":1,\"request_id\":\"r1\"}\n{\"id\":2,\"request_id\":")
+		},
+	})
+	freshOut := filepath.Join(dir, "fresh.ndjson")
+	res = runCLI(context.Background(), truncSrv.URL, "tok", "", "captures", "export", "--out", freshOut)
+	if res.code != exitError || !strings.Contains(res.errOut, "truncated export stream") {
+		t.Fatalf("truncated export: code=%d out=%q err=%q", res.code, res.out, res.errOut)
+	}
+	if _, err := os.Stat(freshOut); !os.IsNotExist(err) {
+		t.Fatalf("failed export left output file behind: %v", err)
 	}
 }

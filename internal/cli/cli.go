@@ -28,11 +28,13 @@ type opts struct {
 	help bool
 
 	since, from, to, by, key, model, account, request string
-	limit, last, cap                                  int
+	session, outcome, outPath                         string
+	limit, last, cap, days                            int
 	before                                            int64
+	maxGB                                             float64
 	alias, allow                                      string
 	baseURL, auth, formats, price                     string
-	admin, readKey                                    bool
+	admin, readKey, capture, raw                      bool
 }
 
 type cmd struct {
@@ -78,7 +80,7 @@ func (c *call) printJSON(raw []byte) {
 }
 
 // commands are in help order.
-var commands = slices.Concat(statusCmds, usageCmds, liveCmds, modelCmds, accountCmds, keyCmds, upstreamCmds, priceCmds)
+var commands = slices.Concat(statusCmds, usageCmds, liveCmds, modelCmds, accountCmds, keyCmds, captureCmds, upstreamCmds, priceCmds)
 
 // Run runs args, without the program name, and returns the exit code.
 func Run(ctx context.Context, args []string) int {

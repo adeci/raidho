@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 )
 
 const (
@@ -15,6 +16,7 @@ const (
 	CostMicros      = "raidho_cost_micros_total"
 	Drift           = "raidho_drift_total"
 	RefreshFailures = "raidho_refresh_failures_total"
+	CaptureDropped  = "raidho_capture_dropped_total"
 )
 
 var help = map[string]string{
@@ -23,6 +25,7 @@ var help = map[string]string{
 	CostMicros:      "API-equivalent cost in micro-USD, by upstream.",
 	Drift:           "Observations that suggest an upstream protocol changed, by signal.",
 	RefreshFailures: "Failed OAuth refreshes, by upstream and error.",
+	CaptureDropped:  "Captured attempts dropped because the capture queue was full or closed.",
 }
 
 // Known drift signals pre-registered at 0 so Prometheus increase() alerts fire
@@ -39,8 +42,9 @@ var knownDriftSignals = []string{
 }
 
 type Registry struct {
-	mu       sync.Mutex
-	counters map[string]map[string]float64 // name → rendered labels → value
+	mu             sync.Mutex
+	counters       map[string]map[string]float64 // name → rendered labels → value
+	captureDropped atomic.Uint64
 }
 
 func New() *Registry {
@@ -67,6 +71,8 @@ func (r *Registry) Add(name string, v float64, labels ...string) {
 func (r *Registry) Inc(name string, labels ...string) { r.Add(name, 1, labels...) }
 
 func (r *Registry) Drift(signal string) { r.Inc(Drift, "signal", signal) }
+
+func (r *Registry) CaptureDropped() { r.captureDropped.Add(1) }
 
 // ForgetUpstream removes counter series labelled with the given upstream so
 // deleted static upstreams do not retain stale series until restart.
@@ -139,8 +145,17 @@ func (r *Registry) Write(w io.Writer, gauges []Gauge) error {
 		}
 	}
 	r.mu.Lock()
-	for _, name := range slices.Sorted(maps.Keys(r.counters)) {
+	names := slices.Collect(maps.Keys(r.counters))
+	if _, ok := r.counters[CaptureDropped]; !ok {
+		names = append(names, CaptureDropped)
+	}
+	slices.Sort(names)
+	for _, name := range names {
 		fmt.Fprintf(&b, "# HELP %s %s\n# TYPE %s counter\n", name, help[name], name)
+		if name == CaptureDropped {
+			fmt.Fprintf(&b, "%s %d\n", name, r.captureDropped.Load())
+			continue
+		}
 		values := r.counters[name]
 		for _, set := range slices.Sorted(maps.Keys(values)) {
 			fmt.Fprintf(&b, "%s%s %g\n", name, set, values[set])

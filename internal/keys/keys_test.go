@@ -3,11 +3,13 @@ package keys
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"regexp"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -32,7 +34,7 @@ func newKeys(t *testing.T) (*Keys, *store.Store) {
 func TestCreateStoresOnlyTheHash(t *testing.T) {
 	ctx := context.Background()
 	k, st := newKeys(t)
-	secret, key, err := k.Create(ctx, "laptop", 0, nil)
+	secret, key, err := k.Create(ctx, "laptop", 0, nil, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -52,10 +54,10 @@ func TestCreateStoresOnlyTheHash(t *testing.T) {
 	if stored != 0 {
 		t.Error("the secret is stored")
 	}
-	if _, _, err := k.Create(ctx, "laptop", 0, nil); err == nil {
+	if _, _, err := k.Create(ctx, "laptop", 0, nil, false); err == nil {
 		t.Error("two active keys with one name")
 	}
-	if _, _, err := k.Create(ctx, "bad name", 0, nil); err == nil {
+	if _, _, err := k.Create(ctx, "bad name", 0, nil, false); err == nil {
 		t.Error("name with a space accepted")
 	}
 }
@@ -63,7 +65,7 @@ func TestCreateStoresOnlyTheHash(t *testing.T) {
 func TestAuthenticate(t *testing.T) {
 	ctx := context.Background()
 	k, _ := newKeys(t)
-	secret, _, _ := k.Create(ctx, "laptop", 2, nil)
+	secret, _, _ := k.Create(ctx, "laptop", 2, nil, false)
 	ok := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		got, _ := FromContext(r.Context())
 		w.Write([]byte(got.Name))
@@ -110,7 +112,7 @@ func TestAuthenticate(t *testing.T) {
 func TestInFlightCap(t *testing.T) {
 	ctx := context.Background()
 	k, _ := newKeys(t)
-	secret, _, _ := k.Create(ctx, "agent", 2, nil)
+	secret, _, _ := k.Create(ctx, "agent", 2, nil, false)
 	key, _ := k.lookup(secret)
 	r1, ok1 := k.Acquire(key)
 	r2, ok2 := k.Acquire(key)
@@ -193,7 +195,7 @@ func TestAllows(t *testing.T) {
 func TestSetAllow(t *testing.T) {
 	ctx := context.Background()
 	k, _ := newKeys(t)
-	secret, key, err := k.Create(ctx, "omp", 0, []string{"claude"})
+	secret, key, err := k.Create(ctx, "omp", 0, []string{"claude"}, false)
 	if err != nil || fmt.Sprint(key.Allow) != "[claude/*]" {
 		t.Fatalf("created %+v, %v", key, err)
 	}
@@ -211,14 +213,59 @@ func TestSetAllow(t *testing.T) {
 	}
 }
 
-func TestConcurrentMutationsNeverResurrectRevokedKey(t *testing.T) {
+func TestCaptureToggleAndJSONRedaction(t *testing.T) {
 	ctx := context.Background()
 	k, _ := newKeys(t)
-	victim, _, err := k.Create(ctx, "victim", 4, []string{"claude"})
+	secret, key, err := k.Create(ctx, "cap-on", 0, nil, true)
+	if err != nil || !key.Capture {
+		t.Fatalf("created %+v, %v", key, err)
+	}
+	raw, err := json.Marshal(key)
 	if err != nil {
 		t.Fatal(err)
 	}
-	other, _, err := k.Create(ctx, "other", 4, nil)
+	if strings.Contains(string(raw), "capture") {
+		t.Fatalf("keys.Key serialized capture field into public JSON: %s", raw)
+	}
+	snap, ok := k.lookup(secret)
+	if !ok || !snap.Capture {
+		t.Fatalf("lookup before toggle = %+v, %v", snap, ok)
+	}
+	if err := k.SetCapture(ctx, "cap-on", false); err != nil {
+		t.Fatal(err)
+	}
+	// Existing snapshot keeps its value; new lookup sees false immediately.
+	if !snap.Capture {
+		t.Error("in-flight snapshot mutated unexpectedly")
+	}
+	afterOff, ok := k.lookup(secret)
+	if !ok || afterOff.Capture {
+		t.Fatalf("lookup after off = %+v, %v", afterOff, ok)
+	}
+	if err := k.SetCapture(ctx, "cap-on", true); err != nil {
+		t.Fatal(err)
+	}
+	afterOn, ok := k.lookup(secret)
+	if !ok || !afterOn.Capture {
+		t.Fatalf("lookup after on = %+v, %v", afterOn, ok)
+	}
+	list, err := k.List(ctx)
+	if err != nil || len(list) != 1 || !list[0].Capture {
+		t.Fatalf("list = %+v, %v", list, err)
+	}
+	if err := k.SetCapture(ctx, "nobody", true); err == nil {
+		t.Error("SetCapture on unknown key succeeded")
+	}
+}
+
+func TestConcurrentMutationsNeverResurrectRevokedKey(t *testing.T) {
+	ctx := context.Background()
+	k, _ := newKeys(t)
+	victim, _, err := k.Create(ctx, "victim", 4, []string{"claude"}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, _, err := k.Create(ctx, "other", 4, nil, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -229,8 +276,9 @@ func TestConcurrentMutationsNeverResurrectRevokedKey(t *testing.T) {
 		for i := range 25 {
 			_ = k.SetCap(ctx, "other", 4+(i%5))
 			_ = k.SetAllow(ctx, "other", []string{"claude"})
+			_ = k.SetCapture(ctx, "other", i%2 == 0)
 			name := fmt.Sprintf("tmp-%d", i)
-			if _, _, err := k.Create(ctx, name, 2, nil); err == nil {
+			if _, _, err := k.Create(ctx, name, 2, nil, false); err == nil {
 				_ = k.Revoke(ctx, name)
 			}
 		}
@@ -250,7 +298,7 @@ func TestConcurrentMutationsNeverResurrectRevokedKey(t *testing.T) {
 	}
 
 	// Reusing the revoked key's name must only authenticate the new secret.
-	replacement, _, err := k.Create(ctx, "victim", 2, []string{"codex"})
+	replacement, _, err := k.Create(ctx, "victim", 2, []string{"codex"}, false)
 	if err != nil {
 		t.Fatalf("recreate victim: %v", err)
 	}

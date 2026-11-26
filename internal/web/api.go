@@ -2,6 +2,7 @@ package web
 
 import (
 	"cmp"
+	"context"
 	"errors"
 	"fmt"
 	"net/http"
@@ -352,33 +353,37 @@ type KeysResponse struct {
 }
 
 func (s *Server) keyList(w http.ResponseWriter, r *http.Request) {
-	ctx := r.Context()
 	now := s.Now()
-	list, err := s.Keys.List(ctx)
+	out, err := s.keysInfo(r.Context(), now)
 	if err != nil {
 		s.writeFailure(w, r, err)
 		return
+	}
+	writeJSON(w, http.StatusOK, KeysResponse{Now: now, Keys: out})
+}
+
+func (s *Server) keysInfo(ctx context.Context, now time.Time) ([]KeyInfo, error) {
+	list, err := s.Keys.List(ctx)
+	if err != nil {
+		return nil, err
 	}
 	lastUsed, err := s.Ledger.KeysLastUsed(ctx)
 	if err != nil {
-		s.writeFailure(w, r, err)
-		return
+		return nil, err
 	}
 	today, err := s.Ledger.KeyTotals(ctx, ledger.StartOfDay(now))
 	if err != nil {
-		s.writeFailure(w, r, err)
-		return
+		return nil, err
 	}
 	month, err := s.Ledger.KeyTotals(ctx, ledger.StartOfMonth(now))
 	if err != nil {
-		s.writeFailure(w, r, err)
-		return
+		return nil, err
 	}
-	out := []KeyInfo{}
+	out := make([]KeyInfo, 0, len(list))
 	for _, k := range list {
 		out = append(out, KeyInfo{Key: k, LastUsedAt: lastUsed[k.ID], Today: today[k.ID], Month: month[k.ID]})
 	}
-	writeJSON(w, http.StatusOK, KeysResponse{Now: now, Keys: out})
+	return out, nil
 }
 
 // Never carries the API key.

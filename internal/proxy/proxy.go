@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/adeci/raidho/internal/capture"
 	"github.com/adeci/raidho/internal/catalog"
 	"github.com/adeci/raidho/internal/keys"
 	"github.com/adeci/raidho/internal/ledger"
@@ -39,6 +40,7 @@ type Deps struct {
 	Live    *live.Feed
 	Keys    *keys.Keys
 	Metrics *metrics.Registry
+	Capture *capture.Store
 	Client  *http.Client
 	Log     *slog.Logger
 	Now     func() time.Time

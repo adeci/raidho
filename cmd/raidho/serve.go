@@ -6,6 +6,7 @@ import (
 	"flag"
 	"fmt"
 	"log/slog"
+	"math"
 	"net"
 	"net/http"
 	"os"
@@ -15,6 +16,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/adeci/raidho/internal/capture"
 	"github.com/adeci/raidho/internal/catalog"
 	"github.com/adeci/raidho/internal/keys"
 	"github.com/adeci/raidho/internal/ledger"
@@ -35,10 +37,12 @@ import (
 const shutdownGrace = time.Minute
 
 type config struct {
-	listen        string
-	hostname      string
-	stateDir      string
-	retentionDays int
+	listen               string
+	hostname             string
+	stateDir             string
+	retentionDays        int
+	captureRetentionDays int
+	captureMaxGB         float64
 
 	adminPasswordHash string
 	adminTokenHash    string
@@ -70,6 +74,22 @@ func parseConfigEnv(args []string, getenv func(string) string) (config, error) {
 		}
 		retention = n
 	}
+	captureRetention := 90
+	if v := getenv("RAIDHO_CAPTURE_RETENTION_DAYS"); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil {
+			return config{}, fmt.Errorf("RAIDHO_CAPTURE_RETENTION_DAYS=%q: want a number of days", v)
+		}
+		captureRetention = n
+	}
+	captureMaxGB := 0.0
+	if v := getenv("RAIDHO_CAPTURE_MAX_GB"); v != "" {
+		f, err := strconv.ParseFloat(v, 64)
+		if err != nil {
+			return config{}, fmt.Errorf("RAIDHO_CAPTURE_MAX_GB=%q: want a number of GiB", v)
+		}
+		captureMaxGB = f
+	}
 	var c config
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 	fs.StringVar(&c.listen, "listen", envOr("RAIDHO_LISTEN", "127.0.0.1:8484"),
@@ -77,9 +97,13 @@ func parseConfigEnv(args []string, getenv func(string) string) (config, error) {
 	fs.StringVar(&c.hostname, "hostname", getenv("RAIDHO_HOSTNAME"),
 		"if set, refuse requests for any other host except localhost, 127.0.0.1 and ::1; unset accepts any (env RAIDHO_HOSTNAME)")
 	fs.StringVar(&c.stateDir, "state-dir", envOr("RAIDHO_STATE_DIR", defaultStateDir(getenv)),
-		"directory holding router.db (env RAIDHO_STATE_DIR)")
+		"directory holding router.db and captures.db (env RAIDHO_STATE_DIR)")
 	fs.IntVar(&c.retentionDays, "retention-days", retention,
 		"days of ledger rows to keep (env RAIDHO_RETENTION_DAYS)")
+	fs.IntVar(&c.captureRetentionDays, "capture-retention-days", captureRetention,
+		"days of captured payloads to keep; 0 disables age expiry (env RAIDHO_CAPTURE_RETENTION_DAYS)")
+	fs.Float64Var(&c.captureMaxGB, "capture-max-gb", captureMaxGB,
+		"maximum live size of captures.db in GiB; 0 is unlimited (env RAIDHO_CAPTURE_MAX_GB)")
 	fs.Usage = func() {
 		fmt.Fprintln(fs.Output(), "usage: raidho serve [flags]\n\nRuns the router. Flags:")
 		fs.PrintDefaults()
@@ -102,6 +126,12 @@ Environment only:
 	}
 	if c.retentionDays < 1 {
 		return config{}, errors.New("retention must be at least one day")
+	}
+	if c.captureRetentionDays < 0 {
+		return config{}, errors.New("capture-retention-days must be non-negative")
+	}
+	if c.captureMaxGB < 0 || math.IsNaN(c.captureMaxGB) || math.IsInf(c.captureMaxGB, 0) || c.captureMaxGB*(1<<30) >= float64(math.MaxInt64) {
+		return config{}, errors.New("capture-max-gb must be non-negative")
 	}
 	var err error
 	if c.adminPasswordHash, err = loadSecret(getenv, "RAIDHO_ADMIN_PASSWORD_HASH", "admin_password_hash"); err != nil {
@@ -186,6 +216,15 @@ func serve(ctx context.Context, args []string) error {
 
 	now := time.Now
 	reg := metrics.New()
+	capStore, err := capture.Open(ctx, filepath.Join(cfg.stateDir, "captures.db"), capture.Options{
+		Log:    log,
+		Now:    now,
+		OnDrop: reg.CaptureDropped,
+	})
+	if err != nil {
+		return err
+	}
+	defer capStore.Close()
 	proxyClient := upstreamClient()
 	ctrlClient := controlClient()
 	env := upstream.Env{Client: ctrlClient, Now: now, Log: log, Drift: reg.Drift}
@@ -228,11 +267,12 @@ func serve(ctx context.Context, args []string) error {
 	feed := live.New(now)
 	px := proxy.New(proxy.Deps{
 		Pool: pl, Catalog: cat, Ledger: led, Live: feed, Keys: ks, Metrics: reg,
-		Client: proxyClient, Log: log, Now: now,
+		Capture: capStore, Client: proxyClient, Log: log, Now: now,
 	})
 	site, err := web.New(web.Deps{
 		Hostname: cfg.hostname, AdminPasswordHash: cfg.adminPasswordHash, AdminTokenHash: cfg.adminTokenHash,
-		Store: st, Keys: ks, Pool: pl, Catalog: cat, Prices: pr, Ledger: led, Live: feed, Metrics: reg,
+		Store: st, Capture: capStore, CaptureRetentionDays: cfg.captureRetentionDays, CaptureMaxGB: cfg.captureMaxGB,
+		Keys: ks, Pool: pl, Catalog: cat, Prices: pr, Ledger: led, Live: feed, Metrics: reg,
 		Proxy: px, Env: env, Log: log, Now: now,
 	})
 	if err != nil {
@@ -253,7 +293,9 @@ func serve(ctx context.Context, args []string) error {
 	loopCtx, stopLoops := context.WithCancel(ctx)
 	var loops sync.WaitGroup
 	loops.Go(func() { refreshLoop(loopCtx, log, cat, pr, led, px.Cost) })
-	loops.Go(func() { upkeepLoop(loopCtx, log, st, pl, cfg.retentionDays, now) })
+	loops.Go(func() {
+		upkeepLoop(loopCtx, log, st, capStore, pl, cfg.retentionDays, cfg.captureRetentionDays, cfg.captureMaxGB, now)
+	})
 	// The store must outlive active handlers, background loops, and pending
 	// pool state writes (one may be committing a rotated refresh token).
 	defer func() {
@@ -428,13 +470,42 @@ func refreshLoop(ctx context.Context, log *slog.Logger, cat *catalog.Catalog, pr
 	}
 }
 
-func upkeepLoop(ctx context.Context, log *slog.Logger, st *store.Store, pl *pool.Pool, retentionDays int, now func() time.Time) {
+func upkeepLoop(
+	ctx context.Context,
+	log *slog.Logger,
+	st *store.Store,
+	capStore *capture.Store,
+	pl *pool.Pool,
+	retentionDays, capRetentionDays int,
+	capMaxGB float64,
+	now func() time.Time,
+) {
 	prune := func() {
 		n, err := st.Prune(ctx, now().AddDate(0, 0, -retentionDays))
 		if err != nil {
 			log.Error("prune ledger", "err", err)
 		} else if n > 0 {
 			log.Info("pruned ledger", "rows", n)
+		}
+		if capStore != nil && (capRetentionDays > 0 || capMaxGB > 0) {
+			var olderThan time.Time
+			if capRetentionDays > 0 {
+				olderThan = now().AddDate(0, 0, -capRetentionDays)
+			}
+			var maxBytes int64
+			if capMaxGB > 0 {
+				maxBytes = int64(capMaxGB * (1 << 30))
+			}
+			res, err := capStore.Prune(ctx, olderThan, maxBytes)
+			if err != nil {
+				if ctx.Err() == nil {
+					log.Error("prune captures", "err", err)
+				}
+			} else if res.CapturesDeleted > 0 || res.BlobsDeleted > 0 {
+				log.Info("pruned captures",
+					"captures", res.CapturesDeleted, "blobs", res.BlobsDeleted,
+					"bytes_before", res.BytesBefore, "bytes_after", res.BytesAfter)
+			}
 		}
 	}
 	prune()

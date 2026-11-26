@@ -31,6 +31,8 @@ type Key struct {
 	// Allow lists the models the key may use; see ParseAllow.
 	Allow    []string `json:"allow"`
 	InFlight int      `json:"in_flight"`
+	// Capture is admin-only and never serialized in public key responses.
+	Capture bool `json:"-"`
 }
 
 type Keys struct {
@@ -85,7 +87,7 @@ func CheckName(name string) error {
 
 // Create returns the key's secret. Only its SHA-256 is stored, so the secret
 // cannot be shown again. A zero capacity means defaultCap.
-func (k *Keys) Create(ctx context.Context, name string, capacity int, allow []string) (string, Key, error) {
+func (k *Keys) Create(ctx context.Context, name string, capacity int, allow []string, capture bool) (string, Key, error) {
 	if err := CheckName(name); err != nil {
 		return "", Key{}, err
 	}
@@ -105,7 +107,7 @@ func (k *Keys) Create(ctx context.Context, name string, capacity int, allow []st
 	k.writeMu.Lock()
 	defer k.writeMu.Unlock()
 	createdAt := k.now()
-	row := store.Key{Name: name, Hash: sum[:], CreatedAt: createdAt, Cap: capacity, Allow: allow}
+	row := store.Key{Name: name, Hash: sum[:], CreatedAt: createdAt, Cap: capacity, Allow: allow, Capture: capture}
 	id, err := k.store.InsertKey(ctx, row)
 	if err != nil {
 		return "", Key{}, err
@@ -114,7 +116,7 @@ func (k *Keys) Create(ctx context.Context, name string, capacity int, allow []st
 	k.mu.Lock()
 	k.byHash[sum] = row
 	k.mu.Unlock()
-	return secret, Key{ID: id, Name: name, CreatedAt: createdAt, Cap: capacity, Allow: slices.Clone(allow)}, nil
+	return secret, Key{ID: id, Name: name, CreatedAt: createdAt, Cap: capacity, Allow: slices.Clone(allow), Capture: capture}, nil
 }
 
 func (k *Keys) Revoke(ctx context.Context, name string) error {
@@ -177,6 +179,27 @@ func (k *Keys) SetAllow(ctx context.Context, name string, allow []string) error 
 	return nil
 }
 
+// SetCapture toggles payload capture for the active key called name. The update
+// applies immediately to new requests; requests already in flight keep their
+// request-start snapshot.
+func (k *Keys) SetCapture(ctx context.Context, name string, capture bool) error {
+	k.writeMu.Lock()
+	defer k.writeMu.Unlock()
+	if err := k.store.SetKeyCapture(ctx, name, capture); err != nil {
+		return err
+	}
+	k.mu.Lock()
+	for sum, r := range k.byHash {
+		if r.Name == name {
+			r.Capture = capture
+			k.byHash[sum] = r
+			break
+		}
+	}
+	k.mu.Unlock()
+	return nil
+}
+
 // List includes revoked keys.
 func (k *Keys) List(ctx context.Context) ([]Key, error) {
 	rows, err := k.store.Keys(ctx)
@@ -189,7 +212,7 @@ func (k *Keys) List(ctx context.Context) ([]Key, error) {
 	for _, r := range rows {
 		out = append(out, Key{
 			ID: r.ID, Name: r.Name, CreatedAt: r.CreatedAt, RevokedAt: r.RevokedAt,
-			Cap: r.Cap, Allow: r.Allow, InFlight: k.inflight[r.ID],
+			Cap: r.Cap, Allow: r.Allow, InFlight: k.inflight[r.ID], Capture: r.Capture,
 		})
 	}
 	return out, nil
@@ -203,7 +226,10 @@ func (k *Keys) lookup(secret string) (Key, bool) {
 	if !ok {
 		return Key{}, false
 	}
-	return Key{ID: r.ID, Name: r.Name, CreatedAt: r.CreatedAt, Cap: r.Cap, Allow: r.Allow, InFlight: k.inflight[r.ID]}, true
+	return Key{
+		ID: r.ID, Name: r.Name, CreatedAt: r.CreatedAt, Cap: r.Cap, Allow: r.Allow,
+		InFlight: k.inflight[r.ID], Capture: r.Capture,
+	}, true
 }
 
 // Call release when the request ends.

@@ -13,7 +13,7 @@ buildGoModule {
     ];
   };
 
-  vendorHash = "sha256-OYPMQdI8hsGGZ37b3/45alUsW/hAlkTw0rVBSsqETEQ=";
+  vendorHash = "sha256-vQmpa3dx7l5hXeA/odzNMtPgPg++2YVqkxghFh9IODk=";
   subPackages = [ "cmd/raidho" ];
   env.CGO_ENABLED = 0;
   ldflags = [

@@ -41,6 +41,18 @@ in
       description = "Days of ledger rows to keep.";
     };
 
+    captureRetentionDays = lib.mkOption {
+      type = lib.types.ints.unsigned;
+      default = 90;
+      description = "Days of captured payloads to keep; 0 disables age expiry.";
+    };
+
+    captureMaxGB = lib.mkOption {
+      type = lib.types.numbers.nonnegative;
+      default = 0;
+      description = "Maximum live size of captures.db in GiB; 0 is unlimited.";
+    };
+
     environmentFile = lib.mkOption {
       type = lib.types.nullOr lib.types.str;
       default = null;
@@ -95,6 +107,8 @@ in
         RAIDHO_HOSTNAME = lib.mkIf (cfg.hostname != null) cfg.hostname;
         RAIDHO_STATE_DIR = "/var/lib/raidho";
         RAIDHO_RETENTION_DAYS = toString cfg.retentionDays;
+        RAIDHO_CAPTURE_RETENTION_DAYS = toString cfg.captureRetentionDays;
+        RAIDHO_CAPTURE_MAX_GB = toString cfg.captureMaxGB;
       };
       serviceConfig = {
         ExecStart = "${lib.getExe cfg.package} serve";
