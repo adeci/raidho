@@ -166,6 +166,7 @@ func addTotals(t *ledger.Totals, o ledger.Totals) {
 	t.CostMicros += o.CostMicros
 	t.Unpriced += o.Unpriced
 	t.Failed += o.Failed
+	t.ScrubbedRequests += o.ScrubbedRequests
 }
 
 type UsageResponse struct {
@@ -258,6 +259,12 @@ func (s *Server) requests(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	q := r.URL.Query()
+	if scrubbed, err := parseBoolQuery(q.Get("scrubbed")); err != nil {
+		writeError(w, http.StatusBadRequest, "scrubbed: "+err.Error())
+		return
+	} else {
+		f.Scrubbed = scrubbed
+	}
 	limit := 50
 	if v := q.Get("limit"); v != "" {
 		if limit, err = strconv.Atoi(v); err != nil || limit < 1 || limit > 1000 {

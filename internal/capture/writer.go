@@ -4,8 +4,10 @@ import (
 	"context"
 	"crypto/sha256"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"time"
 
@@ -51,6 +53,8 @@ type Pending struct {
 	RespBody        []byte
 	RespRawBytes    int64 // wire bytes before truncation; <= 0 uses len(RespBody)
 	RespTruncated   bool
+	ScrubHits       int
+	ScrubRules      map[string]int
 }
 
 type PruneResult struct {
@@ -101,6 +105,7 @@ func pendingBytes(p Pending) int64 {
 func (s *Store) Enqueue(p Pending) bool {
 	p.ReqHeaders = SanitizeHeaders(p.ReqHeaders)
 	p.RespHeaders = SanitizeHeaders(p.RespHeaders)
+	p.ScrubRules = maps.Clone(p.ScrubRules)
 	sz := pendingBytes(p)
 
 	s.mu.Lock()
@@ -318,25 +323,37 @@ func (s *Store) insertCaptureTx(
 		}
 	}
 
+	scrubRulesJSON := ""
+	if p.ScrubHits > 0 && len(p.ScrubRules) > 0 {
+		b, err := json.Marshal(p.ScrubRules)
+		if err != nil {
+			return fmt.Errorf("marshal scrub_rules: %w", err)
+		}
+		scrubRulesJSON = string(b)
+	}
+
 	res, err := tx.ExecContext(ctx, `
 		INSERT INTO captures (
 			ts, request_id, key_id, key_name, route, format, model, upstream, account, sticky_key,
 			stream, status, outcome, error_code, ttft_ms, duration_ms,
 			in_tok, cache_read_tok, cache_write_tok, out_tok, reasoning_tok, cost_micros,
 			req_headers, req_headers_codec, req_envelope_hash, req_raw_bytes,
-			resp_headers, resp_headers_codec, resp_content_type, resp_body, resp_codec, resp_raw_bytes, resp_truncated
+			resp_headers, resp_headers_codec, resp_content_type, resp_body, resp_codec, resp_raw_bytes, resp_truncated,
+			scrub_hits, scrub_rules
 		) VALUES (
 			?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
 			?, ?, ?, ?, ?, ?,
 			?, ?, ?, ?, ?, ?,
 			?, ?, ?, ?,
-			?, ?, ?, ?, ?, ?, ?
+			?, ?, ?, ?, ?, ?, ?,
+			?, ?
 		)`,
 		tsMS, p.RequestID, p.KeyID, p.KeyName, p.Route, p.Format, p.Model, p.Upstream, p.Account, p.StickyKey,
 		boolInt(p.Stream), p.Status, p.Outcome, p.ErrorCode, p.TTFTMS, p.DurationMS,
 		p.InTok, p.CacheReadTok, p.CacheWriteTok, p.OutTok, p.ReasoningTok, p.CostMicros,
 		nonNilBytes(reqHdr), reqHdrCodec, envHash[:], reqRawBytes,
 		nonNilBytes(respHdr), respHdrCodec, p.RespContentType, nonNilBytes(respData), respCodec, respRawBytes, boolInt(p.RespTruncated),
+		p.ScrubHits, scrubRulesJSON,
 	)
 	if err != nil {
 		return fmt.Errorf("insert capture: %w", err)

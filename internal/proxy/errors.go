@@ -21,6 +21,8 @@ const (
 	codeNetwork         = "network_error"
 	codeRefreshFailed   = "refresh_failed"
 	codePrepareFailed   = "prepare_failed"
+	codeSecretBlocked   = "secret_blocked"
+	codeScrubError      = "scrub_error"
 )
 
 // The "raidho:" prefix lets clients tell router errors from upstream ones.

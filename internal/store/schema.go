@@ -105,4 +105,10 @@ UPDATE attempts SET cost_micros = NULL
 	`
 ALTER TABLE keys ADD COLUMN capture INTEGER NOT NULL DEFAULT 0;
 `,
+	`
+ALTER TABLE keys ADD COLUMN scrub TEXT NOT NULL DEFAULT 'off';
+ALTER TABLE attempts ADD COLUMN scrub_hits INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE attempts ADD COLUMN scrub_rules TEXT;
+CREATE INDEX attempts_scrubbed ON attempts(ts) WHERE scrub_hits > 0;
+`,
 }

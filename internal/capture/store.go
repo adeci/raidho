@@ -223,6 +223,10 @@ CREATE TABLE capture_blobs (
 ) WITHOUT ROWID;
 CREATE INDEX idx_capture_blobs_hash ON capture_blobs(hash);
 `,
+	`
+ALTER TABLE captures ADD COLUMN scrub_hits INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE captures ADD COLUMN scrub_rules TEXT NOT NULL DEFAULT '';
+`,
 }
 
 func migrate(ctx context.Context, db *sql.DB) error {

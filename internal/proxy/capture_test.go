@@ -37,7 +37,7 @@ func TestCaptureStreamingAndNonStreamingAndSkip(t *testing.T) {
 	e.addStatic(t)
 	capStore := attachCapture(t, e, 0)
 
-	capSecret, _, err := e.keys.Create(ctx, "captured", 0, nil, true)
+	capSecret, _, err := e.keys.Create(ctx, "captured", 0, nil, true, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -165,7 +165,7 @@ func TestCaptureNon2xxLargeReturnAndFailoverAndFail(t *testing.T) {
 	e := newEnv(t, 2)
 	capStore := attachCapture(t, e, 0)
 
-	capSecret, _, err := e.keys.Create(ctx, "cap-err", 0, nil, true)
+	capSecret, _, err := e.keys.Create(ctx, "cap-err", 0, nil, true, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -261,7 +261,7 @@ func TestCaptureDropMetricCountedOnceAndLiveToggle(t *testing.T) {
 	// Tiny 1-byte queue forces every Enqueue to drop via budget check.
 	capStore := attachCapture(t, e, 1)
 
-	capSecret, _, err := e.keys.Create(ctx, "cap-drop", 0, nil, true)
+	capSecret, _, err := e.keys.Create(ctx, "cap-drop", 0, nil, true, "")
 	if err != nil {
 		t.Fatal(err)
 	}

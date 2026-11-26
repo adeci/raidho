@@ -27,6 +27,7 @@ import (
 	"github.com/adeci/raidho/internal/pool"
 	"github.com/adeci/raidho/internal/prices"
 	"github.com/adeci/raidho/internal/proxy"
+	"github.com/adeci/raidho/internal/scrub"
 	"github.com/adeci/raidho/internal/store"
 	"github.com/adeci/raidho/internal/upstream"
 )
@@ -55,6 +56,7 @@ type Deps struct {
 	Ledger  *ledger.Ledger
 	Live    *live.Feed
 	Metrics *metrics.Registry
+	Scrub   *scrub.Scrubber
 	Proxy   *proxy.Proxy
 	// Builds static upstreams added through the admin API.
 	Env upstream.Env
@@ -138,6 +140,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/admin/keys/{name}/cap", s.admin(s.capKey))
 	mux.HandleFunc("POST /api/admin/keys/{name}/allow", s.admin(s.allowKey))
 	mux.HandleFunc("POST /api/admin/keys/{name}/capture", s.admin(s.captureKey))
+	mux.HandleFunc("POST /api/admin/keys/{name}/scrub", s.admin(s.scrubKey))
+	mux.HandleFunc("GET /api/admin/scrub/stats", s.admin(s.scrubStats))
 	mux.HandleFunc("GET /api/admin/captures", s.admin(s.listCaptures))
 	mux.HandleFunc("GET /api/admin/captures/stats", s.admin(s.captureStats))
 	mux.HandleFunc("GET /api/admin/captures/export", s.admin(s.exportCaptures))

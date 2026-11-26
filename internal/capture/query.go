@@ -38,33 +38,35 @@ type Filter struct {
 }
 
 type Summary struct {
-	ID              int64     `json:"id"`
-	TS              time.Time `json:"ts"`
-	RequestID       string    `json:"request_id"`
-	KeyID           int64     `json:"key_id"`
-	KeyName         string    `json:"key_name"`
-	Route           string    `json:"route"`
-	Format          string    `json:"format"`
-	Model           string    `json:"model"`
-	Upstream        string    `json:"upstream"`
-	Account         string    `json:"account"`
-	StickyKey       string    `json:"sticky_key,omitempty"`
-	Stream          bool      `json:"stream"`
-	Status          int       `json:"status"`
-	Outcome         string    `json:"outcome"`
-	ErrorCode       string    `json:"error_code,omitempty"`
-	TTFTMS          int64     `json:"ttft_ms"`
-	DurationMS      int64     `json:"duration_ms"`
-	InTok           int64     `json:"in_tok"`
-	CacheReadTok    int64     `json:"cache_read_tok"`
-	CacheWriteTok   int64     `json:"cache_write_tok"`
-	OutTok          int64     `json:"out_tok"`
-	ReasoningTok    int64     `json:"reasoning_tok"`
-	CostMicros      int64     `json:"cost_micros"`
-	ReqRawBytes     int64     `json:"req_raw_bytes"`
-	RespContentType string    `json:"resp_content_type,omitempty"`
-	RespRawBytes    int64     `json:"resp_raw_bytes"`
-	RespTruncated   bool      `json:"resp_truncated,omitempty"`
+	ID              int64          `json:"id"`
+	TS              time.Time      `json:"ts"`
+	RequestID       string         `json:"request_id"`
+	KeyID           int64          `json:"key_id"`
+	KeyName         string         `json:"key_name"`
+	Route           string         `json:"route"`
+	Format          string         `json:"format"`
+	Model           string         `json:"model"`
+	Upstream        string         `json:"upstream"`
+	Account         string         `json:"account"`
+	StickyKey       string         `json:"sticky_key,omitempty"`
+	Stream          bool           `json:"stream"`
+	Status          int            `json:"status"`
+	Outcome         string         `json:"outcome"`
+	ErrorCode       string         `json:"error_code,omitempty"`
+	TTFTMS          int64          `json:"ttft_ms"`
+	DurationMS      int64          `json:"duration_ms"`
+	InTok           int64          `json:"in_tok"`
+	CacheReadTok    int64          `json:"cache_read_tok"`
+	CacheWriteTok   int64          `json:"cache_write_tok"`
+	OutTok          int64          `json:"out_tok"`
+	ReasoningTok    int64          `json:"reasoning_tok"`
+	CostMicros      int64          `json:"cost_micros"`
+	ReqRawBytes     int64          `json:"req_raw_bytes"`
+	RespContentType string         `json:"resp_content_type,omitempty"`
+	RespRawBytes    int64          `json:"resp_raw_bytes"`
+	RespTruncated   bool           `json:"resp_truncated,omitempty"`
+	ScrubHits       int            `json:"scrub_hits,omitempty"`
+	ScrubRules      map[string]int `json:"scrub_rules,omitempty"`
 }
 
 type Record struct {
@@ -102,7 +104,7 @@ const summaryColumns = `
 	id, ts, request_id, key_id, key_name, route, format, model, upstream, account, sticky_key,
 	stream, status, outcome, error_code, ttft_ms, duration_ms,
 	in_tok, cache_read_tok, cache_write_tok, out_tok, reasoning_tok, cost_micros,
-	req_raw_bytes, resp_content_type, resp_raw_bytes, resp_truncated
+	req_raw_bytes, resp_content_type, resp_raw_bytes, resp_truncated, scrub_hits, scrub_rules
 `
 
 const fullCaptureColumns = `
@@ -110,7 +112,8 @@ const fullCaptureColumns = `
 	stream, status, outcome, error_code, ttft_ms, duration_ms,
 	in_tok, cache_read_tok, cache_write_tok, out_tok, reasoning_tok, cost_micros,
 	req_headers, req_headers_codec, req_envelope_hash, req_raw_bytes,
-	resp_headers, resp_headers_codec, resp_content_type, resp_body, resp_codec, resp_raw_bytes, resp_truncated
+	resp_headers, resp_headers_codec, resp_content_type, resp_body, resp_codec, resp_raw_bytes, resp_truncated,
+	scrub_hits, scrub_rules
 `
 
 func buildWhereClause(f Filter, extraCond string, extraArg any) (string, []any) {
@@ -632,18 +635,20 @@ func scanSummary(sc scanner) (Summary, error) {
 	var sum Summary
 	var tsMS int64
 	var streamInt, truncInt int
+	var scrubRulesRaw string
 	if err := sc.Scan(
 		&sum.ID, &tsMS, &sum.RequestID, &sum.KeyID, &sum.KeyName,
 		&sum.Route, &sum.Format, &sum.Model, &sum.Upstream, &sum.Account, &sum.StickyKey,
 		&streamInt, &sum.Status, &sum.Outcome, &sum.ErrorCode, &sum.TTFTMS, &sum.DurationMS,
 		&sum.InTok, &sum.CacheReadTok, &sum.CacheWriteTok, &sum.OutTok, &sum.ReasoningTok, &sum.CostMicros,
-		&sum.ReqRawBytes, &sum.RespContentType, &sum.RespRawBytes, &truncInt,
+		&sum.ReqRawBytes, &sum.RespContentType, &sum.RespRawBytes, &truncInt, &sum.ScrubHits, &scrubRulesRaw,
 	); err != nil {
 		return Summary{}, err
 	}
 	sum.TS = time.UnixMilli(tsMS).UTC()
 	sum.Stream = streamInt != 0
 	sum.RespTruncated = truncInt != 0
+	sum.ScrubRules = parseScrubRules(scrubRulesRaw)
 	return sum, nil
 }
 
@@ -652,6 +657,7 @@ func scanRawCaptureRow(sc scanner) (rawCaptureRow, error) {
 	var tsMS int64
 	var streamInt, truncInt int
 	var envHashBytes []byte
+	var scrubRulesRaw string
 	if err := sc.Scan(
 		&rr.summary.ID, &tsMS, &rr.summary.RequestID, &rr.summary.KeyID, &rr.summary.KeyName,
 		&rr.summary.Route, &rr.summary.Format, &rr.summary.Model, &rr.summary.Upstream, &rr.summary.Account, &rr.summary.StickyKey,
@@ -659,6 +665,7 @@ func scanRawCaptureRow(sc scanner) (rawCaptureRow, error) {
 		&rr.summary.InTok, &rr.summary.CacheReadTok, &rr.summary.CacheWriteTok, &rr.summary.OutTok, &rr.summary.ReasoningTok, &rr.summary.CostMicros,
 		&rr.reqHeaders, &rr.reqHeadersCodec, &envHashBytes, &rr.summary.ReqRawBytes,
 		&rr.respHeaders, &rr.respHeadersCodec, &rr.summary.RespContentType, &rr.respBody, &rr.respCodec, &rr.summary.RespRawBytes, &truncInt,
+		&rr.summary.ScrubHits, &scrubRulesRaw,
 	); err != nil {
 		return rawCaptureRow{}, err
 	}
@@ -669,5 +676,17 @@ func scanRawCaptureRow(sc scanner) (rawCaptureRow, error) {
 	rr.summary.TS = time.UnixMilli(tsMS).UTC()
 	rr.summary.Stream = streamInt != 0
 	rr.summary.RespTruncated = truncInt != 0
+	rr.summary.ScrubRules = parseScrubRules(scrubRulesRaw)
 	return rr, nil
+}
+
+func parseScrubRules(raw string) map[string]int {
+	if raw == "" {
+		return nil
+	}
+	var m map[string]int
+	if err := json.Unmarshal([]byte(raw), &m); err != nil || len(m) == 0 {
+		return nil
+	}
+	return m
 }

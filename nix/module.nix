@@ -9,7 +9,8 @@ let
   cfg = config.services.raidho;
   credentials =
     lib.optional (cfg.adminPasswordHashFile != null) "admin_password_hash:${cfg.adminPasswordHashFile}"
-    ++ lib.optional (cfg.adminTokenHashFile != null) "admin_token_hash:${cfg.adminTokenHashFile}";
+    ++ lib.optional (cfg.adminTokenHashFile != null) "admin_token_hash:${cfg.adminTokenHashFile}"
+    ++ lib.optional (cfg.scrubHmacKeyFile != null) "scrub_hmac_key:${cfg.scrubHmacKeyFile}";
 in
 {
   options.services.raidho = {
@@ -85,6 +86,29 @@ in
         loaded via systemd LoadCredential as `admin_token_hash`.
       '';
     };
+
+    scrubConfig = lib.mkOption {
+      type = lib.types.nullOr (lib.types.either lib.types.path lib.types.str);
+      default = null;
+      description = ''
+        Optional JSON config file for outbound secret scrubbing. A Nix path is
+        copied into the world-readable /nix/store; pass a runtime string path
+        (e.g. "/run/secrets/raidho-scrub.json") if custom rules or allowlists
+        are sensitive.
+      '';
+    };
+
+    scrubHmacKeyFile = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      example = "/run/secrets/raidho-scrub-hmac-key";
+      description = ''
+        Runtime path to a file containing the 32-byte (or 64-hex-char) scrub HMAC
+        key, loaded via systemd LoadCredential as `scrub_hmac_key`. Typed as str
+        so secret paths are never copied into the Nix store. If unset, raidho
+        generates `/var/lib/raidho/scrub.key` on first start.
+      '';
+    };
   };
 
   config = lib.mkIf cfg.enable {
@@ -109,6 +133,7 @@ in
         RAIDHO_RETENTION_DAYS = toString cfg.retentionDays;
         RAIDHO_CAPTURE_RETENTION_DAYS = toString cfg.captureRetentionDays;
         RAIDHO_CAPTURE_MAX_GB = toString cfg.captureMaxGB;
+        RAIDHO_SCRUB_CONFIG = lib.mkIf (cfg.scrubConfig != null) "${cfg.scrubConfig}";
       };
       serviceConfig = {
         ExecStart = "${lib.getExe cfg.package} serve";

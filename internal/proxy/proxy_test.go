@@ -124,7 +124,7 @@ func newEnv(t *testing.T, accounts int) *env {
 	if e.keys, err = keys.New(ctx, st, e.clock.Now); err != nil {
 		t.Fatal(err)
 	}
-	if e.secret, _, err = e.keys.Create(ctx, "laptop", 0, nil, false); err != nil {
+	if e.secret, _, err = e.keys.Create(ctx, "laptop", 0, nil, false, ""); err != nil {
 		t.Fatal(err)
 	}
 	e.ledger = ledger.New(st.DB(), e.clock.Now)
@@ -731,7 +731,7 @@ func TestUnknownModel(t *testing.T) {
 
 func TestKeyInFlightCap(t *testing.T) {
 	e := newEnv(t, 1)
-	secret, _, _ := e.keys.Create(context.Background(), "agent", 1, nil, false)
+	secret, _, _ := e.keys.Create(context.Background(), "agent", 1, nil, false, "")
 	release := make(chan struct{})
 	started := make(chan struct{})
 	e.setHandler(func(w http.ResponseWriter, r *http.Request) {
@@ -966,7 +966,7 @@ func TestModelsAndKeys(t *testing.T) {
 		t.Errorf("an unauthenticated request was recorded: %q", rows)
 	}
 
-	scoped, _, err := e.keys.Create(context.Background(), "scoped", 0, []string{"local"}, false)
+	scoped, _, err := e.keys.Create(context.Background(), "scoped", 0, []string{"local"}, false, "")
 	if err != nil {
 		t.Fatal(err)
 	}

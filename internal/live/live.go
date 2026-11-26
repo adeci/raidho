@@ -45,7 +45,9 @@ type Entry struct {
 	ErrorCode  string `json:"error_code,omitempty"`
 	DurationMS int64  `json:"duration_ms"`
 	usage.Tokens
-	CostMicros *int64 `json:"cost_micros"`
+	CostMicros  *int64 `json:"cost_micros"`
+	ScrubHits   int    `json:"scrub_hits,omitempty"`
+	ScrubAction string `json:"scrub_action,omitempty"`
 }
 
 // Type is "start", "output" (the attempt's first output) or "end".

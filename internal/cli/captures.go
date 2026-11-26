@@ -10,9 +10,11 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"maps"
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -231,6 +233,17 @@ func writeCaptureRecord(w io.Writer, rec capture.Record, idx, total int) {
 		trunc = " (truncated)"
 	}
 	fmt.Fprintf(w, "  bytes:    req %s · resp %s%s\n", humanBytes(rec.ReqRawBytes), humanBytes(rec.RespRawBytes), trunc)
+	if rec.ScrubHits > 0 {
+		parts := make([]string, 0, len(rec.ScrubRules))
+		for _, rule := range slices.Sorted(maps.Keys(rec.ScrubRules)) {
+			parts = append(parts, fmt.Sprintf("%s=%d", rule, rec.ScrubRules[rule]))
+		}
+		if len(parts) > 0 {
+			fmt.Fprintf(w, "  scrub:    %d hit(s) (%s)\n", rec.ScrubHits, strings.Join(parts, ", "))
+		} else {
+			fmt.Fprintf(w, "  scrub:    %d hit(s)\n", rec.ScrubHits)
+		}
+	}
 	if len(rec.Request) > 0 {
 		fmt.Fprintln(w, "\nrequest:")
 		writePrettyJSON(w, rec.Request)

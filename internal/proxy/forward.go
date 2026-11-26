@@ -41,10 +41,10 @@ func forwardHeaders(in http.Header) http.Header {
 
 // Content-Length is dropped so net/http manages response framing (computing it
 // for small buffered bodies and using chunked encoding for streams and large
-// bodies). X-Raidho-Request-Id is skipped so an upstream cannot overwrite the
-// router's request ID.
+// bodies). X-Raidho-Request-Id and X-Raidho-Scrubbed are skipped so an upstream
+// cannot overwrite or spoof router headers.
 func copyResponseHeaders(dst, src http.Header) {
-	skip := []string{"Set-Cookie", "Content-Length", "X-Raidho-Request-Id"}
+	skip := []string{"Set-Cookie", "Content-Length", "X-Raidho-Request-Id", "X-Raidho-Scrubbed"}
 	for _, v := range src.Values("Connection") {
 		for name := range strings.SplitSeq(v, ",") {
 			if name = strings.TrimSpace(name); name != "" {

@@ -34,15 +34,15 @@ func newKeys(t *testing.T) (*Keys, *store.Store) {
 func TestCreateStoresOnlyTheHash(t *testing.T) {
 	ctx := context.Background()
 	k, st := newKeys(t)
-	secret, key, err := k.Create(ctx, "laptop", 0, nil, false)
+	secret, key, err := k.Create(ctx, "laptop", 0, nil, false, "")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !regexp.MustCompile(`^raidho_[0-9a-f]{64}$`).MatchString(secret) {
 		t.Errorf("secret %q is not raidho_ + 32 bytes of hex", secret)
 	}
-	if key.Cap != defaultCap {
-		t.Errorf("cap = %d", key.Cap)
+	if key.Cap != defaultCap || key.Scrub != "off" {
+		t.Errorf("key = %+v", key)
 	}
 	rows, _ := st.Keys(ctx)
 	sum := sha256.Sum256([]byte(secret))
@@ -54,18 +54,21 @@ func TestCreateStoresOnlyTheHash(t *testing.T) {
 	if stored != 0 {
 		t.Error("the secret is stored")
 	}
-	if _, _, err := k.Create(ctx, "laptop", 0, nil, false); err == nil {
+	if _, _, err := k.Create(ctx, "laptop", 0, nil, false, ""); err == nil {
 		t.Error("two active keys with one name")
 	}
-	if _, _, err := k.Create(ctx, "bad name", 0, nil, false); err == nil {
+	if _, _, err := k.Create(ctx, "bad name", 0, nil, false, ""); err == nil {
 		t.Error("name with a space accepted")
+	}
+	if _, _, err := k.Create(ctx, "bad-scrub", 0, nil, false, "invalid"); err == nil {
+		t.Error("invalid scrub mode accepted")
 	}
 }
 
 func TestAuthenticate(t *testing.T) {
 	ctx := context.Background()
 	k, _ := newKeys(t)
-	secret, _, _ := k.Create(ctx, "laptop", 2, nil, false)
+	secret, _, _ := k.Create(ctx, "laptop", 2, nil, false, "")
 	ok := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		got, _ := FromContext(r.Context())
 		w.Write([]byte(got.Name))
@@ -112,7 +115,7 @@ func TestAuthenticate(t *testing.T) {
 func TestInFlightCap(t *testing.T) {
 	ctx := context.Background()
 	k, _ := newKeys(t)
-	secret, _, _ := k.Create(ctx, "agent", 2, nil, false)
+	secret, _, _ := k.Create(ctx, "agent", 2, nil, false, "")
 	key, _ := k.lookup(secret)
 	r1, ok1 := k.Acquire(key)
 	r2, ok2 := k.Acquire(key)
@@ -195,7 +198,7 @@ func TestAllows(t *testing.T) {
 func TestSetAllow(t *testing.T) {
 	ctx := context.Background()
 	k, _ := newKeys(t)
-	secret, key, err := k.Create(ctx, "omp", 0, []string{"claude"}, false)
+	secret, key, err := k.Create(ctx, "omp", 0, []string{"claude"}, false, "")
 	if err != nil || fmt.Sprint(key.Allow) != "[claude/*]" {
 		t.Fatalf("created %+v, %v", key, err)
 	}
@@ -216,7 +219,7 @@ func TestSetAllow(t *testing.T) {
 func TestCaptureToggleAndJSONRedaction(t *testing.T) {
 	ctx := context.Background()
 	k, _ := newKeys(t)
-	secret, key, err := k.Create(ctx, "cap-on", 0, nil, true)
+	secret, key, err := k.Create(ctx, "cap-on", 0, nil, true, "")
 	if err != nil || !key.Capture {
 		t.Fatalf("created %+v, %v", key, err)
 	}
@@ -261,11 +264,11 @@ func TestCaptureToggleAndJSONRedaction(t *testing.T) {
 func TestConcurrentMutationsNeverResurrectRevokedKey(t *testing.T) {
 	ctx := context.Background()
 	k, _ := newKeys(t)
-	victim, _, err := k.Create(ctx, "victim", 4, []string{"claude"}, false)
+	victim, _, err := k.Create(ctx, "victim", 4, []string{"claude"}, false, "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	other, _, err := k.Create(ctx, "other", 4, nil, false)
+	other, _, err := k.Create(ctx, "other", 4, nil, false, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -277,8 +280,9 @@ func TestConcurrentMutationsNeverResurrectRevokedKey(t *testing.T) {
 			_ = k.SetCap(ctx, "other", 4+(i%5))
 			_ = k.SetAllow(ctx, "other", []string{"claude"})
 			_ = k.SetCapture(ctx, "other", i%2 == 0)
+			_ = k.SetScrub(ctx, "other", []string{"off", "redact", "block"}[i%3])
 			name := fmt.Sprintf("tmp-%d", i)
-			if _, _, err := k.Create(ctx, name, 2, nil, false); err == nil {
+			if _, _, err := k.Create(ctx, name, 2, nil, false, "redact"); err == nil {
 				_ = k.Revoke(ctx, name)
 			}
 		}
@@ -298,7 +302,7 @@ func TestConcurrentMutationsNeverResurrectRevokedKey(t *testing.T) {
 	}
 
 	// Reusing the revoked key's name must only authenticate the new secret.
-	replacement, _, err := k.Create(ctx, "victim", 2, []string{"codex"}, false)
+	replacement, _, err := k.Create(ctx, "victim", 2, []string{"codex"}, false, "block")
 	if err != nil {
 		t.Fatalf("recreate victim: %v", err)
 	}
@@ -306,7 +310,47 @@ func TestConcurrentMutationsNeverResurrectRevokedKey(t *testing.T) {
 		t.Fatal("old victim secret accepted after name reuse")
 	}
 	got, ok := k.lookup(replacement)
-	if !ok || !got.Allows("codex", "gpt-5") || got.Allows("claude", "claude-x") {
+	if !ok || !got.Allows("codex", "gpt-5") || got.Allows("claude", "claude-x") || got.Scrub != "block" {
 		t.Fatalf("replacement key = %+v, ok=%v", got, ok)
+	}
+}
+
+func TestScrubModeAndJSONRedaction(t *testing.T) {
+	ctx := context.Background()
+	k, _ := newKeys(t)
+	secret, key, err := k.Create(ctx, "scrubbed", 0, nil, false, "REDACT")
+	if err != nil || key.Scrub != "redact" {
+		t.Fatalf("created %+v, %v", key, err)
+	}
+	raw, err := json.Marshal(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), `"scrub"`) {
+		t.Fatalf("keys.Key serialized scrub field into public JSON: %s", raw)
+	}
+	snap, ok := k.lookup(secret)
+	if !ok || snap.Scrub != "redact" {
+		t.Fatalf("lookup = %+v, %v", snap, ok)
+	}
+	if err := k.SetScrub(ctx, "scrubbed", "block"); err != nil {
+		t.Fatal(err)
+	}
+	if snap.Scrub != "redact" {
+		t.Error("existing snapshot mutated")
+	}
+	afterBlock, ok := k.lookup(secret)
+	if !ok || afterBlock.Scrub != "block" {
+		t.Fatalf("lookup after block = %+v, %v", afterBlock, ok)
+	}
+	list, err := k.List(ctx)
+	if err != nil || len(list) != 1 || list[0].Scrub != "block" {
+		t.Fatalf("list = %+v, %v", list, err)
+	}
+	if err := k.SetScrub(ctx, "scrubbed", "invalid"); err == nil {
+		t.Error("invalid scrub mode accepted")
+	}
+	if err := k.SetScrub(ctx, "nobody", "off"); err == nil {
+		t.Error("SetScrub on unknown key succeeded")
 	}
 }

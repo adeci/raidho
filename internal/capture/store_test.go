@@ -93,8 +93,8 @@ func TestOpenPermissionsAndPragmas(t *testing.T) {
 	if err := st.db.QueryRowContext(ctx, "PRAGMA journal_mode").Scan(&journalMode); err != nil {
 		t.Fatal(err)
 	}
-	if userVersion != 1 {
-		t.Fatalf("user_version = %d, want 1", userVersion)
+	if userVersion != len(migrations) {
+		t.Fatalf("user_version = %d, want %d", userVersion, len(migrations))
 	}
 	if autoVacuum != 2 {
 		t.Fatalf("auto_vacuum = %d, want 2 (INCREMENTAL)", autoVacuum)
@@ -832,5 +832,92 @@ func TestExportByteCappedBatchesAndStatsCache(t *testing.T) {
 		if got[i] != wantID {
 			t.Fatalf("row %d = %q, want %q", i, got[i], wantID)
 		}
+	}
+}
+
+func TestScrubMetadataAndV2Migration(t *testing.T) {
+	ctx := context.Background()
+	all := migrations
+	defer func() { migrations = all }()
+	migrations = all[:1]
+	path := filepath.Join(t.TempDir(), "captures.db")
+	st1, err := Open(ctx, path, Options{Log: quietLogger()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Seed a v1 row directly before running migration v2.
+	envHash := make([]byte, 32)
+	envHash[0] = 1
+	envData := []byte(`{"model":"m","messages":[{"role":"user","content":"clean"}]}`)
+	if _, err := st1.db.ExecContext(ctx, `
+		INSERT INTO blobs (hash, codec, kind, media_type, raw_bytes, stored_bytes, data, first_seen_ms)
+		VALUES (?, 0, 'envelope', '', ?, ?, ?, 1000)`, envHash, len(envData), len(envData), envData); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st1.db.ExecContext(ctx, `
+		INSERT INTO captures (
+			ts, request_id, key_id, key_name, route, format, model, upstream, account, sticky_key,
+			stream, status, outcome, error_code, ttft_ms, duration_ms,
+			in_tok, cache_read_tok, cache_write_tok, out_tok, reasoning_tok, cost_micros,
+			req_headers, req_headers_codec, req_envelope_hash, req_raw_bytes,
+			resp_headers, resp_headers_codec, resp_content_type, resp_body, resp_codec, resp_raw_bytes, resp_truncated
+		) VALUES (
+			?, 'legacy-cap', 1, 'k', 'messages', 'messages', 'm', 'u', 'a', '',
+			0, 200, 'completed', '', 0, 10,
+			0, 0, 0, 0, 0, 0,
+			X'7b7d', 0, ?, ?,
+			X'7b7d', 0, 'application/json', X'7b7d', 0, 2, 0
+		)`, time.Date(2026, 11, 26, 5, 0, 0, 0, time.UTC).UnixMilli(), envHash, len(envData)); err != nil {
+		t.Fatal(err)
+	}
+	if err := st1.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	migrations = all
+	st, err := Open(ctx, path, Options{Log: quietLogger()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	rules := map[string]int{"github_pat": 2, "aws_access_key": 1}
+	if !st.Enqueue(Pending{
+		TS: time.Date(2026, 11, 26, 5, 1, 0, 0, time.UTC), RequestID: "scrub-cap",
+		Format: "messages", Status: 200, Outcome: "completed",
+		ReqBody:    []byte(`{"model":"m","messages":[{"role":"user","content":"[REDACTED:github_pat:01020304]"}]}`),
+		RespBody:   []byte(`{"id":"2"}`),
+		ScrubHits:  3,
+		ScrubRules: rules,
+	}) {
+		t.Fatal("v2 Enqueue failed")
+	}
+	// Mutating caller's map after Enqueue must not race or affect persisted data.
+	rules["github_pat"] = 999
+	if err := st.Flush(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	sums, err := st.List(ctx, Filter{})
+	if err != nil || len(sums) != 2 {
+		t.Fatalf("List = %+v, %v", sums, err)
+	}
+	if sums[0].RequestID != "scrub-cap" || sums[0].ScrubHits != 3 || !reflect.DeepEqual(sums[0].ScrubRules, map[string]int{"github_pat": 2, "aws_access_key": 1}) {
+		t.Fatalf("scrubbed summary = %+v", sums[0])
+	}
+	if sums[1].RequestID != "legacy-cap" || sums[1].ScrubHits != 0 || sums[1].ScrubRules != nil {
+		t.Fatalf("legacy summary = %+v", sums[1])
+	}
+	rawLegacy, _ := json.Marshal(sums[1])
+	if strings.Contains(string(rawLegacy), "scrub_hits") || strings.Contains(string(rawLegacy), "scrub_rules") {
+		t.Fatalf("clean summary should omit scrub fields: %s", rawLegacy)
+	}
+
+	rec, err := st.Get(ctx, sums[0].ID, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rec.ScrubHits != 3 || !reflect.DeepEqual(rec.ScrubRules, map[string]int{"github_pat": 2, "aws_access_key": 1}) {
+		t.Fatalf("scrubbed record = %+v", rec.Summary)
 	}
 }

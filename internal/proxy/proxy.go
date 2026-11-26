@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"math"
 	"net/http"
 	"slices"
@@ -22,6 +23,7 @@ import (
 	"github.com/adeci/raidho/internal/live"
 	"github.com/adeci/raidho/internal/metrics"
 	"github.com/adeci/raidho/internal/pool"
+	"github.com/adeci/raidho/internal/scrub"
 	"github.com/adeci/raidho/internal/upstream"
 )
 
@@ -41,6 +43,7 @@ type Deps struct {
 	Keys    *keys.Keys
 	Metrics *metrics.Registry
 	Capture *capture.Store
+	Scrub   *scrub.Scrubber
 	Client  *http.Client
 	Log     *slog.Logger
 	Now     func() time.Time
@@ -165,13 +168,70 @@ func (p *Proxy) handler(route upstream.Route, path string) http.Handler {
 			p.reject(w, rq, http.StatusNotFound, codeModelNotAllowed, fmt.Sprintf("key %s may not use %s", key.Name, rq.model))
 			return
 		}
-		ureq := rq.upstreamRequest(target.Model)
-		if err := u.Admit(ureq); err != nil {
+		if err := u.Admit(rq.upstreamRequest(target.Model)); err != nil {
 			p.reject(w, rq, http.StatusForbidden, codeGate, err.Error())
 			return
 		}
+		if !p.scrubRequest(w, rq) {
+			return
+		}
+		ureq := rq.upstreamRequest(target.Model)
 		p.serve(w, r, rq, target, ureq)
 	})
+}
+
+func (p *Proxy) scrubRequest(w http.ResponseWriter, rq *request) bool {
+	if rq.key.Scrub == "" || rq.key.Scrub == string(scrub.Off) {
+		return true
+	}
+	if p.Scrub == nil {
+		p.Metrics.ScrubRequest("error")
+		w.Header().Set("X-Should-Retry", "false")
+		p.reject(w, rq, http.StatusBadRequest, codeScrubError, "secret scrubber is not configured")
+		return false
+	}
+	mode := scrub.Mode(rq.key.Scrub)
+	res, err := p.Scrub.ScrubJSON(rq.key.ID, mode, rq.body)
+	if err != nil {
+		p.Metrics.ScrubRequest("error")
+		w.Header().Set("X-Should-Retry", "false")
+		p.reject(w, rq, http.StatusBadRequest, codeScrubError, "could not inspect request body")
+		return false
+	}
+	if res.Hits == 0 {
+		p.Metrics.ScrubRequest("clean")
+		return true
+	}
+	if mode == scrub.Block || len(res.Unrewritable) > 0 {
+		rq.scrubHits = res.Hits
+		rq.scrubRules = res.RuleCounts
+		rq.scrubAction = "block"
+		p.Metrics.ScrubRequest("block")
+		p.Metrics.ScrubRedactions("block", res.Hits)
+		w.Header().Set("X-Should-Retry", "false")
+		rules := sortedRuleNames(res.RuleCounts)
+		msg := fmt.Sprintf("blocked %d secret(s) (%s) [request_id=%s]", res.Hits, strings.Join(rules, ", "), rq.id)
+		if len(res.Unrewritable) > 0 && mode == scrub.Redact {
+			msg = fmt.Sprintf("blocked %d secret(s) in unrewritable field(s) (%s) [request_id=%s]", res.Hits, strings.Join(rules, ", "), rq.id)
+		}
+		p.reject(w, rq, http.StatusBadRequest, codeSecretBlocked, msg)
+		return false
+	}
+	rq.body = res.Body
+	rq.scrubHits = res.Hits
+	rq.scrubRules = res.RuleCounts
+	rq.scrubAction = "redact"
+	p.Metrics.ScrubRequest("redact")
+	p.Metrics.ScrubRedactions("redact", res.Hits)
+	w.Header().Set("X-Raidho-Scrubbed", strconv.Itoa(res.Hits))
+	return true
+}
+
+func sortedRuleNames(counts map[string]int) []string {
+	if len(counts) == 0 {
+		return nil
+	}
+	return slices.Sorted(maps.Keys(counts))
 }
 
 // serve tries each account at most once. When all fail, the last upstream

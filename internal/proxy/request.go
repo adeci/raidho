@@ -12,18 +12,21 @@ import (
 )
 
 type request struct {
-	id      string
-	route   upstream.Route
-	path    string
-	query   string
-	key     keys.Key
-	client  string
-	start   time.Time
-	header  http.Header // forwardable client headers
-	body    []byte
-	model   string
-	stream  bool
-	session string
+	id          string
+	route       upstream.Route
+	path        string
+	query       string
+	key         keys.Key
+	client      string
+	start       time.Time
+	header      http.Header // forwardable client headers
+	body        []byte
+	model       string
+	stream      bool
+	session     string
+	scrubHits   int
+	scrubRules  map[string]int
+	scrubAction string
 }
 
 func (r *request) upstreamRequest(model string) *upstream.Request {

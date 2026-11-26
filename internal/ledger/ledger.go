@@ -3,6 +3,7 @@ package ledger
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"fmt"
 	"time"
 
@@ -31,7 +32,9 @@ type Row struct {
 	TTFT       *int64 // milliseconds to the first output; nil when none was seen
 	Sticky     string
 	Tokens     usage.Tokens
-	CostMicros *int64 // micro-USD; nil until a price is known, then Reprice fills it
+	CostMicros *int64         // micro-USD; nil until a price is known, then Reprice fills it
+	ScrubHits  int            `json:"scrub_hits,omitempty"`
+	ScrubRules map[string]int `json:"-"`
 }
 
 type Ledger struct {
@@ -45,15 +48,25 @@ func New(db *sql.DB, now func() time.Time) *Ledger {
 
 func (l *Ledger) Insert(ctx context.Context, r Row) error {
 	t := r.Tokens
+	var scrubRules any
+	if r.ScrubHits > 0 && len(r.ScrubRules) > 0 {
+		b, err := json.Marshal(r.ScrubRules)
+		if err != nil {
+			return fmt.Errorf("marshal scrub_rules: %w", err)
+		}
+		scrubRules = string(b)
+	}
 	_, err := l.db.ExecContext(ctx, `
 		INSERT INTO attempts (request_id, ts, key_id, session, route, upstream, account_id, model,
 			status, outcome, error_code, tier, duration_ms, ttft_ms, sticky,
-			input, cache_read, cache_write, cache_write_long, output, reasoning, cost_micros)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			input, cache_read, cache_write, cache_write_long, output, reasoning, cost_micros,
+			scrub_hits, scrub_rules)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		r.RequestID, r.TS.UnixMilli(), nullID(r.KeyID), r.Session, string(r.Route), r.Upstream,
 		nullID(r.AccountID), r.Model, r.Status, r.Outcome, nullText(r.ErrorCode), nullText(r.Tier),
 		r.Duration.Milliseconds(), r.TTFT, nullText(r.Sticky),
-		t.Input, t.CacheRead, t.CacheWrite, t.CacheWriteLong, t.Output, t.Reasoning, r.CostMicros)
+		t.Input, t.CacheRead, t.CacheWrite, t.CacheWriteLong, t.Output, t.Reasoning, r.CostMicros,
+		r.ScrubHits, scrubRules)
 	if err != nil {
 		return fmt.Errorf("insert attempt: %w", err)
 	}

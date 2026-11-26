@@ -783,3 +783,78 @@ func TestParseConfigCaptureFlags(t *testing.T) {
 		t.Error("expected error for NaN RAIDHO_CAPTURE_MAX_GB")
 	}
 }
+
+func TestParseConfigScrubFlagsAndSecrets(t *testing.T) {
+	dir := t.TempDir()
+	hexKey := strings.Repeat("ab", 32)
+	rawKey := make([]byte, 32)
+	rawKey[0] = ' '
+	rawKey[31] = '\n'
+	for i := 1; i < 31; i++ {
+		rawKey[i] = byte(i)
+	}
+	keyFile := filepath.Join(dir, "scrub.key")
+	if err := os.WriteFile(keyFile, rawKey, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	credDir := filepath.Join(dir, "creds")
+	if err := os.Mkdir(credDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(credDir, "scrub_hmac_key"), []byte(hexKey+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	getenv := func(m map[string]string) func(string) string {
+		return func(k string) string { return m[k] }
+	}
+
+	// Flag overrides env for --scrub-config; direct env overrides file/cred for HMAC key.
+	cfg, err := parseConfigEnv([]string{"--scrub-config", "/tmp/flag.json"}, getenv(map[string]string{
+		"RAIDHO_SCRUB_CONFIG":        "/tmp/env.json",
+		"RAIDHO_SCRUB_HMAC_KEY":      hexKey,
+		"RAIDHO_SCRUB_HMAC_KEY_FILE": keyFile,
+		"CREDENTIALS_DIRECTORY":      credDir,
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.scrubConfig != "/tmp/flag.json" || string(cfg.scrubHMACKey) != hexKey {
+		t.Fatalf("cfg = config:%q key:%q", cfg.scrubConfig, cfg.scrubHMACKey)
+	}
+
+	// *_FILE preserves exact 32 raw bytes including leading/trailing whitespace.
+	cfg, err = parseConfigEnv(nil, getenv(map[string]string{
+		"RAIDHO_SCRUB_CONFIG":        "/tmp/env.json",
+		"RAIDHO_SCRUB_HMAC_KEY_FILE": keyFile,
+		"CREDENTIALS_DIRECTORY":      credDir,
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.scrubConfig != "/tmp/env.json" || !bytes.Equal(cfg.scrubHMACKey, rawKey) {
+		t.Fatalf("file override corrupted raw key: len=%d", len(cfg.scrubHMACKey))
+	}
+
+	// CREDENTIALS_DIRECTORY fallback loads scrub_hmac_key.
+	cfg, err = parseConfigEnv(nil, getenv(map[string]string{
+		"CREDENTIALS_DIRECTORY": credDir,
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.TrimSpace(string(cfg.scrubHMACKey)) != hexKey {
+		t.Fatalf("cred key = %q", cfg.scrubHMACKey)
+	}
+
+	// RAIDHO_SCRUB_HMAC_KEY env var must be 64 hex chars (reject 32-char passphrases and bad hex).
+	if _, err := parseConfigEnv(nil, getenv(map[string]string{
+		"RAIDHO_SCRUB_HMAC_KEY": "thirty-two-char-passphrase-12345",
+	})); err == nil {
+		t.Error("expected error for 32-char non-hex RAIDHO_SCRUB_HMAC_KEY")
+	}
+	if _, err := parseConfigEnv(nil, getenv(map[string]string{
+		"RAIDHO_SCRUB_HMAC_KEY": strings.Repeat("zz", 32),
+	})); err == nil {
+		t.Error("expected error for invalid-hex RAIDHO_SCRUB_HMAC_KEY")
+	}
+}

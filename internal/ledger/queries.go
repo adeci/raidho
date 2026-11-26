@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"database/sql"
+	"encoding/json"
 	"fmt"
 	"slices"
 	"strings"
@@ -25,14 +26,15 @@ type Totals struct {
 	CostMicros     int64 `json:"cost_micros"`
 	// Unpriced counts rows with tokens but no known price. CostMicros leaves
 	// them out.
-	Unpriced int64 `json:"unpriced"`
-	Failed   int64 `json:"failed"`
+	Unpriced         int64 `json:"unpriced"`
+	Failed           int64 `json:"failed"`
+	ScrubbedRequests int64 `json:"scrubbed_requests,omitempty"`
 }
 
 func (t *Totals) dest() []any {
 	return []any{
 		&t.Requests, &t.Attempts, &t.Sessions, &t.Input, &t.CacheRead, &t.CacheWrite,
-		&t.CacheWriteLong, &t.Output, &t.Reasoning, &t.CostMicros, &t.Unpriced, &t.Failed,
+		&t.CacheWriteLong, &t.Output, &t.Reasoning, &t.CostMicros, &t.Unpriced, &t.Failed, &t.ScrubbedRequests,
 	}
 }
 
@@ -46,7 +48,8 @@ const (
 	totalsCols = `COUNT(DISTINCT a.request_id), COUNT(*), COUNT(DISTINCT NULLIF(a.session, '')),
 		COALESCE(SUM(a.input), 0), COALESCE(SUM(a.cache_read), 0), COALESCE(SUM(a.cache_write), 0),
 		COALESCE(SUM(a.cache_write_long), 0), COALESCE(SUM(a.output), 0), COALESCE(SUM(a.reasoning), 0),
-		COALESCE(SUM(a.cost_micros), 0), COALESCE(SUM(` + unpricedCond + `), 0), COALESCE(SUM(` + failedCond + `), 0)`
+		COALESCE(SUM(a.cost_micros), 0), COALESCE(SUM(` + unpricedCond + `), 0), COALESCE(SUM(` + failedCond + `), 0),
+		COUNT(DISTINCT CASE WHEN a.scrub_hits > 0 THEN a.request_id END)`
 	eventCols = `
 		COALESCE(SUM(a.status IN (503, 529) OR a.error_code LIKE '%overload%' OR a.error_code LIKE '%capacity%' OR a.error_code = 'slow_down'), 0),
 		COALESCE(SUM(a.outcome != 'rejected' AND (a.status = 429 OR a.error_code LIKE '%usage_limit%' OR a.error_code LIKE '%quota%')), 0),
@@ -91,6 +94,7 @@ type Filter struct {
 	// static upstream's name.
 	Account   string
 	RequestID string
+	Scrubbed  bool
 }
 
 func (f Filter) where() (string, []any) {
@@ -112,6 +116,9 @@ func (f Filter) where() (string, []any) {
 	}
 	if f.RequestID != "" {
 		conds, args = append(conds, "a.request_id = ?"), append(args, f.RequestID)
+	}
+	if f.Scrubbed {
+		conds = append(conds, "a.scrub_hits > 0")
 	}
 	return " WHERE " + strings.Join(conds, " AND "), args
 }
@@ -1014,7 +1021,9 @@ type Attempt struct {
 	TTFT      *int64    `json:"ttft_ms"`
 	Sticky    string    `json:"sticky"`
 	usage.Tokens
-	CostMicros *int64 `json:"cost_micros"`
+	CostMicros *int64         `json:"cost_micros"`
+	ScrubHits  int            `json:"scrub_hits,omitempty"`
+	ScrubRules map[string]int `json:"-"`
 }
 
 // Attempts pages newest first. before is the id to continue below, or 0 for
@@ -1028,7 +1037,8 @@ func (l *Ledger) Attempts(ctx context.Context, f Filter, before int64, limit int
 		SELECT a.id, a.request_id, a.ts, COALESCE(`+keyNameExpr+`, ''), a.session, a.route, a.upstream,
 			COALESCE(`+accountNameExpr+`, a.upstream), a.account_id, a.model, a.status, a.outcome,
 			COALESCE(a.error_code, ''), COALESCE(a.tier, ''), a.duration_ms, a.ttft_ms, COALESCE(a.sticky, ''),
-			a.input, a.cache_read, a.cache_write, a.cache_write_long, a.output, a.reasoning, a.cost_micros
+			a.input, a.cache_read, a.cache_write, a.cache_write_long, a.output, a.reasoning, a.cost_micros,
+			a.scrub_hits, a.scrub_rules
 		FROM attempts a`+keyJoin+accountJoin+where+` ORDER BY a.id DESC LIMIT ?`, append(args, limit)...)
 	if err != nil {
 		return nil, fmt.Errorf("list attempts: %w", err)
@@ -1038,13 +1048,20 @@ func (l *Ledger) Attempts(ctx context.Context, f Filter, before int64, limit int
 	for rows.Next() {
 		var a Attempt
 		var ts int64
+		var scrubRules sql.NullString
 		if err := rows.Scan(&a.ID, &a.RequestID, &ts, &a.Key, &a.Session, &a.Route, &a.Upstream,
 			&a.Account, &a.AccountID, &a.Model, &a.Status, &a.Outcome, &a.ErrorCode, &a.Tier, &a.Duration,
 			&a.TTFT, &a.Sticky, &a.Input, &a.CacheRead, &a.CacheWrite, &a.CacheWriteLong, &a.Output,
-			&a.Reasoning, &a.CostMicros); err != nil {
+			&a.Reasoning, &a.CostMicros, &a.ScrubHits, &scrubRules); err != nil {
 			return nil, fmt.Errorf("list attempts: %w", err)
 		}
 		a.TS = time.UnixMilli(ts)
+		if scrubRules.Valid && scrubRules.String != "" {
+			var m map[string]int
+			if err := json.Unmarshal([]byte(scrubRules.String), &m); err == nil && len(m) > 0 {
+				a.ScrubRules = m
+			}
+		}
 		out = append(out, a)
 	}
 	return out, rows.Err()
@@ -1118,4 +1135,118 @@ func (l *Ledger) KeysLastUsed(ctx context.Context) (map[int64]time.Time, error) 
 		}
 	}
 	return out, rows.Err()
+}
+
+type RuleStat struct {
+	Rule    string `json:"rule"`
+	Hits    int64  `json:"hits"`
+	Blocked int64  `json:"blocked"`
+}
+
+type ScrubStats struct {
+	TodayRequests int64      `json:"today_requests"`
+	MonthRequests int64      `json:"month_requests"`
+	TodayHits     int64      `json:"today_hits"`
+	MonthHits     int64      `json:"month_hits"`
+	BlockedToday  int64      `json:"blocked_today"`
+	BlockedMonth  int64      `json:"blocked_month"`
+	ByRule        []RuleStat `json:"by_rule"`
+}
+
+// ScrubStats aggregates scrubbed requests using attempts_scrubbed, deduplicated
+// per request_id so failover retries never double-count hits or rules.
+func (l *Ledger) ScrubStats(ctx context.Context, todayStart, monthStart time.Time) (ScrubStats, error) {
+	since := monthStart
+	if todayStart.Before(since) {
+		since = todayStart
+	}
+	todayMS, monthMS := todayStart.UnixMilli(), monthStart.UnixMilli()
+	// Filter on scrub_hits > 0 AND ts >= ? with no GROUP BY so SQLite scans
+	// the attempts_scrubbed partial index rather than attempts_request.
+	rows, err := l.db.QueryContext(ctx, `
+		SELECT request_id, ts, scrub_hits, COALESCE(error_code, ''), COALESCE(scrub_rules, '')
+		FROM attempts
+		WHERE scrub_hits > 0 AND ts >= ?`, since.UnixMilli())
+	if err != nil {
+		return ScrubStats{}, fmt.Errorf("scrub stats: %w", err)
+	}
+	defer rows.Close()
+
+	type reqAgg struct {
+		minTS     int64
+		hits      int64
+		blocked   bool
+		rulesJSON string
+	}
+	byReq := map[string]*reqAgg{}
+	for rows.Next() {
+		var reqID, errCode, rulesJSON string
+		var ts, hits int64
+		if err := rows.Scan(&reqID, &ts, &hits, &errCode, &rulesJSON); err != nil {
+			return ScrubStats{}, fmt.Errorf("scrub stats: %w", err)
+		}
+		agg := byReq[reqID]
+		if agg == nil {
+			agg = &reqAgg{minTS: ts, hits: hits, rulesJSON: rulesJSON}
+			byReq[reqID] = agg
+		} else {
+			if ts < agg.minTS {
+				agg.minTS = ts
+			}
+			if hits > agg.hits {
+				agg.hits = hits
+			}
+			if agg.rulesJSON == "" && rulesJSON != "" {
+				agg.rulesJSON = rulesJSON
+			}
+		}
+		if errCode == "secret_blocked" {
+			agg.blocked = true
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return ScrubStats{}, fmt.Errorf("scrub stats: %w", err)
+	}
+
+	out := ScrubStats{ByRule: []RuleStat{}}
+	byRule := map[string]*RuleStat{}
+	for _, agg := range byReq {
+		if agg.minTS >= todayMS {
+			out.TodayRequests++
+			out.TodayHits += agg.hits
+			if agg.blocked {
+				out.BlockedToday++
+			}
+		}
+		if agg.minTS >= monthMS {
+			out.MonthRequests++
+			out.MonthHits += agg.hits
+			if agg.blocked {
+				out.BlockedMonth++
+			}
+			if agg.rulesJSON != "" {
+				var counts map[string]int
+				if err := json.Unmarshal([]byte(agg.rulesJSON), &counts); err == nil {
+					for rule, n := range counts {
+						st := byRule[rule]
+						if st == nil {
+							st = &RuleStat{Rule: rule}
+							byRule[rule] = st
+						}
+						st.Hits += int64(n)
+						if agg.blocked {
+							st.Blocked += int64(n)
+						}
+					}
+				}
+			}
+		}
+	}
+	for _, st := range byRule {
+		out.ByRule = append(out.ByRule, *st)
+	}
+	slices.SortFunc(out.ByRule, func(a, b RuleStat) int {
+		return cmp.Or(cmp.Compare(b.Hits, a.Hits), cmp.Compare(b.Blocked, a.Blocked), cmp.Compare(a.Rule, b.Rule))
+	})
+	return out, nil
 }

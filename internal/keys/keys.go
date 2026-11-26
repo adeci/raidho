@@ -1,6 +1,7 @@
 package keys
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -9,9 +10,11 @@ import (
 	"fmt"
 	"regexp"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
+	"github.com/adeci/raidho/internal/scrub"
 	"github.com/adeci/raidho/internal/store"
 )
 
@@ -31,8 +34,9 @@ type Key struct {
 	// Allow lists the models the key may use; see ParseAllow.
 	Allow    []string `json:"allow"`
 	InFlight int      `json:"in_flight"`
-	// Capture is admin-only and never serialized in public key responses.
-	Capture bool `json:"-"`
+	// Capture and Scrub are admin-only and never serialized in public key responses.
+	Capture bool   `json:"-"`
+	Scrub   string `json:"-"`
 }
 
 type Keys struct {
@@ -86,8 +90,8 @@ func CheckName(name string) error {
 }
 
 // Create returns the key's secret. Only its SHA-256 is stored, so the secret
-// cannot be shown again. A zero capacity means defaultCap.
-func (k *Keys) Create(ctx context.Context, name string, capacity int, allow []string, capture bool) (string, Key, error) {
+// cannot be shown again. A zero capacity means defaultCap; empty scrubMode defaults to "off".
+func (k *Keys) Create(ctx context.Context, name string, capacity int, allow []string, capture bool, scrubMode string) (string, Key, error) {
 	if err := CheckName(name); err != nil {
 		return "", Key{}, err
 	}
@@ -101,13 +105,20 @@ func (k *Keys) Create(ctx context.Context, name string, capacity int, allow []st
 	if err != nil {
 		return "", Key{}, err
 	}
+	mode := scrub.Off
+	if strings.TrimSpace(scrubMode) != "" {
+		mode, err = scrub.ParseMode(scrubMode)
+		if err != nil {
+			return "", Key{}, err
+		}
+	}
 	secret := prefix + hex.EncodeToString(randomBytes(32))
 	sum := sha256.Sum256([]byte(secret))
 
 	k.writeMu.Lock()
 	defer k.writeMu.Unlock()
 	createdAt := k.now()
-	row := store.Key{Name: name, Hash: sum[:], CreatedAt: createdAt, Cap: capacity, Allow: allow, Capture: capture}
+	row := store.Key{Name: name, Hash: sum[:], CreatedAt: createdAt, Cap: capacity, Allow: allow, Capture: capture, Scrub: string(mode)}
 	id, err := k.store.InsertKey(ctx, row)
 	if err != nil {
 		return "", Key{}, err
@@ -116,7 +127,7 @@ func (k *Keys) Create(ctx context.Context, name string, capacity int, allow []st
 	k.mu.Lock()
 	k.byHash[sum] = row
 	k.mu.Unlock()
-	return secret, Key{ID: id, Name: name, CreatedAt: createdAt, Cap: capacity, Allow: slices.Clone(allow), Capture: capture}, nil
+	return secret, Key{ID: id, Name: name, CreatedAt: createdAt, Cap: capacity, Allow: slices.Clone(allow), Capture: capture, Scrub: string(mode)}, nil
 }
 
 func (k *Keys) Revoke(ctx context.Context, name string) error {
@@ -200,6 +211,28 @@ func (k *Keys) SetCapture(ctx context.Context, name string, capture bool) error 
 	return nil
 }
 
+func (k *Keys) SetScrub(ctx context.Context, name, mode string) error {
+	m, err := scrub.ParseMode(mode)
+	if err != nil {
+		return err
+	}
+	k.writeMu.Lock()
+	defer k.writeMu.Unlock()
+	if err := k.store.SetKeyScrub(ctx, name, string(m)); err != nil {
+		return err
+	}
+	k.mu.Lock()
+	for sum, r := range k.byHash {
+		if r.Name == name {
+			r.Scrub = string(m)
+			k.byHash[sum] = r
+			break
+		}
+	}
+	k.mu.Unlock()
+	return nil
+}
+
 // List includes revoked keys.
 func (k *Keys) List(ctx context.Context) ([]Key, error) {
 	rows, err := k.store.Keys(ctx)
@@ -213,6 +246,7 @@ func (k *Keys) List(ctx context.Context) ([]Key, error) {
 		out = append(out, Key{
 			ID: r.ID, Name: r.Name, CreatedAt: r.CreatedAt, RevokedAt: r.RevokedAt,
 			Cap: r.Cap, Allow: r.Allow, InFlight: k.inflight[r.ID], Capture: r.Capture,
+			Scrub: cmp.Or(r.Scrub, string(scrub.Off)),
 		})
 	}
 	return out, nil
@@ -228,7 +262,7 @@ func (k *Keys) lookup(secret string) (Key, bool) {
 	}
 	return Key{
 		ID: r.ID, Name: r.Name, CreatedAt: r.CreatedAt, Cap: r.Cap, Allow: r.Allow,
-		InFlight: k.inflight[r.ID], Capture: r.Capture,
+		InFlight: k.inflight[r.ID], Capture: r.Capture, Scrub: cmp.Or(r.Scrub, string(scrub.Off)),
 	}, true
 }
 

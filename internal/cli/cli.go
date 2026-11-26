@@ -32,9 +32,9 @@ type opts struct {
 	limit, last, cap, days                            int
 	before                                            int64
 	maxGB                                             float64
-	alias, allow                                      string
+	alias, allow, scrub, scrubConfig, format          string
 	baseURL, auth, formats, price                     string
-	admin, readKey, capture, raw                      bool
+	admin, readKey, capture, raw, scrubbed            bool
 }
 
 type cmd struct {
@@ -44,6 +44,7 @@ type cmd struct {
 	summary string
 	help    string
 	admin   bool // sends RAIDHO_ADMIN_TOKEN
+	offline bool // runs locally without talking to the server
 	setup   func(*flag.FlagSet, *opts)
 	run     func(*call) error
 }
@@ -80,7 +81,7 @@ func (c *call) printJSON(raw []byte) {
 }
 
 // commands are in help order.
-var commands = slices.Concat(statusCmds, usageCmds, liveCmds, modelCmds, accountCmds, keyCmds, captureCmds, upstreamCmds, priceCmds)
+var commands = slices.Concat(statusCmds, usageCmds, liveCmds, modelCmds, accountCmds, keyCmds, captureCmds, upstreamCmds, priceCmds, scrubCmds)
 
 // Run runs args, without the program name, and returns the exit code.
 func Run(ctx context.Context, args []string) int {
@@ -173,6 +174,12 @@ func run(ctx context.Context, args []string, in io.Reader, out, errw io.Writer, 
 		api: newClient(base, token), o: o, args: pos, set: set,
 		now: time.Now, getenv: getenv, interactive: isTerminal(in),
 	})
+	if ec, ok := errors.AsType[exitCodeError](err); ok {
+		if ec.msg != "" {
+			fmt.Fprintf(errw, "raidho %s: %s\n", c.path, ec.msg)
+		}
+		return ec.code
+	}
 	switch _, bad := errors.AsType[usageError](err); {
 	case err == nil, errors.Is(err, context.Canceled) && ctx.Err() != nil:
 		return exitOK
@@ -188,6 +195,13 @@ func run(ctx context.Context, args []string, in io.Reader, out, errw io.Writer, 
 type usageError string
 
 func (e usageError) Error() string { return string(e) }
+
+type exitCodeError struct {
+	code int
+	msg  string
+}
+
+func (e exitCodeError) Error() string { return e.msg }
 
 func isTerminal(r io.Reader) bool {
 	f, ok := r.(*os.File)
@@ -297,14 +311,17 @@ Server commands:
   hash-password      read a password on stdin, print its argon2id hash
 
 `)
-	for _, admin := range []bool{false, true} {
-		if admin {
-			fmt.Fprintln(w, "\nAdmin commands (send RAIDHO_ADMIN_TOKEN):")
-		} else {
-			fmt.Fprintln(w, "Commands that read (no token needed):")
-		}
+	for _, sec := range []struct {
+		heading string
+		match   func(*cmd) bool
+	}{
+		{"Commands that read (no token needed):", func(c *cmd) bool { return !c.admin && !c.offline }},
+		{"\nAdmin commands (send RAIDHO_ADMIN_TOKEN):", func(c *cmd) bool { return c.admin }},
+		{"\nOffline commands (no server needed):", func(c *cmd) bool { return c.offline }},
+	} {
+		fmt.Fprintln(w, sec.heading)
 		for _, c := range commands {
-			if c.admin == admin {
+			if sec.match(c) {
 				fmt.Fprintf(w, "  %-36s %s\n", strings.Join(append([]string{c.path}, c.args...), " "), c.summary)
 			}
 		}
@@ -333,7 +350,11 @@ func writeHelp(w io.Writer, c *cmd) {
 	if c.flags != "" {
 		usage = append(usage, c.flags)
 	}
-	usage = append(usage, "[--json]", "[--url URL]")
+	if c.offline {
+		usage = append(usage, "[--json]")
+	} else {
+		usage = append(usage, "[--json]", "[--url URL]")
+	}
 	fmt.Fprintf(w, "raidho %s - %s\n\nUsage:\n  raidho %s\n\n", c.path, c.summary, strings.Join(usage, " "))
 	fmt.Fprintln(w, strings.TrimSpace(c.help))
 	var subs []*cmd

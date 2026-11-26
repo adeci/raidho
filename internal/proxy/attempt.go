@@ -293,7 +293,7 @@ func (p *Proxy) begin(rq *request, pick pool.Pick) (time.Time, int64) {
 	id := p.Live.Start(live.Entry{
 		RequestID: rq.id, TS: start, Key: rq.key.Name, Client: rq.client, Route: string(rq.route),
 		Stream: rq.stream, Model: rq.model, Upstream: pick.Key.Upstream, Account: pick.Alias,
-		Sticky: string(pick.Sticky),
+		Sticky: string(pick.Sticky), ScrubHits: rq.scrubHits, ScrubAction: rq.scrubAction,
 	})
 	return start, id
 }
@@ -306,6 +306,7 @@ func (p *Proxy) finish(rq *request, pick pool.Pick, start time.Time, liveID int6
 		Status: res.status, Outcome: rep.Outcome, ErrorCode: rep.ErrorCode, Tier: rep.Tier,
 		Duration: p.Now().Sub(start), Sticky: string(pick.Sticky), Tokens: rep.Tokens,
 		CostMicros: p.Cost(pick.Key.Upstream, rq.model, rq.route, rep.Tier, rep.Tokens),
+		ScrubHits:  rq.scrubHits, ScrubRules: rq.scrubRules,
 	}
 	if res.output {
 		row.TTFT = new(res.ttft.Milliseconds())
@@ -348,6 +349,8 @@ func (p *Proxy) finish(rq *request, pick pool.Pick, start time.Time, liveID int6
 			RespBody:        res.respBody,
 			RespRawBytes:    res.respRawBytes,
 			RespTruncated:   res.respTruncated,
+			ScrubHits:       rq.scrubHits,
+			ScrubRules:      rq.scrubRules,
 		})
 	}
 }
@@ -363,7 +366,7 @@ func (p *Proxy) reject(w http.ResponseWriter, rq *request, status int, code, mes
 	p.record(rq, ledger.Row{
 		RequestID: rq.id, TS: rq.start, KeyID: rq.key.ID, Session: rq.session, Route: rq.route,
 		Model: rq.model, Status: status, Outcome: ledger.Rejected, ErrorCode: code,
-		Duration: p.Now().Sub(rq.start),
+		Duration: p.Now().Sub(rq.start), ScrubHits: rq.scrubHits, ScrubRules: rq.scrubRules,
 	}, 0, "")
 }
 
@@ -376,7 +379,7 @@ func (p *Proxy) record(rq *request, row ledger.Row, liveID int64, alias string) 
 		Route: string(row.Route), Stream: rq.stream, Model: row.Model, Upstream: row.Upstream,
 		Account: alias, Sticky: row.Sticky, Status: row.Status, Outcome: row.Outcome,
 		ErrorCode: row.ErrorCode, DurationMS: row.Duration.Milliseconds(), TTFTMS: row.TTFT, Tokens: row.Tokens,
-		CostMicros: row.CostMicros,
+		CostMicros: row.CostMicros, ScrubHits: rq.scrubHits, ScrubAction: rq.scrubAction,
 	}
 	p.Live.End(entry)
 
@@ -393,9 +396,15 @@ func (p *Proxy) record(rq *request, row ledger.Row, liveID int64, alias string) 
 	if row.CostMicros != nil {
 		p.Metrics.Add(metrics.CostMicros, float64(*row.CostMicros), "upstream", row.Upstream)
 	}
-	p.Log.Info("attempt", "request_id", row.RequestID, "key", rq.key.Name, "route", string(row.Route),
+	args := []any{
+		"request_id", row.RequestID, "key", rq.key.Name, "route", string(row.Route),
 		"upstream", row.Upstream, "account", alias, "model", row.Model, "status", row.Status,
-		"outcome", row.Outcome, "error_code", row.ErrorCode, "duration_ms", row.Duration.Milliseconds())
+		"outcome", row.Outcome, "error_code", row.ErrorCode, "duration_ms", row.Duration.Milliseconds(),
+	}
+	if row.ScrubHits > 0 {
+		args = append(args, "scrub_hits", row.ScrubHits, "scrub_action", rq.scrubAction, "scrub_rules", sortedRuleNames(row.ScrubRules))
+	}
+	p.Log.Info("attempt", args...)
 }
 
 // Cost is the API-equivalent cost in micro-USD, or nil while unknown. It is

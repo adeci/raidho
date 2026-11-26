@@ -87,7 +87,7 @@ Columns:
 	},
 }, {
 	path:    "requests",
-	flags:   "[--since 1h] [--from T] [--to T] [--key K] [--model M] [--account A] [--request ID] [--limit 50] [--before ID]",
+	flags:   "[--since 1h] [--from T] [--to T] [--key K] [--model M] [--account A] [--request ID] [--scrubbed] [--limit 50] [--before ID]",
 	summary: "upstream attempts, newest first",
 	help: `Lists ledger rows newest first: one per upstream attempt (a request that
 failed over has several, sharing its REQUEST id) and one per router
@@ -121,12 +121,16 @@ for the next page.`,
 		fs.StringVar(&o.since, "since", "", sinceHelp+" (default 1h)")
 		filterFlags(fs, o)
 		fs.StringVar(&o.request, "request", "", "only attempts of request `ID` (within --since / --from..--to)")
+		fs.BoolVar(&o.scrubbed, "scrubbed", false, "only attempts where the secret scrubber matched")
 		fs.IntVar(&o.limit, "limit", 50, "print at most `N` rows (1-1000)")
 		fs.Int64Var(&o.before, "before", 0, "continue below attempt `ID` (from the previous page)")
 	},
 	run: func(c *call) error {
 		q := filterQuery(c.o)
 		q.Set("limit", strconv.Itoa(c.o.limit))
+		if c.o.scrubbed {
+			q.Set("scrubbed", "1")
+		}
 		if c.o.before > 0 {
 			q.Set("before", strconv.FormatInt(c.o.before, 10))
 		}

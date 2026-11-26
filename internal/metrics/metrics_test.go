@@ -87,3 +87,35 @@ func TestCaptureDropped(t *testing.T) {
 		t.Fatalf("capture dropped counter mismatch:\n%s", buf.String())
 	}
 }
+
+func TestScrubMetrics(t *testing.T) {
+	r := New()
+	r.ScrubRequest("clean")
+	r.ScrubRequest("redact")
+	r.ScrubRequest("block")
+	r.ScrubRequest("error")
+	r.ScrubRedactions("redact", 3)
+	r.ScrubRedactions("block", 2)
+	r.ScrubRedactions("redact", 0)
+
+	var buf bytes.Buffer
+	if err := r.Write(&buf, nil); err != nil {
+		t.Fatal(err)
+	}
+	out := buf.String()
+	for _, want := range []string{
+		`raidho_scrub_requests_total{action="clean"} 1`,
+		`raidho_scrub_requests_total{action="redact"} 1`,
+		`raidho_scrub_requests_total{action="block"} 1`,
+		`raidho_scrub_requests_total{action="error"} 1`,
+		`raidho_scrub_redactions_total{action="redact"} 3`,
+		`raidho_scrub_redactions_total{action="block"} 2`,
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("missing %q:\n%s", want, out)
+		}
+	}
+	if strings.Contains(out, `rule=`) {
+		t.Fatalf("public metrics must not include rule label:\n%s", out)
+	}
+}

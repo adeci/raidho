@@ -120,6 +120,7 @@ var fixtures = map[string]any{
 				Month:      ledger.Totals{Requests: 340, CostMicros: 41_000_000, Unpriced: 2},
 			},
 			Capture: true,
+			Scrub:   "redact",
 		},
 		{
 			KeyInfo: web.KeyInfo{
@@ -128,13 +129,14 @@ var fixtures = map[string]any{
 		},
 	}},
 	"POST /api/admin/keys": web.CreateKeyResponse{
-		Key:    web.AdminKey{KeyInfo: web.KeyInfo{Key: keys.Key{Name: "ci", Cap: 4, Allow: []string{"claude/*"}}}},
+		Key:    web.AdminKey{KeyInfo: web.KeyInfo{Key: keys.Key{Name: "ci", Cap: 4, Allow: []string{"claude/*"}}}, Scrub: "off"},
 		Secret: "raidho_" + strings.Repeat("ab", 32),
 	},
 	"POST /api/admin/keys/ci/revoke":  nil,
 	"POST /api/admin/keys/ci/cap":     nil,
 	"POST /api/admin/keys/ci/allow":   nil,
-	"POST /api/admin/keys/ci/capture": web.AdminKeyResponse{Key: web.AdminKey{KeyInfo: web.KeyInfo{Key: keys.Key{Name: "ci", Cap: 16, Allow: []string{"*"}}}, Capture: true}},
+	"POST /api/admin/keys/ci/capture": web.AdminKeyResponse{Key: web.AdminKey{KeyInfo: web.KeyInfo{Key: keys.Key{Name: "ci", Cap: 16, Allow: []string{"*"}}}, Capture: true, Scrub: "off"}},
+	"POST /api/admin/keys/ci/scrub":   web.AdminKeyResponse{Key: web.AdminKey{KeyInfo: web.KeyInfo{Key: keys.Key{Name: "ci", Cap: 16, Allow: []string{"*"}}}, Scrub: "block"}},
 	"GET /api/admin/captures": web.CapturesResponse{
 		NextBefore: 41,
 		Captures: []capture.Summary{
@@ -315,8 +317,8 @@ func TestCommands(t *testing.T) {
 			calls: []string{"GET /api/keys"},
 		},
 		{
-			name: "keys with token shows capture", args: []string{"keys"}, token: "tok",
-			out:   []string{"CAPTURE", "ci", "on", "revoked 2026-11-01 10:00", "-"},
+			name: "keys with token shows capture and scrub", args: []string{"keys"}, token: "tok",
+			out:   []string{"CAPTURE", "SCRUB", "ci", "on", "redact", "revoked 2026-11-01 10:00", "-"},
 			calls: []string{"GET /api/admin/keys"},
 		},
 		{
@@ -382,6 +384,49 @@ func TestCommands(t *testing.T) {
 		{
 			name: "keys capture bad value", args: []string{"keys", "capture", "ci", "maybe"}, token: "tok",
 			code: exitUsage, errOut: []string{`capture "maybe": want on or off`},
+		},
+		{
+			name: "keys create with --scrub", args: []string{"keys", "create", "ci", "--scrub", "redact"}, token: "tok",
+			handlers: map[string]http.HandlerFunc{
+				"POST /api/admin/keys": func(w http.ResponseWriter, r *http.Request) {
+					json.NewEncoder(w).Encode(web.CreateKeyResponse{
+						Key:    web.AdminKey{KeyInfo: web.KeyInfo{Key: keys.Key{Name: "ci", Cap: 16, Allow: []string{"*"}}}, Scrub: "redact"},
+						Secret: "raidho_" + strings.Repeat("ef", 32),
+					})
+				},
+			},
+			out: []string{"raidho_efef"}, errOut: []string{"scrub redact"}, calls: []string{"POST /api/admin/keys"},
+			check: func(t *testing.T, reqs []seen) {
+				if reqs[0].body["scrub"] != "redact" {
+					t.Errorf("body = %+v", reqs[0].body)
+				}
+			},
+		},
+		{
+			name: "keys create bad --scrub", args: []string{"keys", "create", "ci", "--scrub", "bogus"}, token: "tok",
+			code: exitUsage, errOut: []string{"invalid scrub mode"},
+		},
+		{
+			name: "keys scrub", args: []string{"keys", "scrub", "ci", "block"}, token: "tok",
+			out: []string{"key ci: scrub block"}, calls: []string{"POST /api/admin/keys/ci/scrub"},
+			check: func(t *testing.T, reqs []seen) {
+				if reqs[0].body["scrub"] != "block" {
+					t.Errorf("body = %+v", reqs[0].body)
+				}
+			},
+		},
+		{
+			name: "keys scrub bad mode", args: []string{"keys", "scrub", "ci", "audit"}, token: "tok",
+			code: exitUsage, errOut: []string{"invalid scrub mode"},
+		},
+		{
+			name: "requests with --scrubbed", args: []string{"requests", "--scrubbed"},
+			calls: []string{"GET /api/requests"},
+			check: func(t *testing.T, reqs []seen) {
+				if reqs[0].query["scrubbed"] != "1" {
+					t.Errorf("query = %v", reqs[0].query)
+				}
+			},
 		},
 		{
 			name: "captures requires token", args: []string{"captures", "list"},
@@ -1335,4 +1380,109 @@ func TestCapturesExport(t *testing.T) {
 	if _, err := os.Stat(freshOut); !os.IsNotExist(err) {
 		t.Fatalf("failed export left output file behind: %v", err)
 	}
+}
+
+func TestScrubOfflineCommands(t *testing.T) {
+	const awsSecret = "AKIA47CR2N3P5Q7R6S2T"
+	ctx := context.Background()
+
+	// Offline commands never touch the network (even with an unreachable URL).
+	t.Run("scrub rules table and json and config", func(t *testing.T) {
+		res := runCLI(ctx, "http://127.0.0.1:1", "", "", "scrub", "rules")
+		if res.code != exitOK || !strings.Contains(res.out, "ID") || !strings.Contains(res.out, "aws_access_key_id") || !strings.Contains(res.out, "generic_env_secret") {
+			t.Fatalf("scrub rules: code=%d out=%q err=%q", res.code, res.out, res.errOut)
+		}
+		resJSON := runCLI(ctx, "http://127.0.0.1:1", "", "", "scrub", "rules", "--json")
+		if resJSON.code != exitOK {
+			t.Fatalf("scrub rules --json: code=%d err=%q", resJSON.code, resJSON.errOut)
+		}
+		var parsed struct {
+			Rules []struct {
+				ID      string `json:"id"`
+				Enabled bool   `json:"enabled"`
+			} `json:"rules"`
+		}
+		if err := json.Unmarshal([]byte(resJSON.out), &parsed); err != nil || len(parsed.Rules) < 40 {
+			t.Fatalf("rules json parse err=%v len=%d", err, len(parsed.Rules))
+		}
+
+		cfgPath := filepath.Join(t.TempDir(), "scrub.json")
+		if err := os.WriteFile(cfgPath, []byte(`{"enable_rules":["generic_env_secret"],"disable_rules":["aws_access_key_id"]}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		resCfg := runCLI(ctx, "http://127.0.0.1:1", "", "", "scrub", "rules", "--config", cfgPath, "--json")
+		if resCfg.code != exitOK {
+			t.Fatalf("scrub rules --config: code=%d err=%q", resCfg.code, resCfg.errOut)
+		}
+		if err := json.Unmarshal([]byte(resCfg.out), &parsed); err != nil {
+			t.Fatal(err)
+		}
+		byID := map[string]bool{}
+		for _, r := range parsed.Rules {
+			byID[r.ID] = r.Enabled
+		}
+		if !byID["generic_env_secret"] || byID["aws_access_key_id"] {
+			t.Fatalf("config toggles not applied: generic=%v aws=%v", byID["generic_env_secret"], byID["aws_access_key_id"])
+		}
+
+		resBad := runCLI(ctx, "http://127.0.0.1:1", "", "", "scrub", "rules", "--config", filepath.Join(t.TempDir(), "missing.json"))
+		if resBad.code != exitUsage {
+			t.Fatalf("missing config code = %d, want 2", resBad.code)
+		}
+	})
+
+	t.Run("scrub test clean, findings, skip zones, file, json, and errors", func(t *testing.T) {
+		// Clean stdin -> exit 0.
+		res := runCLI(ctx, "http://127.0.0.1:1", "", "nothing secret here\n", "scrub", "test")
+		if res.code != exitOK || !strings.Contains(res.out, "clean") {
+			t.Fatalf("clean text: code=%d out=%q err=%q", res.code, res.out, res.errOut)
+		}
+
+		// Secret in stdin with '-' -> exit 1, silent stderr, NEVER prints raw secret.
+		res = runCLI(ctx, "http://127.0.0.1:1", "", "key="+awsSecret+"\n", "scrub", "test", "-")
+		if res.code != exitError || res.errOut != "" || !strings.Contains(res.out, "aws_access_key_id") || strings.Contains(res.out, awsSecret) {
+			t.Fatalf("text finding: code=%d out=%q err=%q", res.code, res.out, res.errOut)
+		}
+
+		// JSON auto-detection respects skip zones (thinking block skipped -> clean exit 0).
+		skipJSON := `{"messages":[{"role":"assistant","content":[{"type":"thinking","thinking":"` + awsSecret + `","signature":"sig"}]}]}`
+		res = runCLI(ctx, "http://127.0.0.1:1", "", skipJSON, "scrub", "test", "--json")
+		if res.code != exitOK || !strings.Contains(res.out, `"format":"json"`) || !strings.Contains(res.out, `"hits":0`) {
+			t.Fatalf("skip zone json: code=%d out=%q err=%q", res.code, res.out, res.errOut)
+		}
+
+		// JSON file with finding -> exit 1, redacted output has placeholder, never raw secret.
+		f := filepath.Join(t.TempDir(), "req.json")
+		if err := os.WriteFile(f, []byte(`{"messages":[{"role":"user","content":"`+awsSecret+`"}]}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		res = runCLI(ctx, "http://127.0.0.1:1", "", "", "scrub", "test", "--json", f)
+		if res.code != exitError || res.errOut != "" || strings.Contains(res.out, awsSecret) || !strings.Contains(res.out, "[REDACTED:aws_access_key_id:") {
+			t.Fatalf("json file finding: code=%d out=%q err=%q", res.code, res.out, res.errOut)
+		}
+
+		// Unrewritable JSON object key -> exit 1, must NOT include unredacted body in --json.
+		res = runCLI(ctx, "http://127.0.0.1:1", "", `{"`+awsSecret+`":"v"}`, "scrub", "test", "--format", "json", "--json")
+		if res.code != exitError || strings.Contains(res.out, awsSecret) || !strings.Contains(res.out, `"unrewritable"`) {
+			t.Fatalf("unrewritable json: code=%d out=%q err=%q", res.code, res.out, res.errOut)
+		}
+
+		// --format json on non-JSON -> exit 2.
+		res = runCLI(ctx, "http://127.0.0.1:1", "", "not json", "scrub", "test", "--format", "json")
+		if res.code != exitUsage || res.errOut == "" {
+			t.Fatalf("invalid json: code=%d err=%q", res.code, res.errOut)
+		}
+
+		// Bad format -> exit 2.
+		res = runCLI(ctx, "http://127.0.0.1:1", "", "", "scrub", "test", "--format", "yaml")
+		if res.code != exitUsage {
+			t.Fatalf("bad format: code=%d, want 2", res.code)
+		}
+
+		// Missing file -> exit 2.
+		res = runCLI(ctx, "http://127.0.0.1:1", "", "", "scrub", "test", filepath.Join(t.TempDir(), "nope.txt"))
+		if res.code != exitUsage {
+			t.Fatalf("missing file: code=%d, want 2", res.code)
+		}
+	})
 }

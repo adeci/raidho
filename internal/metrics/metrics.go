@@ -17,6 +17,8 @@ const (
 	Drift           = "raidho_drift_total"
 	RefreshFailures = "raidho_refresh_failures_total"
 	CaptureDropped  = "raidho_capture_dropped_total"
+	ScrubRequests   = "raidho_scrub_requests_total"
+	ScrubRedactions = "raidho_scrub_redactions_total"
 )
 
 var help = map[string]string{
@@ -26,6 +28,8 @@ var help = map[string]string{
 	Drift:           "Observations that suggest an upstream protocol changed, by signal.",
 	RefreshFailures: "Failed OAuth refreshes, by upstream and error.",
 	CaptureDropped:  "Captured attempts dropped because the capture queue was full or closed.",
+	ScrubRequests:   "Requests inspected by the secret scrubber, by action (clean, redact, block, error).",
+	ScrubRedactions: "Secrets detected by the secret scrubber, by action (redact, block).",
 }
 
 // Known drift signals pre-registered at 0 so Prometheus increase() alerts fire
@@ -73,6 +77,14 @@ func (r *Registry) Inc(name string, labels ...string) { r.Add(name, 1, labels...
 func (r *Registry) Drift(signal string) { r.Inc(Drift, "signal", signal) }
 
 func (r *Registry) CaptureDropped() { r.captureDropped.Add(1) }
+
+func (r *Registry) ScrubRequest(action string) { r.Inc(ScrubRequests, "action", action) }
+
+func (r *Registry) ScrubRedactions(action string, n int) {
+	if n > 0 {
+		r.Add(ScrubRedactions, float64(n), "action", action)
+	}
+}
 
 // ForgetUpstream removes counter series labelled with the given upstream so
 // deleted static upstreams do not retain stale series until restart.

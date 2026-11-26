@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"cmp"
 	"errors"
 	"flag"
 	"fmt"
@@ -11,6 +12,7 @@ import (
 	"time"
 
 	"github.com/adeci/raidho/internal/keys"
+	"github.com/adeci/raidho/internal/scrub"
 	"github.com/adeci/raidho/internal/web"
 )
 
@@ -34,13 +36,14 @@ var keyCmds = []*cmd{{
 	help: `Lists every client key, revoked ones included. The router stores only each
 key's SHA-256, so a key cannot be shown again; create a new one instead.
 When RAIDHO_ADMIN_TOKEN is set (or --admin is passed), queries /api/admin/keys
-and includes the CAPTURE column showing whether payload capture is on or off.
+and includes the CAPTURE and SCRUB columns.
 
 Columns:
   NAME        the key's name: a machine, project or agent
   STATE       active or revoked (with the time)
   MODELS      the models it may use: all, or its rules (see keys allow)
   CAPTURE     on, off, or - for revoked keys (shown when using /api/admin/keys)
+  SCRUB       off, redact, block, or - for revoked keys (shown when using /api/admin/keys)
   LIVE        requests in flight on this key now
   CAP         in-flight cap: more concurrent requests are refused with 429
   CREATED     when the key was created
@@ -50,13 +53,13 @@ Columns:
   REQ MONTH   distinct requests this month
   COST MONTH  this month's API-equivalent cost`,
 	setup: func(fs *flag.FlagSet, o *opts) {
-		fs.BoolVar(&o.admin, "admin", false, "query /api/admin/keys to include capture status (requires RAIDHO_ADMIN_TOKEN)")
+		fs.BoolVar(&o.admin, "admin", false, "query /api/admin/keys to include capture and scrub status (requires RAIDHO_ADMIN_TOKEN)")
 	},
 	run: runKeys,
 }, {
 	path:    "keys create",
 	args:    []string{"NAME"},
-	flags:   "[--cap N] [--allow RULES] [--capture]",
+	flags:   "[--cap N] [--allow RULES] [--capture] [--scrub off|redact|block]",
 	summary: "create a client key and print it once",
 	help: `Creates a client key called NAME and prints it on stdout, alone, so that
 KEY=$(raidho keys create ci) works; the explanation goes to stderr.
@@ -69,14 +72,24 @@ send it as "Authorization: Bearer <key>" or "x-api-key: <key>".
 		fs.IntVar(&o.cap, "cap", 0, "in-flight cap: at most `N` concurrent requests (default 16)")
 		fs.StringVar(&o.allow, "allow", "", "the models it may use: comma-separated `RULES` (default all)")
 		fs.BoolVar(&o.capture, "capture", false, "enable admin-only payload capture for this key (default off)")
+		fs.StringVar(&o.scrub, "scrub", "", "secret scrubbing `MODE`: off, redact, or block (default off)")
 	},
 	run: func(c *call) error {
+		scrubMode := ""
+		if strings.TrimSpace(c.o.scrub) != "" {
+			m, err := scrub.ParseMode(c.o.scrub)
+			if err != nil {
+				return usageError(err.Error())
+			}
+			scrubMode = string(m)
+		}
 		var res web.CreateKeyResponse
 		req := web.CreateKeyRequest{
 			Name:    c.args[0],
 			Cap:     c.o.cap,
 			Allow:   strings.Split(c.o.allow, ","),
 			Capture: c.o.capture,
+			Scrub:   scrubMode,
 		}
 		raw, err := c.api.call(c.ctx, "POST", "/api/admin/keys", req, &res)
 		if err != nil || c.o.json {
@@ -85,7 +98,10 @@ send it as "Authorization: Bearer <key>" or "x-api-key: <key>".
 		}
 		extra := ""
 		if res.Key.Capture {
-			extra = ", capture on"
+			extra += ", capture on"
+		}
+		if res.Key.Scrub != "" && res.Key.Scrub != string(scrub.Off) {
+			extra += ", scrub " + res.Key.Scrub
 		}
 		fmt.Fprintf(c.errw, "created key %s (in-flight cap %d, models %s%s); store it now, it cannot be shown again:\n",
 			res.Key.Name, res.Key.Cap, allowText(res.Key.Allow), extra)
@@ -151,6 +167,22 @@ the setting they started with.`,
 		}
 		return c.done(raw, err, fmt.Sprintf("key %s: capture %s", c.args[0], state))
 	},
+}, {
+	path:    "keys scrub",
+	args:    []string{"NAME", "off|redact|block"},
+	summary: "set secret scrubbing mode for a key",
+	help: `Sets outbound secret scrubbing for the active key called NAME to off, redact,
+or block. Applies immediately to new requests; requests already in flight keep
+their request-start setting.`,
+	admin: true,
+	run: func(c *call) error {
+		mode, err := scrub.ParseMode(c.args[1])
+		if err != nil {
+			return usageError(err.Error())
+		}
+		raw, err := c.api.call(c.ctx, "POST", "/api/admin/keys/"+url.PathEscape(c.args[0])+"/scrub", web.ScrubRequest{Scrub: string(mode)}, nil)
+		return c.done(raw, err, fmt.Sprintf("key %s: scrub %s", c.args[0], mode))
+	},
 }}
 
 func runKeys(c *call) error {
@@ -188,22 +220,23 @@ func runKeys(c *call) error {
 }
 
 func keysTable(k web.KeysResponse) *table {
-	return buildKeysTable(k.Now, k.Keys, nil)
+	return buildKeysTable(k.Now, k.Keys, nil, nil)
 }
 
 func adminKeysTable(k web.AdminKeysResponse) *table {
 	infos := make([]web.KeyInfo, len(k.Keys))
 	caps := make([]bool, len(k.Keys))
+	scrubs := make([]string, len(k.Keys))
 	for i, v := range k.Keys {
-		infos[i], caps[i] = v.KeyInfo, v.Capture
+		infos[i], caps[i], scrubs[i] = v.KeyInfo, v.Capture, v.Scrub
 	}
-	return buildKeysTable(k.Now, infos, caps)
+	return buildKeysTable(k.Now, infos, caps, scrubs)
 }
 
-func buildKeysTable(now time.Time, list []web.KeyInfo, captures []bool) *table {
+func buildKeysTable(now time.Time, list []web.KeyInfo, captures []bool, scrubs []string) *table {
 	t := (&table{}).text("NAME", "STATE", "MODELS")
 	if captures != nil {
-		t.text("CAPTURE")
+		t.text("CAPTURE", "SCRUB")
 	}
 	t.nums("LIVE", "CAP").text("CREATED", "LAST USED").nums("REQ TODAY", "COST TODAY", "REQ MONTH", "COST MONTH")
 	for i, key := range list {
@@ -214,12 +247,14 @@ func buildKeysTable(now time.Time, list []web.KeyInfo, captures []bool) *table {
 		row := []string{key.Name, state, allowText(key.Allow)}
 		if captures != nil {
 			capText := "off"
+			scrubText := cmp.Or(scrubs[i], string(scrub.Off))
 			if !key.RevokedAt.IsZero() {
 				capText = "-"
+				scrubText = "-"
 			} else if captures[i] {
 				capText = "on"
 			}
-			row = append(row, capText)
+			row = append(row, capText, scrubText)
 		}
 		row = append(row,
 			strconv.Itoa(key.InFlight), strconv.Itoa(key.Cap), stamp(key.CreatedAt), ago(key.LastUsedAt, now),

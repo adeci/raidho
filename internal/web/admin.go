@@ -14,8 +14,10 @@ import (
 
 	"github.com/adeci/raidho/internal/catalog"
 	"github.com/adeci/raidho/internal/keys"
+	"github.com/adeci/raidho/internal/ledger"
 	"github.com/adeci/raidho/internal/pool"
 	"github.com/adeci/raidho/internal/prices"
+	"github.com/adeci/raidho/internal/scrub"
 	"github.com/adeci/raidho/internal/store"
 	"github.com/adeci/raidho/internal/upstream"
 	"github.com/adeci/raidho/internal/upstream/static"
@@ -46,7 +48,16 @@ type AdminAccountsResponse struct {
 
 type AdminKey struct {
 	KeyInfo
-	Capture bool `json:"capture"`
+	Capture bool   `json:"capture"`
+	Scrub   string `json:"scrub"`
+}
+
+func adminKey(k KeyInfo) AdminKey {
+	mode := k.Key.Scrub
+	if mode == "" {
+		mode = string(scrub.Off)
+	}
+	return AdminKey{KeyInfo: k, Capture: k.Key.Capture, Scrub: mode}
 }
 
 type AdminKeysResponse struct {
@@ -63,7 +74,7 @@ func (s *Server) adminKeyList(w http.ResponseWriter, r *http.Request) {
 	}
 	out := make([]AdminKey, 0, len(list))
 	for _, k := range list {
-		out = append(out, AdminKey{KeyInfo: k, Capture: k.Key.Capture})
+		out = append(out, adminKey(k))
 	}
 	writeJSON(w, http.StatusOK, AdminKeysResponse{Now: now, Keys: out})
 }
@@ -74,6 +85,7 @@ type CreateKeyRequest struct {
 	// Allow lists the models the key may use; empty allows every model.
 	Allow   []string `json:"allow,omitempty"`
 	Capture bool     `json:"capture,omitempty"`
+	Scrub   string   `json:"scrub,omitempty"`
 }
 
 type CreateKeyResponse struct {
@@ -99,14 +111,20 @@ func (s *Server) createKey(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	secret, key, err := s.Keys.Create(r.Context(), req.Name, req.Cap, req.Allow, req.Capture)
+	if strings.TrimSpace(req.Scrub) != "" {
+		if _, err := scrub.ParseMode(req.Scrub); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+	}
+	secret, key, err := s.Keys.Create(r.Context(), req.Name, req.Cap, req.Allow, req.Capture, req.Scrub)
 	if err != nil {
 		s.writeFailure(w, r, err)
 		return
 	}
-	s.Log.Info("admin key created", "key", key.Name, "cap", key.Cap, "allow", key.Allow, "capture", key.Capture, "via", s.adminVia(r))
+	s.Log.Info("admin key created", "key", key.Name, "cap", key.Cap, "allow", key.Allow, "capture", key.Capture, "scrub", key.Scrub, "via", s.adminVia(r))
 	writeJSON(w, http.StatusCreated, CreateKeyResponse{
-		Key:    AdminKey{KeyInfo: KeyInfo{Key: key}, Capture: key.Capture},
+		Key:    adminKey(KeyInfo{Key: key}),
 		Secret: secret,
 	})
 }
@@ -191,11 +209,71 @@ func (s *Server) captureKey(w http.ResponseWriter, r *http.Request) {
 	}
 	for _, k := range list {
 		if k.Name == name && k.RevokedAt.IsZero() {
-			writeJSON(w, http.StatusOK, AdminKeyResponse{Key: AdminKey{KeyInfo: k, Capture: k.Key.Capture}})
+			writeJSON(w, http.StatusOK, AdminKeyResponse{Key: adminKey(k)})
 			return
 		}
 	}
 	writeError(w, http.StatusNotFound, fmt.Sprintf("no active key %q", name))
+}
+
+type ScrubRequest struct {
+	Scrub string `json:"scrub"`
+}
+
+func (s *Server) scrubKey(w http.ResponseWriter, r *http.Request) {
+	var req ScrubRequest
+	if !readJSON(w, r, &req) {
+		return
+	}
+	mode, err := scrub.ParseMode(req.Scrub)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	name := r.PathValue("name")
+	if err := s.Keys.SetScrub(r.Context(), name, string(mode)); err != nil {
+		s.writeFailure(w, r, err)
+		return
+	}
+	s.Log.Info("admin key scrub updated", "key", name, "scrub", string(mode), "via", s.adminVia(r))
+	list, err := s.keysInfo(r.Context(), s.Now())
+	if err != nil {
+		s.writeFailure(w, r, err)
+		return
+	}
+	for _, k := range list {
+		if k.Name == name && k.RevokedAt.IsZero() {
+			writeJSON(w, http.StatusOK, AdminKeyResponse{Key: adminKey(k)})
+			return
+		}
+	}
+	writeError(w, http.StatusNotFound, fmt.Sprintf("no active key %q", name))
+}
+
+type ScrubStatsResponse struct {
+	ledger.ScrubStats
+	RulesEnabled int `json:"rules_enabled"`
+	RulesTotal   int `json:"rules_total"`
+}
+
+func (s *Server) scrubStats(w http.ResponseWriter, r *http.Request) {
+	now := s.Now()
+	st, err := s.Ledger.ScrubStats(r.Context(), ledger.StartOfDay(now), ledger.StartOfMonth(now))
+	if err != nil {
+		s.writeFailure(w, r, err)
+		return
+	}
+	resp := ScrubStatsResponse{ScrubStats: st}
+	if s.Scrub != nil {
+		rules := s.Scrub.Rules()
+		resp.RulesTotal = len(rules)
+		for _, rule := range rules {
+			if rule.Enabled {
+				resp.RulesEnabled++
+			}
+		}
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 // A claude login finishes with the pasted code#state, a codex or grok one by

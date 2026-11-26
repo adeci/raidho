@@ -295,3 +295,75 @@ func TestMigrateKeyCaptureAndToggle(t *testing.T) {
 		t.Fatalf("SetKeyCapture on missing key = %v, want ErrNotFound", err)
 	}
 }
+
+func TestMigrateV4Scrub(t *testing.T) {
+	ctx := context.Background()
+	all := migrations
+	defer func() { migrations = all }()
+	migrations = all[:3]
+	st, path := open(t)
+	now := time.UnixMilli(1763800000000)
+	if _, err := st.DB().ExecContext(ctx,
+		`INSERT INTO keys (name, hash, created_at, inflight_cap, allow, capture) VALUES ('legacy', X'01020304', ?, 16, '*', 0)`,
+		ms(now)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.DB().ExecContext(ctx,
+		`INSERT INTO attempts (request_id, ts, route, status, outcome, duration_ms) VALUES ('r1', ?, 'messages', 200, 'completed', 5)`,
+		ms(now)); err != nil {
+		t.Fatal(err)
+	}
+	st.Close()
+
+	migrations = all
+	st, err := Open(ctx, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if v := version(t, st); v != len(migrations) {
+		t.Fatalf("version = %d; want %d", v, len(migrations))
+	}
+
+	list, err := st.Keys(ctx)
+	if err != nil || len(list) != 1 || list[0].Scrub != "off" {
+		t.Fatalf("legacy key after v4 = %+v, %v", list, err)
+	}
+
+	var hits int
+	var rules sql.NullString
+	if err := st.DB().QueryRowContext(ctx, `SELECT scrub_hits, scrub_rules FROM attempts WHERE request_id = 'r1'`).Scan(&hits, &rules); err != nil {
+		t.Fatal(err)
+	}
+	if hits != 0 || rules.Valid {
+		t.Fatalf("legacy attempt scrub = (%d, %v), want (0, NULL)", hits, rules)
+	}
+
+	var idxCount int
+	if err := st.DB().QueryRowContext(ctx, `SELECT count(*) FROM sqlite_master WHERE type = 'index' AND name = 'attempts_scrubbed'`).Scan(&idxCount); err != nil || idxCount != 1 {
+		t.Fatalf("attempts_scrubbed index count = %d, %v", idxCount, err)
+	}
+
+	if _, err := st.InsertKey(ctx, Key{
+		Name: "scrubbed", Hash: []byte{5, 6, 7, 8}, CreatedAt: now, Cap: 8, Allow: []string{"*"}, Scrub: "redact",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SetKeyScrub(ctx, "legacy", "block"); err != nil {
+		t.Fatal(err)
+	}
+	list, err = st.Keys(ctx)
+	if err != nil || len(list) != 2 || list[0].Scrub != "block" || list[1].Scrub != "redact" {
+		t.Fatalf("keys after SetKeyScrub = %+v, %v", list, err)
+	}
+
+	if err := st.RevokeKey(ctx, "legacy", now); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SetKeyScrub(ctx, "legacy", "off"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("SetKeyScrub on revoked = %v, want ErrNotFound", err)
+	}
+	if err := st.SetKeyScrub(ctx, "missing", "redact"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("SetKeyScrub on missing = %v, want ErrNotFound", err)
+	}
+}

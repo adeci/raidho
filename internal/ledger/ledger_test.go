@@ -1353,3 +1353,131 @@ func mapsEqual[K comparable](a, b map[K]int64) bool {
 	}
 	return true
 }
+
+func TestScrubLedgerStatsAndFilter(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, filepath.Join(t.TempDir(), "router.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	led := New(st.DB(), func() time.Time { return now })
+	kID, _ := st.InsertKey(ctx, store.Key{Name: "agent", Hash: []byte("h1"), CreatedAt: now, Cap: 8, Allow: []string{"*"}, Scrub: "redact"})
+
+	rows := []Row{
+		// Clean request today.
+		{RequestID: "clean-1", TS: now.Add(-10 * time.Minute), KeyID: kID, Route: upstream.RouteMessages, Upstream: "claude", Model: "claude-x", Status: 200, Outcome: usage.Completed},
+		// Redacted request with 2 failover attempts today (same request_id, must count once).
+		{
+			RequestID: "redact-retry", TS: now.Add(-5 * time.Minute), KeyID: kID, Route: upstream.RouteMessages, Upstream: "claude", Model: "claude-x",
+			Status: 503, Outcome: usage.Failed, ErrorCode: "overloaded_error",
+			ScrubHits: 3, ScrubRules: map[string]int{"github_pat": 2, "aws_access_key": 1},
+		},
+		{
+			RequestID: "redact-retry", TS: now.Add(-5*time.Minute + time.Second), KeyID: kID, Route: upstream.RouteMessages, Upstream: "claude", Model: "claude-x",
+			Status: 200, Outcome: usage.Completed,
+			ScrubHits: 3, ScrubRules: map[string]int{"github_pat": 2, "aws_access_key": 1},
+		},
+		// Blocked request today.
+		{
+			RequestID: "blocked-1", TS: now.Add(-2 * time.Minute), KeyID: kID, Route: upstream.RouteMessages, Model: "claude-x",
+			Status: 400, Outcome: Rejected, ErrorCode: "secret_blocked",
+			ScrubHits: 2, ScrubRules: map[string]int{"github_pat": 1, "slack_token": 1},
+		},
+		// Earlier this month (yesterday).
+		{
+			RequestID: "month-1", TS: now.Add(-26 * time.Hour), KeyID: kID, Route: upstream.RouteMessages, Upstream: "claude", Model: "claude-x",
+			Status: 200, Outcome: usage.Completed,
+			ScrubHits: 1, ScrubRules: map[string]int{"aws_access_key": 1},
+		},
+		// Prior month (must be excluded from month stats).
+		{
+			RequestID: "prev-month", TS: time.Date(2026, 10, 31, 12, 0, 0, 0, time.UTC), KeyID: kID, Route: upstream.RouteMessages, Upstream: "claude", Model: "claude-x",
+			Status: 200, Outcome: usage.Completed,
+			ScrubHits: 5, ScrubRules: map[string]int{"stripe_key": 5},
+		},
+	}
+	for _, r := range rows {
+		if err := led.Insert(ctx, r); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Clean row stored NULL scrub_rules.
+	var nullRules *string
+	if err := st.DB().QueryRowContext(ctx, `SELECT scrub_rules FROM attempts WHERE request_id = 'clean-1'`).Scan(&nullRules); err != nil {
+		t.Fatal(err)
+	}
+	if nullRules != nil {
+		t.Fatalf("clean row scrub_rules = %q, want NULL", *nullRules)
+	}
+
+	// Totals.ScrubbedRequests deduplicates by request_id.
+	ov, err := led.Overview(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ov.Today.ScrubbedRequests != 2 || ov.Month.ScrubbedRequests != 3 {
+		t.Fatalf("ScrubbedRequests today=%d month=%d, want 2/3", ov.Today.ScrubbedRequests, ov.Month.ScrubbedRequests)
+	}
+
+	// Filter{Scrubbed: true} excludes clean-1 and JSON output never includes rule names.
+	list, err := led.Attempts(ctx, Filter{Since: StartOfDay(now), Scrubbed: true}, 0, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(list) != 3 {
+		t.Fatalf("scrubbed attempts today = %d, want 3", len(list))
+	}
+	for _, a := range list {
+		if a.ScrubHits <= 0 || len(a.ScrubRules) == 0 {
+			t.Fatalf("attempt missing scrub fields: %+v", a)
+		}
+		raw, err := json.Marshal(a)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, secretRule := range []string{"github_pat", "aws_access_key", "slack_token", "scrub_rules"} {
+			if strings.Contains(string(raw), secretRule) {
+				t.Fatalf("Attempt JSON leaked %q: %s", secretRule, raw)
+			}
+		}
+	}
+
+	// ScrubStats deduplicates failover attempts and separates today/month/blocked.
+	stats, err := led.ScrubStats(ctx, StartOfDay(now), StartOfMonth(now))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stats.TodayRequests != 2 || stats.TodayHits != 5 || stats.BlockedToday != 1 ||
+		stats.MonthRequests != 3 || stats.MonthHits != 6 || stats.BlockedMonth != 1 {
+		t.Fatalf("ScrubStats = %+v", stats)
+	}
+	wantRules := []RuleStat{
+		{Rule: "github_pat", Hits: 3, Blocked: 1},
+		{Rule: "aws_access_key", Hits: 2, Blocked: 0},
+		{Rule: "slack_token", Hits: 1, Blocked: 1},
+	}
+	if !slices.Equal(stats.ByRule, wantRules) {
+		t.Fatalf("ByRule = %+v, want %+v", stats.ByRule, wantRules)
+	}
+
+	// Verify attempts_scrubbed partial index is used.
+	planRows, err := st.DB().QueryContext(ctx, `EXPLAIN QUERY PLAN SELECT request_id, ts, scrub_hits, COALESCE(error_code, ''), COALESCE(scrub_rules, '') FROM attempts WHERE scrub_hits > 0 AND ts >= ?`, StartOfMonth(now).UnixMilli())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer planRows.Close()
+	var plan strings.Builder
+	for planRows.Next() {
+		var id, parent, notused int
+		var detail string
+		if err := planRows.Scan(&id, &parent, &notused, &detail); err != nil {
+			t.Fatal(err)
+		}
+		plan.WriteString(detail + "\n")
+	}
+	if !strings.Contains(plan.String(), "attempts_scrubbed") {
+		t.Fatalf("query plan did not use attempts_scrubbed:\n%s", plan.String())
+	}
+}

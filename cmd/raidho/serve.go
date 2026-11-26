@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/hex"
 	"errors"
 	"flag"
 	"fmt"
@@ -25,6 +26,7 @@ import (
 	"github.com/adeci/raidho/internal/pool"
 	"github.com/adeci/raidho/internal/prices"
 	"github.com/adeci/raidho/internal/proxy"
+	"github.com/adeci/raidho/internal/scrub"
 	"github.com/adeci/raidho/internal/store"
 	"github.com/adeci/raidho/internal/upstream"
 	"github.com/adeci/raidho/internal/upstream/claude"
@@ -43,9 +45,11 @@ type config struct {
 	retentionDays        int
 	captureRetentionDays int
 	captureMaxGB         float64
+	scrubConfig          string
 
 	adminPasswordHash string
 	adminTokenHash    string
+	scrubHMACKey      []byte
 	claudeAPIURL      string
 	claudeAuthURL     string
 	codexAPIURL       string
@@ -97,13 +101,15 @@ func parseConfigEnv(args []string, getenv func(string) string) (config, error) {
 	fs.StringVar(&c.hostname, "hostname", getenv("RAIDHO_HOSTNAME"),
 		"if set, refuse requests for any other host except localhost, 127.0.0.1 and ::1; unset accepts any (env RAIDHO_HOSTNAME)")
 	fs.StringVar(&c.stateDir, "state-dir", envOr("RAIDHO_STATE_DIR", defaultStateDir(getenv)),
-		"directory holding router.db and captures.db (env RAIDHO_STATE_DIR)")
+		"directory holding router.db, captures.db and scrub.key (env RAIDHO_STATE_DIR)")
 	fs.IntVar(&c.retentionDays, "retention-days", retention,
 		"days of ledger rows to keep (env RAIDHO_RETENTION_DAYS)")
 	fs.IntVar(&c.captureRetentionDays, "capture-retention-days", captureRetention,
 		"days of captured payloads to keep; 0 disables age expiry (env RAIDHO_CAPTURE_RETENTION_DAYS)")
 	fs.Float64Var(&c.captureMaxGB, "capture-max-gb", captureMaxGB,
 		"maximum live size of captures.db in GiB; 0 is unlimited (env RAIDHO_CAPTURE_MAX_GB)")
+	fs.StringVar(&c.scrubConfig, "scrub-config", getenv("RAIDHO_SCRUB_CONFIG"),
+		"optional JSON config file for outbound secret scrubbing (env RAIDHO_SCRUB_CONFIG)")
 	fs.Usage = func() {
 		fmt.Fprintln(fs.Output(), "usage: raidho serve [flags]\n\nRuns the router. Flags:")
 		fs.PrintDefaults()
@@ -113,6 +119,8 @@ Environment only:
   RAIDHO_ADMIN_PASSWORD_HASH_FILE  file containing the admin password hash (or $CREDENTIALS_DIRECTORY/admin_password_hash)
   RAIDHO_ADMIN_TOKEN_HASH          hex SHA-256 of the CLI's admin token
   RAIDHO_ADMIN_TOKEN_HASH_FILE     file containing the admin token hash (or $CREDENTIALS_DIRECTORY/admin_token_hash)
+  RAIDHO_SCRUB_HMAC_KEY            64 hex chars overriding <state-dir>/scrub.key
+  RAIDHO_SCRUB_HMAC_KEY_FILE       file with 32 raw bytes or 64 hex chars (or $CREDENTIALS_DIRECTORY/scrub_hmac_key)
   RAIDHO_CLAUDE_API_URL, RAIDHO_CLAUDE_AUTH_URL,
   RAIDHO_CODEX_API_URL, RAIDHO_CODEX_AUTH_URL,
   RAIDHO_GROK_API_URL, RAIDHO_GROK_AUTH_URL,
@@ -138,6 +146,9 @@ Environment only:
 		return config{}, err
 	}
 	if c.adminTokenHash, err = loadSecret(getenv, "RAIDHO_ADMIN_TOKEN_HASH", "admin_token_hash"); err != nil {
+		return config{}, err
+	}
+	if c.scrubHMACKey, err = loadScrubHMACKey(getenv); err != nil {
 		return config{}, err
 	}
 	c.claudeAPIURL = getenv("RAIDHO_CLAUDE_API_URL")
@@ -183,6 +194,45 @@ func loadSecret(getenv func(string) string, envName, credName string) (string, e
 		return v, nil
 	}
 	return "", nil
+}
+
+// loadScrubHMACKey requires 64 hex chars from RAIDHO_SCRUB_HMAC_KEY so a 32-char
+// passphrase cannot be silently accepted; *_FILE and LoadCredential also accept
+// 32 raw bytes.
+func loadScrubHMACKey(getenv func(string) string) ([]byte, error) {
+	if v := strings.TrimSpace(getenv("RAIDHO_SCRUB_HMAC_KEY")); v != "" {
+		if len(v) != 64 {
+			return nil, errors.New("RAIDHO_SCRUB_HMAC_KEY: want 64 hex chars (32 bytes)")
+		}
+		if _, err := hex.DecodeString(v); err != nil {
+			return nil, fmt.Errorf("RAIDHO_SCRUB_HMAC_KEY: invalid hex: %w", err)
+		}
+		return []byte(v), nil
+	}
+	if path := strings.TrimSpace(getenv("RAIDHO_SCRUB_HMAC_KEY_FILE")); path != "" {
+		b, err := os.ReadFile(path)
+		if err != nil {
+			return nil, fmt.Errorf("RAIDHO_SCRUB_HMAC_KEY_FILE: %w", err)
+		}
+		if len(b) == 0 {
+			return nil, errors.New("RAIDHO_SCRUB_HMAC_KEY_FILE: empty file")
+		}
+		return b, nil
+	}
+	if dir := strings.TrimSpace(getenv("CREDENTIALS_DIRECTORY")); dir != "" {
+		b, err := os.ReadFile(filepath.Join(dir, "scrub_hmac_key"))
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		if err != nil {
+			return nil, fmt.Errorf("credential scrub_hmac_key: %w", err)
+		}
+		if len(b) == 0 {
+			return nil, errors.New("credential scrub_hmac_key: empty file")
+		}
+		return b, nil
+	}
+	return nil, nil
 }
 
 func defaultStateDir(getenv func(string) string) string {
@@ -265,14 +315,29 @@ func serve(ctx context.Context, args []string) error {
 	}
 	led := ledger.New(st.DB(), now)
 	feed := live.New(now)
+	var scrubCfg scrub.Config
+	if cfg.scrubConfig != "" {
+		scrubCfg, err = scrub.LoadConfig(cfg.scrubConfig)
+		if err != nil {
+			return err
+		}
+	}
+	scrubKey, err := scrub.LoadOrCreateKey(filepath.Join(cfg.stateDir, "scrub.key"), cfg.scrubHMACKey)
+	if err != nil {
+		return err
+	}
+	scrubber, err := scrub.New(scrubKey, scrubCfg)
+	if err != nil {
+		return err
+	}
 	px := proxy.New(proxy.Deps{
 		Pool: pl, Catalog: cat, Ledger: led, Live: feed, Keys: ks, Metrics: reg,
-		Capture: capStore, Client: proxyClient, Log: log, Now: now,
+		Capture: capStore, Scrub: scrubber, Client: proxyClient, Log: log, Now: now,
 	})
 	site, err := web.New(web.Deps{
 		Hostname: cfg.hostname, AdminPasswordHash: cfg.adminPasswordHash, AdminTokenHash: cfg.adminTokenHash,
 		Store: st, Capture: capStore, CaptureRetentionDays: cfg.captureRetentionDays, CaptureMaxGB: cfg.captureMaxGB,
-		Keys: ks, Pool: pl, Catalog: cat, Prices: pr, Ledger: led, Live: feed, Metrics: reg,
+		Keys: ks, Pool: pl, Catalog: cat, Prices: pr, Ledger: led, Live: feed, Metrics: reg, Scrub: scrubber,
 		Proxy: px, Env: env, Log: log, Now: now,
 	})
 	if err != nil {

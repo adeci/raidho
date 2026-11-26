@@ -28,6 +28,7 @@ import (
 	"github.com/adeci/raidho/internal/pool"
 	"github.com/adeci/raidho/internal/prices"
 	"github.com/adeci/raidho/internal/proxy"
+	"github.com/adeci/raidho/internal/scrub"
 	"github.com/adeci/raidho/internal/store"
 	"github.com/adeci/raidho/internal/upstream"
 	"github.com/adeci/raidho/internal/upstream/upstreamtest"
@@ -104,14 +105,22 @@ func newEnv(t *testing.T) *env {
 	}
 	led := ledger.New(st.DB(), now)
 	feed := live.New(now)
+	var scrubKey [32]byte
+	for i := range scrubKey {
+		scrubKey[i] = byte(i + 1)
+	}
+	sc, err := scrub.New(scrubKey, scrub.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
 	px := proxy.New(proxy.Deps{
-		Pool: pl, Catalog: cat, Ledger: led, Live: feed, Keys: ks, Metrics: reg,
+		Pool: pl, Catalog: cat, Ledger: led, Live: feed, Keys: ks, Metrics: reg, Scrub: sc,
 		Client: http.DefaultClient, Log: log, Now: now,
 	})
 	sum := sha256.Sum256([]byte(adminToken))
 	e.server, err = New(Deps{
 		Hostname: "raidho.test", AdminPasswordHash: cheapHash(password), AdminTokenHash: hex.EncodeToString(sum[:]),
-		Store: st, Keys: ks, Pool: pl, Catalog: cat, Prices: pr, Ledger: led, Live: feed, Metrics: reg,
+		Store: st, Keys: ks, Pool: pl, Catalog: cat, Prices: pr, Ledger: led, Live: feed, Metrics: reg, Scrub: sc,
 		Proxy: px, Env: env, Log: log, Now: now,
 	})
 	if err != nil {
@@ -1527,5 +1536,165 @@ func TestAdminRefreshQuotaEndpointsAndCooldown(t *testing.T) {
 	w = e.admin("POST", "/api/admin/accounts/"+id1+"/refresh-quota", `{}`)
 	if w.Code != http.StatusConflict {
 		t.Fatalf("auth_error single refresh: %d %s, want 409", w.Code, w.Body)
+	}
+}
+
+func TestScrubAPIAndVisibility(t *testing.T) {
+	e := newEnv(t)
+	e.admin("POST", "/api/admin/upstreams", `{"name":"local","base_url":"`+e.upstream.URL+`","auth":"none","formats":["chat"],"price_provider":"free"}`)
+
+	// Unauthenticated admin scrub endpoints return 401.
+	if w := e.do(call{method: "GET", path: "/api/admin/scrub/stats"}); w.Code != 401 {
+		t.Fatalf("anon scrub stats: %d", w.Code)
+	}
+	if w := e.do(call{method: "POST", path: "/api/admin/keys/k1/scrub", body: `{"scrub":"redact"}`}); w.Code != 401 {
+		t.Fatalf("anon scrub toggle: %d", w.Code)
+	}
+
+	// Create key with invalid scrub mode -> 400.
+	if w := e.admin("POST", "/api/admin/keys", `{"name":"bad","scrub":"audit"}`); w.Code != 400 {
+		t.Fatalf("invalid create scrub: %d %s", w.Code, w.Body)
+	}
+
+	// Create key with default scrub ("off") and one with "redact".
+	kOff := decode[CreateKeyResponse](t, e.admin("POST", "/api/admin/keys", `{"name":"off-key"}`))
+	if kOff.Key.Scrub != "off" {
+		t.Fatalf("default scrub = %q, want off", kOff.Key.Scrub)
+	}
+	w := e.admin("POST", "/api/admin/keys", `{"name":"red-key","scrub":"redact"}`)
+	if w.Code != 201 {
+		t.Fatalf("create redact key: %d %s", w.Code, w.Body)
+	}
+	kRed := decode[CreateKeyResponse](t, w)
+	if kRed.Key.Scrub != "redact" {
+		t.Fatalf("created scrub = %q, want redact", kRed.Key.Scrub)
+	}
+
+	// Public GET /api/keys MUST NEVER serialize "scrub"; admin GET /api/admin/keys MUST include it.
+	pubKeysRaw := e.do(call{method: "GET", path: "/api/keys"}).Body.String()
+	if strings.Contains(pubKeysRaw, `"scrub"`) {
+		t.Fatalf("public /api/keys leaked scrub field: %s", pubKeysRaw)
+	}
+	adminKeys := decode[AdminKeysResponse](t, e.admin("GET", "/api/admin/keys", ""))
+	if len(adminKeys.Keys) != 2 || adminKeys.Keys[0].Scrub != "off" || adminKeys.Keys[1].Scrub != "redact" {
+		t.Fatalf("admin keys = %+v", adminKeys.Keys)
+	}
+
+	// Send clean request, redacted request, then switch key to block and send blocked request.
+	const awsSecret = "AKIA47CR2N3P5Q7R6S2T"
+	if w := e.do(call{
+		method: "POST", path: "/v1/chat/completions",
+		body:   `{"model":"local/qwen3","messages":[{"role":"user","content":"hello"}]}`,
+		header: map[string]string{"Authorization": "Bearer " + kRed.Secret},
+	}); w.Code != 200 {
+		t.Fatalf("clean chat: %d %s", w.Code, w.Body)
+	}
+	if w := e.do(call{
+		method: "POST", path: "/v1/chat/completions",
+		body:   `{"model":"local/qwen3","messages":[{"role":"user","content":"` + awsSecret + `"}]}`,
+		header: map[string]string{"Authorization": "Bearer " + kRed.Secret},
+	}); w.Code != 200 || w.Header().Get("X-Raidho-Scrubbed") != "1" {
+		t.Fatalf("redacted chat: %d header=%q body=%s", w.Code, w.Header().Get("X-Raidho-Scrubbed"), w.Body)
+	}
+
+	// Toggle key to block; invalid mode -> 400; unknown key -> 404.
+	if w := e.admin("POST", "/api/admin/keys/red-key/scrub", `{"scrub":"nope"}`); w.Code != 400 {
+		t.Fatalf("bad scrub toggle: %d", w.Code)
+	}
+	if w := e.admin("POST", "/api/admin/keys/missing/scrub", `{"scrub":"block"}`); w.Code != 404 {
+		t.Fatalf("missing scrub toggle: %d", w.Code)
+	}
+	w = e.admin("POST", "/api/admin/keys/red-key/scrub", `{"scrub":"block"}`)
+	if w.Code != 200 || decode[AdminKeyResponse](t, w).Key.Scrub != "block" {
+		t.Fatalf("toggle to block: %d %s", w.Code, w.Body)
+	}
+	if w := e.do(call{
+		method: "POST", path: "/v1/chat/completions",
+		body:   `{"model":"local/qwen3","messages":[{"role":"user","content":"` + awsSecret + `"}]}`,
+		header: map[string]string{"Authorization": "Bearer " + kRed.Secret},
+	}); w.Code != 400 || w.Header().Get("X-Should-Retry") != "false" {
+		t.Fatalf("blocked chat: %d retry=%q body=%s", w.Code, w.Header().Get("X-Should-Retry"), w.Body)
+	}
+
+	// Public /api/requests?scrubbed=1 and ?scrubbed=true filter properly and NEVER leak rule names.
+	for _, qs := range []string{"?since=1h&scrubbed=1", "?since=1h&scrubbed=true"} {
+		rw := e.do(call{method: "GET", path: "/api/requests" + qs})
+		if rw.Code != 200 {
+			t.Fatalf("GET /api/requests%s: %d %s", qs, rw.Code, rw.Body)
+		}
+		if strings.Contains(rw.Body.String(), "aws_access_key_id") || strings.Contains(rw.Body.String(), "scrub_rules") || strings.Contains(rw.Body.String(), awsSecret) {
+			t.Fatalf("public /api/requests leaked rule/secret: %s", rw.Body)
+		}
+		rr := decode[RequestsResponse](t, rw)
+		if len(rr.Attempts) != 2 {
+			t.Fatalf("/api/requests%s got %d attempts, want 2", qs, len(rr.Attempts))
+		}
+	}
+	if w := e.do(call{method: "GET", path: "/api/requests?since=1h&scrubbed=maybe"}); w.Code != 400 {
+		t.Fatalf("bad scrubbed param: %d", w.Code)
+	}
+
+	// Public /api/overview includes scrubbed_requests without rule names.
+	ovW := e.do(call{method: "GET", path: "/api/overview"})
+	if strings.Contains(ovW.Body.String(), "aws_access_key_id") {
+		t.Fatalf("overview leaked rule name: %s", ovW.Body)
+	}
+	ov := decode[OverviewResponse](t, ovW)
+	if ov.Today.ScrubbedRequests != 2 || ov.Month.ScrubbedRequests != 2 {
+		t.Fatalf("overview scrubbed_requests = today:%d month:%d, want 2/2", ov.Today.ScrubbedRequests, ov.Month.ScrubbedRequests)
+	}
+
+	// Public /metrics has scrub action counters and NEVER rule names.
+	metricsRaw := e.do(call{method: "GET", path: "/metrics"}).Body.String()
+	for _, want := range []string{
+		`raidho_scrub_requests_total{action="clean"} 1`,
+		`raidho_scrub_requests_total{action="redact"} 1`,
+		`raidho_scrub_requests_total{action="block"} 1`,
+		`raidho_scrub_redactions_total{action="redact"} 1`,
+		`raidho_scrub_redactions_total{action="block"} 1`,
+	} {
+		if !strings.Contains(metricsRaw, want) {
+			t.Errorf("metrics missing %q:\n%s", want, metricsRaw)
+		}
+	}
+	if strings.Contains(metricsRaw, "aws_access_key_id") || strings.Contains(metricsRaw, "rule=") {
+		t.Fatalf("public /metrics leaked rule name:\n%s", metricsRaw)
+	}
+
+	// Public /api/live snapshot carries scrub_hits and scrub_action, NEVER rule names.
+	srv := httptest.NewServer(e.site)
+	defer srv.Close()
+	liveReq, _ := http.NewRequestWithContext(t.Context(), "GET", srv.URL+"/api/live", nil)
+	liveReq.Host = "localhost"
+	liveResp, err := http.DefaultClient.Do(liveReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer liveResp.Body.Close()
+	sc := bufio.NewScanner(liveResp.Body)
+	var snapData string
+	for sc.Scan() {
+		if line := sc.Text(); strings.HasPrefix(line, "data: ") {
+			snapData = strings.TrimPrefix(line, "data: ")
+			break
+		}
+	}
+	if !strings.Contains(snapData, `"scrub_hits":1`) || !strings.Contains(snapData, `"scrub_action":"redact"`) || !strings.Contains(snapData, `"scrub_action":"block"`) {
+		t.Fatalf("live snapshot missing scrub fields: %s", snapData)
+	}
+	if strings.Contains(snapData, "aws_access_key_id") || strings.Contains(snapData, awsSecret) {
+		t.Fatalf("live snapshot leaked rule/secret: %s", snapData)
+	}
+
+	// Admin GET /api/admin/scrub/stats returns full counts + per-rule breakdown.
+	sw := e.admin("GET", "/api/admin/scrub/stats", "")
+	if sw.Code != 200 {
+		t.Fatalf("admin scrub stats: %d %s", sw.Code, sw.Body)
+	}
+	st := decode[ScrubStatsResponse](t, sw)
+	if st.TodayRequests != 2 || st.MonthRequests != 2 || st.TodayHits != 2 || st.MonthHits != 2 ||
+		st.BlockedToday != 1 || st.BlockedMonth != 1 || st.RulesTotal == 0 || st.RulesEnabled == 0 ||
+		len(st.ByRule) != 1 || st.ByRule[0] != (ledger.RuleStat{Rule: "aws_access_key_id", Hits: 2, Blocked: 1}) {
+		t.Fatalf("admin scrub stats = %+v", st)
 	}
 }
