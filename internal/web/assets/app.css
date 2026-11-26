@@ -405,14 +405,11 @@ h2.usage-head .seg.compact { flex: none; }
 .clk-ring.live-stream .clk-arc-flow { opacity: 1; animation: clk-arc-flow 1.85s linear infinite; }
 .clk-hub-bg { fill: var(--panel); stroke: var(--brand); transition: stroke 160ms ease; }
 .clk-hub-glow { stroke-width: 2; opacity: 0; pointer-events: none; transition: opacity 160ms ease; }
-.clk-hub-live { fill: var(--muted); font-weight: 500; pointer-events: none; }
 .clk-hub.is-live .clk-hub-glow { opacity: .35; }
 .clk-hub.is-waiting .clk-hub-bg { stroke: var(--warn); }
 .clk-hub.is-waiting .clk-hub-glow { stroke: var(--warn); animation: clk-hub-pulse 1.8s ease-in-out infinite; }
-.clk-hub.is-waiting .clk-hub-live { fill: var(--warn); }
 .clk-hub.is-streaming .clk-hub-bg { stroke: var(--ok); }
 .clk-hub.is-streaming .clk-hub-glow { stroke: var(--ok); animation: clk-hub-pulse 1.4s ease-in-out infinite; }
-.clk-hub.is-streaming .clk-hub-live { fill: var(--ok); }
 /* As tall as the dial at most: the table gives way to the legend and scrolls. */
 .clock .key { flex: 1 1 300px; min-width: 0; max-height: 296px; display: flex; flex-direction: column; }
 .clock .tbl { min-height: 0; overflow-y: auto; scrollbar-width: thin; scrollbar-color: var(--scrollbar) transparent; }
@@ -844,6 +841,31 @@ input[type="checkbox"]:checked::before { visibility: visible; }
 .form .grow input { width: 100%; }
 .checks { display: flex; flex-wrap: wrap; gap: 6px 16px; padding: 5px 0; color: var(--text); font-size: 13px; }
 .checks label { display: inline-flex; gap: 7px; align-items: center; cursor: pointer; }
+.check-opt {
+  display: inline-flex; align-items: center; gap: 7px;
+  min-height: 31px; color: var(--text); font-size: 13px; cursor: pointer; white-space: nowrap;
+}
+.cap-stats { font-variant-numeric: tabular-nums; }
+.cap-stats:empty { display: none; }
+.cap-toggle {
+  display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+  min-width: 50px; font-family: var(--mono); color: var(--muted);
+}
+.cap-toggle::before {
+  content: ""; width: 6px; height: 6px; border-radius: 50%;
+  background: currentColor; opacity: .45;
+}
+.cap-toggle:not(:disabled):hover { color: var(--text); }
+.cap-toggle[aria-pressed="true"] {
+  color: var(--ok);
+  border-color: color-mix(in srgb, var(--ok) 50%, var(--rule));
+  background: color-mix(in srgb, var(--ok) 12%, transparent);
+}
+.cap-toggle[aria-pressed="true"]::before { opacity: 1; }
+.cap-toggle[aria-pressed="true"]:not(:disabled):hover {
+  border-color: color-mix(in srgb, var(--ok) 70%, var(--rule));
+  background: color-mix(in srgb, var(--ok) 20%, transparent);
+}
 .actions { display: flex; gap: 6px; flex-wrap: wrap; justify-content: flex-end; }
 .secret { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
 .secret code { font: 500 14px var(--mono); background: var(--field); border: 1px solid var(--brand-dim); border-radius: 4px; padding: 6px 10px; word-break: break-all; user-select: all; }

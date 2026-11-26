@@ -7,6 +7,89 @@ const path = name => `/api/admin/keys/${encodeURIComponent(name)}`;
 // No rules, or "all", allow every model.
 const rules = v => (v.trim().toLowerCase() === "all" ? [] : v.split(","));
 
+function fmtBytes(n) {
+  if (!Number.isFinite(n) || n <= 0) return "0 B";
+  const units = ["B", "KB", "MB", "GB", "TB"];
+  let v = n;
+  let u = 0;
+  while (v >= 999.5 && u < units.length - 1) {
+    v /= 1024;
+    u++;
+  }
+  return u === 0 ? `${Math.round(v)} B` : `${v >= 100 ? Math.round(v) : v.toFixed(1)} ${units[u]}`;
+}
+
+function renderCaptureStats(stats) {
+  const el = $("#capture-stats");
+  if (!el) return;
+  if (!stats || typeof stats !== "object" || typeof stats.captures !== "number") {
+    el.title = "";
+    fill(el);
+    return;
+  }
+  const captures = Math.max(0, Math.round(stats.captures));
+  const raw = Number(stats.raw_bytes) || 0;
+  const stored = Number(stats.stored_bytes) || 0;
+  const db = Number(stats.db_bytes) || 0;
+  const dropped = Math.max(0, Math.round(Number(stats.dropped) || 0));
+
+  const parts = ["Captures: ", h("b", int(captures))];
+  if (captures > 0) {
+    const shownBytes = stored > 0 ? stored : db;
+    if (shownBytes > 0) {
+      let sizeTxt = ` · ${fmtBytes(shownBytes)} stored`;
+      if (raw > 0 && stored > 0) {
+        const ratio = raw / stored;
+        if (ratio >= 1.05) sizeTxt += ` (${ratio >= 100 ? Math.round(ratio) : ratio.toFixed(1)}× dedup)`;
+      }
+      parts.push(sizeTxt);
+    }
+  }
+  if (dropped > 0) {
+    parts.push(" · ", h("span.warn", `${int(dropped)} dropped`));
+  }
+
+  const tip = [];
+  if (Number.isFinite(stats.blobs)) tip.push(`${int(stats.blobs)} blobs`);
+  if (raw > 0) tip.push(`raw ${fmtBytes(raw)}`);
+  if (stored > 0) tip.push(`stored ${fmtBytes(stored)}`);
+  if (db > 0) tip.push(`db ${fmtBytes(db)}`);
+  if (stats.oldest_at) tip.push(`oldest ${stamp(stats.oldest_at)}`);
+  if (stats.newest_at) tip.push(`newest ${stamp(stats.newest_at)}`);
+  if (dropped > 0) tip.push(`${int(dropped)} dropped`);
+  el.title = tip.join(" · ");
+  fill(el, ...parts);
+}
+
+function captureToggle(k, statusEl, act) {
+  let on = !!k.capture;
+  const titleFor = v => (v ? "Payload capture enabled — click to turn off" : "Payload capture off — click to turn on");
+  return h("button.btn.small.cap-toggle", {
+    type: "button",
+    "aria-pressed": String(on),
+    "aria-label": `Capture payloads for ${k.name}`,
+    title: titleFor(on),
+    onclick: async e => {
+      const btn = e.currentTarget;
+      const next = !on;
+      btn.disabled = true;
+      btn.textContent = "…";
+      try {
+        const res = await act(statusEl, () => post(path(k.name) + "/capture", { capture: next }),
+          `Capture ${next ? "enabled" : "disabled"} for ${k.name}.`);
+        if (res) on = next;
+      } finally {
+        if (btn.isConnected) {
+          btn.disabled = false;
+          btn.setAttribute("aria-pressed", String(on));
+          btn.title = titleFor(on);
+          btn.textContent = on ? "on" : "off";
+        }
+      }
+    },
+  }, on ? "on" : "off");
+}
+
 // While its form is open the view skips redraws, so typing is never lost.
 export function editable(value, attrs, onSave) {
   const cell = h("span");
@@ -56,46 +139,59 @@ export const keysView = {
       $("#key-form").addEventListener("submit", async e => {
         e.preventDefault();
         const f = e.target;
-        const res = await act(el, () => post("/api/admin/keys", { name: f.name.value.trim(), allow: rules(f.allow.value), inflight_cap: Number(f.cap.value) || 0 }));
+        const body = { name: f.name.value.trim(), allow: rules(f.allow.value), inflight_cap: Number(f.cap.value) || 0 };
+        if (f.capture?.checked) body.capture = true;
+        const res = await act(el, () => post("/api/admin/keys", body));
         if (res) {
           fill($("#key-created"), created(res));
           f.name.value = "";
           f.allow.value = "";
+          if (f.capture) f.capture.checked = false;
         }
       });
     }
     if ($("#key-table form")) return null;
-    const res = await get("/api/keys", { signal });
+    const [res, stats] = await Promise.all([
+      get("/api/admin/keys", { signal }),
+      get("/api/admin/captures/stats", { signal }).catch(() => null),
+    ]);
     if (signal?.aborted) return null;
-    const active = res.keys.filter(k => !k.revoked_at);
-    const revoked = res.keys.filter(k => k.revoked_at);
+    renderCaptureStats(stats);
+    const list = Array.isArray(res?.keys) ? res.keys : [];
+    const active = list.filter(k => !k.revoked_at);
+    const revoked = list.filter(k => k.revoked_at);
     const main = h("table",
-      h("thead", h("tr", h("th", "key"), h("th", "models"), h("th", "in-flight cap"), h("th.n", "live"), h("th", "created"),
+      h("thead", h("tr", h("th", "key"), h("th", "models"), h("th", "in-flight cap"), h("th", "capture"), h("th.n", "live"), h("th", "created"),
         h("th", "last used"), h("th.n", "req today"), h("th.n", "today"), h("th.n", "month"), h("th"))),
       h("tbody", active.length ? active.map(k => {
         const allow = allowText(k.allow);
+        const today = k.today || {};
+        const month = k.month || {};
         return h("tr",
           keyCell(k),
           h("td.m.allow-edit", editable(allow, { placeholder: "all", "aria-label": `models of ${k.name}` },
             v => act(el, () => post(path(k.name) + "/allow", { allow: rules(v) }), `Models of ${k.name} set.`))),
           h("td.m", editable(String(k.inflight_cap), { type: "number", min: 1, max: 1024, "aria-label": `in-flight cap of ${k.name}` },
             v => act(el, () => post(path(k.name) + "/cap", { inflight_cap: Number(v) }), `Cap set to ${v}.`))),
+          h("td", captureToggle(k, el, act)),
           h("td.n", int(k.in_flight)), h("td.m.dim", stamp(k.created_at)), h("td.m.dim", ago(k.last_used_at)),
-          h("td.n", int(k.today.requests)), costCell(k.today), costCell(k.month),
+          h("td.n", k.today ? int(today.requests) : "—"), costCell(today), costCell(month),
           h("td", h("div.actions", h("button.btn.small.danger", { type: "button", onclick: () => {
             if (confirm(`Revoke ${k.name}?`)) act(el, () => post(path(k.name) + "/revoke"), `Revoked ${k.name}.`);
           } }, "revoke"))));
-      }) : emptyRow(10, revoked.length ? "No active keys." : "No keys.")));
+      }) : emptyRow(11, revoked.length ? "No active keys." : "No keys.")));
     const drawer = revoked.length ? revokedDrawer(revoked.length, h("table",
-      h("thead", h("tr", h("th", "key"), h("th", "models"), h("th.n", "in-flight cap"), h("th.n", "live"), h("th", "created"),
+      h("thead", h("tr", h("th", "key"), h("th", "models"), h("th.n", "in-flight cap"), h("th", "capture"), h("th.n", "live"), h("th", "created"),
         h("th", "last used"), h("th.n", "req today"), h("th.n", "today"), h("th.n", "month"))),
       h("tbody", revoked.map(k => {
         const allow = allowText(k.allow);
+        const today = k.today || {};
+        const month = k.month || {};
         return h("tr.gone",
           keyCell(k), h("td.m.dim.allow-col", { title: allow }, allow),
-          h("td.n", int(k.inflight_cap)), h("td.n", int(k.in_flight)),
+          h("td.n", int(k.inflight_cap)), h("td.dim", "—"), h("td.n", int(k.in_flight)),
           h("td.m.dim", stamp(k.created_at)), h("td.m.dim", ago(k.last_used_at)),
-          h("td.n", int(k.today.requests)), costCell(k.today), costCell(k.month));
+          h("td.n", k.today ? int(today.requests) : "—"), costCell(today), costCell(month));
       }))), { open: revokedOpen, onToggle: open => { revokedOpen = open; } }) : null;
     fill($("#key-table"), main, drawer);
     return res;

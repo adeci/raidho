@@ -441,7 +441,7 @@ function legend(trafficMax, items, dialed, rest, t0) {
 }
 
 // setPoolLive updates per-account live waiting/streaming classes and the center
-// hub badge in place without rebuilding the SVG.
+// hub state in place without rebuilding the SVG.
 export function setPoolLive(el, activeMap) {
   const st = clockStates.get(el);
   if (!st) return;
@@ -475,9 +475,6 @@ export function setPoolLive(el, activeMap) {
     st.hubGroup.classList.toggle("is-live", totalLive > 0);
     st.hubGroup.classList.toggle("is-streaming", anyStreaming);
     st.hubGroup.classList.toggle("is-waiting", totalLive > 0 && !anyStreaming);
-  }
-  if (st.hubLive) {
-    st.hubLive.textContent = totalLive > 0 ? `${int(totalLive)} live` : "";
   }
 
   if (st.hoveredAlias && st.el.matches(":hover")) {
@@ -518,22 +515,18 @@ export function drawClock(el, { quarters, colors, accounts, active }) {
     itemByAlias: new Map(items.map(it => [it.a.alias, it])),
     activeMap: active instanceof Map ? active : new Map(),
     hubGroup: null,
-    hubLive: null,
     hoveredAlias: null,
     lastX: 0,
     lastY: 0,
   };
 
   const t = traffic(quarters, colors, el);
-  const hubLive = s("text", { class: "clk-hub-live", x: C, y: C - 12.5, "text-anchor": "middle", "font-size": 7.5 });
   const hubGroup = s("g", { class: "clk-hub" },
     s("circle", { class: "clk-hub-glow", cx: C, cy: C, r: 26.5, fill: "none" }),
     s("circle", { class: "clk-hub-bg", cx: C, cy: C, r: 24 }),
-    hubLive,
-    s("text", { x: C, y: C + 2, "text-anchor": "middle", style: { fill: "var(--text)" }, "font-size": 14 }, `${healthy}/${accounts.length}`),
-    label(C, C + 14, "ready", { "font-size": 8.5 }));
+    s("text", { x: C, y: C - 1.5, "text-anchor": "middle", style: { fill: "var(--text)" }, "font-size": 14 }, `${healthy}/${accounts.length}`),
+    label(C, C + 10.5, "ready", { "font-size": 8.5 }));
   st.hubGroup = hubGroup;
-  st.hubLive = hubLive;
 
   const svg = s("svg", { viewBox: "0 0 340 340", role: "img", "aria-label": `Pool clock: ${healthy} of ${accounts.length} accounts ready` },
     dial(), t.kids, rings(dialed, st),
