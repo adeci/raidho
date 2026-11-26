@@ -110,7 +110,6 @@ export class Feed {
     return n;
   }
 
-  // activeAccounts snapshots in-flight attempts grouped by account alias.
   activeAccounts() {
     const out = new Map();
     for (const row of this.rows.values()) {

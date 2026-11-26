@@ -12,10 +12,9 @@ import (
 )
 
 const (
-	// MaxAttachmentBytes is the maximum inline base64 payload size stored
-	// verbatim in blobs. Larger inline attachments are replaced by a compact
-	// $omitted_attachment metadata object.
-	MaxAttachmentBytes = 8 << 20 // 8 MiB
+	// MaxAttachmentBytes caps inline base64 payloads stored verbatim;
+	// larger ones become $omitted_attachment placeholders.
+	MaxAttachmentBytes = 8 << 20
 
 	blobKindEnvelope     = "envelope"
 	blobKindRawRequest   = "raw_request"
@@ -30,8 +29,6 @@ const (
 	bodyCacheCapacity = 32
 )
 
-// BlobData holds decompressed content for a single content-addressed blob used
-// by RehydrateRequest.
 type BlobData struct {
 	Kind string
 	Data []byte
@@ -170,8 +167,8 @@ func dedupRequest(raw []byte) (dedupResult, error) {
 		}, nil
 	}
 
-	// Dedup selected top-level fields at element granularity, extracting inline
-	// base64 attachments BEFORE hashing each element.
+	// Extract inline attachments before hashing each element so shared
+	// attachments dedup independently.
 	dedupFields := []struct {
 		key  string
 		kind string
@@ -267,9 +264,6 @@ func omittedAttachmentMarker(blockType, mediaType string, payload []byte) map[st
 	}
 }
 
-// extractAttachments walks v recursively and replaces inline base64 payloads
-// with reversible $blob markers (<= MaxAttachmentBytes) or compact
-// $omitted_attachment placeholders (> MaxAttachmentBytes).
 func extractAttachments(v any, bc *blobCollector) any {
 	switch x := v.(type) {
 	case map[string]any:
@@ -405,7 +399,6 @@ func parseBase64DataURL(s string) (mediaType, payload string, ok bool) {
 	if idx < 0 {
 		return "", "", false
 	}
-	// Ensure ";base64" is either at the end of meta or followed by another ';'.
 	after := idx + len(";base64")
 	if after < len(lowerMeta) && lowerMeta[after] != ';' {
 		return "", "", false
@@ -444,10 +437,8 @@ func inferFileMediaType(m map[string]any) string {
 	}
 }
 
-// RehydrateRequest resolves all $blob markers inside envelope using blobs and
-// returns semantically-equal JSON encoded with SetEscapeHTML(false).
-// When envelopeKind is "raw_request", valid JSON is returned as-is, empty input
-// returns nil, and non-JSON raw bytes are wrapped in {"raw": "..."}.
+// RehydrateRequest expands $blob markers in envelope using blobs.
+// Non-JSON raw_request envelopes are wrapped in {"raw": "..."}.
 func RehydrateRequest(envelopeKind string, envelope []byte, blobs map[[32]byte]BlobData) (json.RawMessage, error) {
 	if envelopeKind == blobKindRawRequest {
 		if len(envelope) == 0 {

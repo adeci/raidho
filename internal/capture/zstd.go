@@ -10,9 +10,7 @@ import (
 )
 
 const (
-	// CodecRaw stores payload bytes uncompressed.
-	CodecRaw = 0
-	// CodecZstd stores payload bytes compressed with Zstandard.
+	CodecRaw  = 0
 	CodecZstd = 1
 
 	minCompressBytes = 256
@@ -91,7 +89,6 @@ func nonNilBytes(b []byte) []byte {
 	return b
 }
 
-// marshalNoEscape encodes v as compact JSON without HTML-escaping <, >, or &.
 func marshalNoEscape(v any) ([]byte, error) {
 	var buf bytes.Buffer
 	enc := json.NewEncoder(&buf)

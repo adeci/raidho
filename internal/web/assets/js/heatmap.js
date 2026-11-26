@@ -26,9 +26,7 @@ function saveMetric(v) {
   try { localStorage.setItem(METRIC_KEY, v); } catch {}
 }
 
-// parseServerTZ extracts the server's calendar date and UTC offset in minutes
-// from an RFC 3339 timestamp (e.g. "2026-11-26T02:15:00Z" or "...-05:00"),
-// falling back to the browser's local date and offset when absent.
+// Extracts the server's calendar date and UTC offset (or browser local fallback).
 function parseServerTZ(isoStr) {
   const m = /^(\d{4})-(\d\d)-(\d\d)T\d\d:\d\d:\d\d(?:\.\d+)?(Z|[+-]\d\d:\d\d)$/.exec(String(isoStr || ""));
   if (m) {
@@ -51,9 +49,8 @@ function parseServerTZ(isoStr) {
 
 const useServerOffset = tz => Boolean(tz?.fromServer && tz.offsetMin !== -new Date().getTimezoneOffset());
 
-// dayRange returns the exact [00:00:00, next-day 00:00:00) RFC 3339 range for a
-// "YYYY-MM-DD" calendar day. Uses the server's UTC offset when it differs from
-// the browser's timezone, or local calendar math (DST-safe) when they match.
+// Returns [00:00, next-day 00:00) RFC 3339 bounds for "YYYY-MM-DD", using server
+// offset when it differs from local TZ (DST-safe local math otherwise).
 export function dayRange(dayStr, tz = null) {
   const m = /^(\d{4})-(\d\d)-(\d\d)$/.exec(dayStr || "");
   if (!m) return { from: "", to: "" };
@@ -71,8 +68,6 @@ export function dayRange(dayStr, tz = null) {
   };
 }
 
-// selectedDayFromRange returns "YYYY-MM-DD" when range is an exact single
-// calendar day [00:00, next-day 00:00) in the active timezone, or "" otherwise.
 export function selectedDayFromRange(r, tz = null) {
   if (!r?.from || !r?.to) return "";
   const f = new Date(r.from);

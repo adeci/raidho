@@ -18,34 +18,21 @@ import (
 )
 
 const (
-	// DefaultMaxQueueBytes is the default in-memory byte budget for queued
-	// captures awaiting asynchronous SQLite writes (256 MiB).
 	DefaultMaxQueueBytes = 256 << 20
 )
 
 var (
-	// ErrNotFound is returned by Get when no capture matches the requested ID.
 	ErrNotFound = errors.New("capture not found")
-	// ErrClosed is returned by Prune when called after Close.
-	ErrClosed = errors.New("capture store closed")
+	ErrClosed   = errors.New("capture store closed")
 )
 
-// Options configures a capture Store.
 type Options struct {
-	// MaxQueueBytes bounds the total in-memory bytes of queued captures waiting
-	// for the writer goroutine. Defaults to DefaultMaxQueueBytes when <= 0.
-	MaxQueueBytes int64
-	// Log receives asynchronous write warnings. Defaults to slog.Default().
-	Log *slog.Logger
-	// Now returns the current time. Defaults to time.Now.
-	Now func() time.Time
-	// OnDrop is invoked (if non-nil) whenever Enqueue drops an item because the
-	// byte budget is full or the store is closed.
-	OnDrop func()
+	MaxQueueBytes int64 // <= 0 uses DefaultMaxQueueBytes
+	Log           *slog.Logger
+	Now           func() time.Time
+	OnDrop        func() // called on queue-full or post-Close drops
 }
 
-// Store persists captured LLM request/response payloads in a dedicated SQLite
-// database with content-addressed zstd blob deduplication.
 type Store struct {
 	db            *sql.DB
 	path          string
@@ -78,9 +65,6 @@ type Store struct {
 	walChmodDone bool
 }
 
-// Open opens or creates the capture SQLite database at path with 0600 file
-// permissions, enables incremental auto-vacuum and WAL mode, runs schema
-// migrations, and starts the background writer goroutine.
 func Open(ctx context.Context, path string, opts Options) (*Store, error) {
 	if path == "" {
 		return nil, errors.New("capture store path is empty")
@@ -93,8 +77,7 @@ func Open(ctx context.Context, path string, opts Options) (*Store, error) {
 				return nil, fmt.Errorf("create capture dir %s: %w", dir, err)
 			}
 		}
-		// Pre-create with 0600 BEFORE sql.Open so SQLite's -wal and -shm files
-		// inherit 0600 permissions as well.
+		// Pre-create 0600 before sql.Open so SQLite sidecars inherit restrictive perms.
 		f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
 		if err != nil {
 			return nil, fmt.Errorf("create %s: %w", path, err)
@@ -277,14 +260,11 @@ func migrate(ctx context.Context, db *sql.DB) error {
 	return nil
 }
 
-// Dropped returns the total number of captures dropped by Enqueue due to a full
-// byte budget or late calls after Close.
 func (s *Store) Dropped() int64 {
 	return s.dropped.Load()
 }
 
-// Flush blocks until all captures enqueued prior to Flush have been committed
-// by the writer goroutine, or ctx is cancelled.
+// Flush waits until all captures enqueued before it are committed.
 func (s *Store) Flush(ctx context.Context) error {
 	done := make(chan struct{})
 	s.mu.Lock()
@@ -311,9 +291,7 @@ func (s *Store) Flush(ctx context.Context) error {
 	}
 }
 
-// Close marks the store closed (causing subsequent Enqueue calls to drop
-// without panicking), waits for the writer goroutine to drain all queued work,
-// checkpoints the WAL, and closes SQLite. Safe to call multiple times.
+// Close drains queued work, checkpoints the WAL, and closes SQLite. Safe to call repeatedly.
 func (s *Store) Close() error {
 	s.closeOnce.Do(func() {
 		s.mu.Lock()

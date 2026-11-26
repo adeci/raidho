@@ -8,8 +8,6 @@ import (
 	"strings"
 )
 
-// strippedHeaders lists sensitive request/response headers removed before
-// storage (matched case-insensitively).
 var strippedHeaders = map[string]bool{
 	"authorization":             true,
 	"proxy-authorization":       true,
@@ -20,8 +18,7 @@ var strippedHeaders = map[string]bool{
 	"openai-organization":       true,
 }
 
-// SanitizeHeaders returns a cloned copy of h with credential, session, and
-// organization headers removed case-insensitively.
+// SanitizeHeaders clones h without credential, session, or organization headers.
 func SanitizeHeaders(h http.Header) http.Header {
 	if len(h) == 0 {
 		return http.Header{}

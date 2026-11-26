@@ -182,8 +182,7 @@ export class UsagePanel {
       this.clearAll();
     });
 
-    // Live-update Tier 1 / Tier 2 inline labels cleanly as groups widen during
-    // zoom transitions or when the viewport resizes.
+    // Re-fit inline labels as groups resize during zoom transitions or viewport changes.
     this.groupRO = typeof ResizeObserver !== "undefined"
       ? new ResizeObserver(entries => {
         if (!this.flameCache) return;
@@ -371,8 +370,7 @@ export class UsagePanel {
   }
 
   syncGroupLabels(rec, groupPx) {
-    // Keep existing text while a sibling group fades out during zoom-in so
-    // labels glide/fade cleanly instead of popping out on frame 0.
+    // Keep existing text while a collapsed sibling fades out instead of popping on frame 0.
     if (rec.isCollapsed) return;
     const px = Math.max(0, groupPx || 0);
     let t1Sig = "none";
@@ -816,8 +814,7 @@ export class UsagePanel {
     const buckets = Array.isArray(this.data?.buckets) ? this.data.buckets : [];
     const bucketMS = this.data?.bucket_ms || (span === "24h" ? 1800e3 : span === "30d" ? 86400e3 : 10800e3);
 
-    // Plot top 6 items; if a lower-ranked item is explicitly focused, include
-    // it too so clicking any table row or flame span spotlights its real curve.
+    // Plot top 6, swapping in an out-of-top-6 focused item so its curve still renders.
     let plotted = sorted.slice(0, TOP_N);
     if (this.focus && !plotted.some(it => this.isItemFocused(it))) {
       const extra = sorted.slice(TOP_N).find(it => this.isItemFocused(it));

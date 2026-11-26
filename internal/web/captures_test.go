@@ -38,7 +38,6 @@ func attachCaptureStore(t *testing.T, e *env, retentionDays int, maxGB float64) 
 func TestCaptureAuthAndUnavailable(t *testing.T) {
 	e := newEnv(t)
 
-	// Every new admin endpoint must reject unauthenticated callers with 401.
 	for _, c := range []call{
 		{method: "GET", path: "/api/admin/keys"},
 		{method: "POST", path: "/api/admin/keys/demo/capture", body: `{"capture":true}`},
@@ -54,7 +53,6 @@ func TestCaptureAuthAndUnavailable(t *testing.T) {
 		}
 	}
 
-	// With Capture == nil, authenticated capture endpoints return 503.
 	for _, c := range []struct{ method, path, body string }{
 		{"GET", "/api/admin/captures", ""},
 		{"GET", "/api/admin/captures/stats", ""},
@@ -72,12 +70,10 @@ func TestAdminKeysCaptureAndPublicRedaction(t *testing.T) {
 	e := newEnv(t)
 	_ = attachCaptureStore(t, e, 90, 0)
 
-	// Add static upstream so we can generate usage for the key.
 	if w := e.admin("POST", "/api/admin/upstreams", `{"name":"local","base_url":"`+e.upstream.URL+`","auth":"none","formats":["chat"],"price_provider":"free"}`); w.Code != 201 {
 		t.Fatalf("add upstream: %d %s", w.Code, w.Body)
 	}
 
-	// Create key with capture=true and one with default capture=false.
 	w1 := e.admin("POST", "/api/admin/keys", `{"name":"cap-on","capture":true}`)
 	if w1.Code != 201 {
 		t.Fatalf("create cap-on: %d %s", w1.Code, w1.Body)
@@ -96,7 +92,6 @@ func TestAdminKeysCaptureAndPublicRedaction(t *testing.T) {
 		t.Fatalf("cap-off create response had capture=true: %+v", k2)
 	}
 
-	// Send one request on cap-on so today/month/last_used_at are populated.
 	if w := e.do(call{
 		method: "POST", path: "/v1/chat/completions",
 		body:   `{"model":"local/qwen3","messages":[{"role":"user","content":"hi"}]}`,
@@ -105,7 +100,6 @@ func TestAdminKeysCaptureAndPublicRedaction(t *testing.T) {
 		t.Fatalf("chat: %d %s", w.Code, w.Body)
 	}
 
-	// Public GET /api/keys MUST NEVER include "capture" anywhere in raw JSON.
 	pub := e.do(call{method: "GET", path: "/api/keys"})
 	if pub.Code != 200 {
 		t.Fatalf("GET /api/keys: %d", pub.Code)
@@ -114,7 +108,6 @@ func TestAdminKeysCaptureAndPublicRedaction(t *testing.T) {
 		t.Fatalf("public GET /api/keys leaked capture field: %s", pub.Body.String())
 	}
 
-	// Admin GET /api/admin/keys returns exact KeyInfo fields + capture.
 	adm := e.admin("GET", "/api/admin/keys", "")
 	if adm.Code != 200 {
 		t.Fatalf("GET /api/admin/keys: %d %s", adm.Code, adm.Body)
@@ -134,7 +127,6 @@ func TestAdminKeysCaptureAndPublicRedaction(t *testing.T) {
 		t.Fatalf("admin key cap-off = %+v", byName["cap-off"])
 	}
 
-	// Toggle capture via POST /api/admin/keys/{name}/capture.
 	tog := e.admin("POST", "/api/admin/keys/cap-off/capture", `{"capture":true}`)
 	if tog.Code != 200 {
 		t.Fatalf("toggle capture on: %d %s", tog.Code, tog.Body)
@@ -148,7 +140,6 @@ func TestAdminKeysCaptureAndPublicRedaction(t *testing.T) {
 		t.Fatalf("toggle capture off: %d %s", togOff.Code, togOff.Body)
 	}
 
-	// Unknown or revoked key -> 404.
 	if w := e.admin("POST", "/api/admin/keys/missing/capture", `{"capture":true}`); w.Code != 404 {
 		t.Fatalf("unknown key capture = %d, want 404", w.Code)
 	}
@@ -171,7 +162,6 @@ func TestAdminCapturesEndpoints(t *testing.T) {
 	kCap := decode[CreateKeyResponse](t, e.admin("POST", "/api/admin/keys", `{"name":"alice","capture":true}`))
 	kOff := decode[CreateKeyResponse](t, e.admin("POST", "/api/admin/keys", `{"name":"bob"}`))
 
-	// Old capture (60 days before e.clock.Now()) to test age pruning.
 	oldTS := e.clock.Now().AddDate(0, 0, -60)
 	if !capStore.Enqueue(capture.Pending{
 		TS: oldTS, RequestID: "req-old", KeyID: kCap.Key.ID, KeyName: "alice",
@@ -184,7 +174,6 @@ func TestAdminCapturesEndpoints(t *testing.T) {
 		t.Fatal("enqueue old capture failed")
 	}
 
-	// Two attempts sharing one request_id to verify GetByRequestID path.
 	for i, stCode := range []int{503, 200} {
 		outcome := "failed"
 		if stCode == 200 {
@@ -202,7 +191,6 @@ func TestAdminCapturesEndpoints(t *testing.T) {
 		}
 	}
 
-	// Live proxied request with capture-on key and one with capture-off key.
 	e.clock.Add(5 * time.Second)
 	chatResp := e.do(call{
 		method: "POST", path: "/v1/chat/completions",
@@ -226,7 +214,6 @@ func TestAdminCapturesEndpoints(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 1. Stats
 	stW := e.admin("GET", "/api/admin/captures/stats", "")
 	if stW.Code != 200 {
 		t.Fatalf("stats: %d %s", stW.Code, stW.Body)
@@ -236,7 +223,6 @@ func TestAdminCapturesEndpoints(t *testing.T) {
 		t.Fatalf("stats = %+v", stats)
 	}
 
-	// 2. Paginated list & filters
 	page1W := e.admin("GET", "/api/admin/captures?key=alice&limit=2", "")
 	if page1W.Code != 200 {
 		t.Fatalf("list page1: %d %s", page1W.Code, page1W.Body)
@@ -257,7 +243,6 @@ func TestAdminCapturesEndpoints(t *testing.T) {
 		t.Fatalf("session filter = %+v", sessList)
 	}
 
-	// Invalid filter params -> 400.
 	if w := e.admin("GET", "/api/admin/captures?limit=0", ""); w.Code != 400 {
 		t.Errorf("limit=0 = %d, want 400", w.Code)
 	}
@@ -265,7 +250,6 @@ func TestAdminCapturesEndpoints(t *testing.T) {
 		t.Errorf("before=nope = %d, want 400", w.Code)
 	}
 
-	// 3. Get by numeric ID (with unescaped HTML + raw=1) and by request_id.
 	liveID := sessList.Captures[0].ID
 	byIDW := e.admin("GET", "/api/admin/captures/"+strconv.FormatInt(liveID, 10)+"?raw=1", "")
 	if byIDW.Code != 200 {
@@ -294,7 +278,6 @@ func TestAdminCapturesEndpoints(t *testing.T) {
 		t.Errorf("missing request_id = %d, want 404", w.Code)
 	}
 
-	// 4. Streaming NDJSON export with filters & raw=1.
 	expW := e.admin("GET", "/api/admin/captures/export?session=sess-multi&raw=1", "")
 	if expW.Code != 200 {
 		t.Fatalf("export: %d %s", expW.Code, expW.Body)
@@ -322,8 +305,7 @@ func TestAdminCapturesEndpoints(t *testing.T) {
 		t.Fatalf("exported = %+v", exported)
 	}
 
-	// 5. Prune: empty body uses server's default CaptureRetentionDays (30d),
-	// deleting only req-old (60d old).
+	// Empty body uses server default retention (30d), pruning only req-old (60d).
 	pruneW := e.admin("POST", "/api/admin/captures/prune", "")
 	if pruneW.Code != 200 {
 		t.Fatalf("prune default: %d %s", pruneW.Code, pruneW.Body)
@@ -333,7 +315,6 @@ func TestAdminCapturesEndpoints(t *testing.T) {
 		t.Fatalf("prune default deleted %d captures, want 1", pruneRes.CapturesDeleted)
 	}
 
-	// Invalid prune args -> 400.
 	if w := e.admin("POST", "/api/admin/captures/prune", `{"older_than_days":-1}`); w.Code != 400 {
 		t.Errorf("negative older_than_days = %d, want 400", w.Code)
 	}

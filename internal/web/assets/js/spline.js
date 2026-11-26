@@ -2,9 +2,7 @@ import { h, s, fill } from "./dom.js";
 
 const f2 = n => (Math.abs(n) < 1e-6 ? "0" : n.toFixed(2));
 
-// monotoneTangents computes Fritsch-Carlson monotone cubic Hermite slopes
-// for points (xs[i], ys[i]) with strictly increasing xs. Guaranteed never to
-// overshoot local extrema or dip below a flat zero baseline.
+// Fritsch-Carlson monotone cubic Hermite slopes; never overshoots extrema or dips below zero.
 function monotoneTangents(xs, ys) {
   const n = xs.length;
   const m = new Array(n).fill(0);
@@ -24,16 +22,14 @@ function monotoneTangents(xs, ys) {
     if (d[i - 1] === 0 || d[i] === 0 || d[i - 1] * d[i] <= 0) {
       m[i] = 0;
     } else {
-      // Weighted harmonic mean (Fritsch-Butland / Brodlie) preserves monotonicity
-      // for both uniform and non-uniform x spacing.
+      // Fritsch-Butland weighted harmonic mean for non-uniform spacing.
       const w1 = 2 * dx[i] + dx[i - 1];
       const w2 = dx[i] + 2 * dx[i - 1];
       m[i] = (w1 + w2) / (w1 / d[i - 1] + w2 / d[i]);
     }
   }
 
-  // Fritsch-Carlson circle condition: alpha^2 + beta^2 <= 9 guarantees strict
-  // monotonicity on every interval [xs[i], xs[i+1]].
+  // Fritsch-Carlson circle clamp (a^2 + b^2 <= 9) guarantees monotonicity.
   for (let i = 0; i < n - 1; i++) {
     if (d[i] === 0) {
       m[i] = 0;
@@ -55,7 +51,6 @@ function monotoneTangents(xs, ys) {
   return m;
 }
 
-// monotoneSegments converts Hermite (xs, ys, tangents) into cubic Bezier segments.
 function monotoneSegments(xs, ys, tangents) {
   const segs = [];
   for (let i = 0; i < xs.length - 1; i++) {
@@ -84,10 +79,7 @@ function segBackward(seg) {
   return `C${f2(seg.cx2)} ${f2(seg.cy2)},${f2(seg.cx1)} ${f2(seg.cy1)},${f2(seg.x0)} ${f2(seg.y0)}`;
 }
 
-// smoothSeries applies a gentle symmetric mass-preserving binomial filter
-// ([0.15, 0.70, 0.15] by default) using reflective endpoints. Preserves
-// non-negativity, total sum, constants, and exact linearity so stacked curves
-// remain strictly non-crossing.
+// Symmetric mass-preserving binomial filter (reflective ends); linearity keeps stacked curves non-crossing.
 function smoothSeries(vals, weights = [0.15, 0.70, 0.15]) {
   const n = vals.length;
   const clean = Array.from({ length: n }, (_, i) => Math.max(0, Number(vals[i]) || 0));
@@ -102,10 +94,7 @@ function smoothSeries(vals, weights = [0.15, 0.70, 0.15]) {
   return out;
 }
 
-// buildStackedCurves computes per-series monotone splines and sums their values
-// and tangents cumulatively. By linearity of cubic Hermite interpolation,
-// C_k(t) - C_{k-1}(t) = s_k(t) >= 0 everywhere: stacked layers never dip below
-// zero and never cross each other.
+// Sum per-series values and tangents so Hermite linearity keeps stacked layers non-crossing.
 function buildStackedCurves(xs, valueSeries) {
   const n = xs.length;
   const cumY = new Array(n).fill(0);
@@ -125,9 +114,7 @@ function buildStackedCurves(xs, valueSeries) {
   return layers;
 }
 
-// activeRuns finds maximal contiguous index spans [a, b] containing segments
-// where at least one endpoint has positive value. Flat zero stretches are
-// skipped so zero-traffic series do not paint colored lines along the baseline.
+// Contiguous spans with positive segments; skips flat zero stretches so baselines stay unstroked.
 function activeRuns(vals) {
   const n = vals.length;
   const runs = [];
@@ -389,8 +376,6 @@ function ensureController(wrap, svg) {
   return c;
 }
 
-// renderSplineChart draws a stacked or overlaid monotone spline area chart into
-// svg and wires crisp hover crosshairs, snapped circular dots, and tooltips.
 export function renderSplineChart(svg, opts) {
   const {
     idPrefix = "sp",

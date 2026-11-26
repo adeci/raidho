@@ -29,9 +29,8 @@ const label = (x, y, text, attrs) => s("text", { x: f2(x), y: f2(y), "text-ancho
 
 const leftOf = w => (w ? Math.min(1, Math.max(0, 1 - w.used)) : null);
 
-// read takes an account's quota windows as of now, splitting shared windows
-// into primary (longest) and optional sub (shortest burst), while keeping the
-// tightest window for ranking.
+// Splits shared windows into primary (longest) and optional sub (shortest),
+// keeping tightest t for ranking.
 function read(a, t0) {
   const ws = (a.quota?.windows || []).map(windowNow);
   const shared = ws.filter(w => w.shared);
@@ -43,13 +42,9 @@ function read(a, t0) {
   return { a, ws, t, left: leftOf(t), primary, sub };
 }
 
-// ranked picks the accounts with the least headroom first when >6 accounts
-// compete for dial rings.
 const ranked = (accounts, t0) => accounts.map(a => read(a, t0)).sort((x, y) =>
   (RANK[x.a.state] ?? 3) - (RANK[y.a.state] ?? 3) || (x.left ?? 2) - (y.left ?? 2) || x.a.alias.localeCompare(y.a.alias, undefined, { numeric: true }));
 
-// cmpProvider groups accounts cleanly by provider (claude, codex, grok, then
-// alphabetical fallback) and alias so same-provider accounts always sit adjacent.
 function cmpProvider(x, y) {
   const px = PROVIDER_ORDER[x.a.kind] ?? 99;
   const py = PROVIDER_ORDER[y.a.kind] ?? 99;
@@ -168,8 +163,7 @@ function dial() {
     const [x, y] = pt(147, hr);
     kids.push(label(x, y + 3.5, `−${Math.abs(hr)}h`));
   }
-  // Right hemisphere (0% … 100%): 5% minor ticks, 25% major ticks,
-  // with crisp threshold markers at 10% (critical) and 30% (warning).
+  // Right hemisphere (0% … 100%): 5% minor, 25% major, 10%/30% thresholds.
   for (let p = 5; p < 100; p += 5) {
     const major = p % 25 === 0;
     const thresh = p === 10 || p === 30;
@@ -251,7 +245,6 @@ function ringLabel(a, r, size) {
     style: { fill: a.state === "cooling" ? "var(--warn)" : "var(--ring-label)" } }, text);
 }
 
-// ringBand plots a single concentric arc (track + optional live glow/flow + headroom) for one window.
 function ringBand(r, width, a, w, healthyColor, cls, withGlow = false) {
   const left = leftOf(w);
   const tint = winTint(a, w, healthyColor);
@@ -346,9 +339,6 @@ function winLine(w, t0, sub = false) {
     h("span.clk-rst", { class: soon ? "soon" : null }, rst || ""));
 }
 
-// table lists every account grouped by provider and alias, 1 crisp row per
-// account with laser-aligned 5h and 7d columns (scoped sub-windows stacked
-// cleanly under 7d).
 function table(items, t0, st) {
   if (!items.length) return h("p.empty", "No subscription accounts.");
   return h("table",
@@ -440,8 +430,7 @@ function legend(trafficMax, items, dialed, rest, t0) {
     rest.length ? h("span", `the dial shows the ${dialed.length} with the least left${floor > 0 ? `; the rest have ${pct(floor)} or more` : ""}`) : null);
 }
 
-// setPoolLive updates per-account live waiting/streaming classes and the center
-// hub state in place without rebuilding the SVG.
+// Updates live waiting/streaming classes in place without rebuilding the SVG.
 export function setPoolLive(el, activeMap) {
   const st = clockStates.get(el);
   if (!st) return;

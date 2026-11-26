@@ -66,7 +66,6 @@ func TestOpenPermissionsAndPragmas(t *testing.T) {
 		t.Fatalf("Flush: %v", err)
 	}
 
-	// Verify 0600 permissions on DB and any existing WAL/SHM files.
 	for _, suffix := range []string{"", "-wal", "-shm"} {
 		fi, err := os.Stat(path + suffix)
 		if err != nil {
@@ -80,7 +79,6 @@ func TestOpenPermissionsAndPragmas(t *testing.T) {
 		}
 	}
 
-	// Verify SQLite PRAGMAs.
 	var userVersion, autoVacuum, foreignKeys int
 	var journalMode string
 	if err := st.db.QueryRowContext(ctx, "PRAGMA user_version").Scan(&userVersion); err != nil {
@@ -98,7 +96,7 @@ func TestOpenPermissionsAndPragmas(t *testing.T) {
 	if userVersion != 1 {
 		t.Fatalf("user_version = %d, want 1", userVersion)
 	}
-	if autoVacuum != 2 { // 2 = INCREMENTAL
+	if autoVacuum != 2 {
 		t.Fatalf("auto_vacuum = %d, want 2 (INCREMENTAL)", autoVacuum)
 	}
 	if foreignKeys != 1 {
@@ -108,7 +106,7 @@ func TestOpenPermissionsAndPragmas(t *testing.T) {
 		t.Fatalf("journal_mode = %q, want wal", journalMode)
 	}
 
-	// Verify idx_captures_env exists and is used for FK child lookups on captures(req_envelope_hash).
+	// Ensure FK child lookups use idx_captures_env.
 	var planDetail string
 	rows, err := st.db.QueryContext(ctx, "EXPLAIN QUERY PLAN SELECT 1 FROM captures WHERE req_envelope_hash = X'00'")
 	if err != nil {
@@ -128,7 +126,6 @@ func TestOpenPermissionsAndPragmas(t *testing.T) {
 		t.Fatalf("expected idx_captures_env in query plan, got:\n%s", planDetail)
 	}
 
-	// Close, reopen, write again, and confirm 0600 still holds on DB + WAL/SHM.
 	if err := st.Close(); err != nil {
 		t.Fatalf("Close before reopen: %v", err)
 	}
@@ -253,7 +250,6 @@ func TestMultiTurnDedupAndRetrySharing(t *testing.T) {
 
 	baseTS := time.Date(2026, 11, 26, 2, 0, 0, 0, time.UTC)
 
-	// Attempt 1 of Turn 1 (fails 429).
 	st.Enqueue(Pending{
 		TS: baseTS, RequestID: "req-turn1", KeyID: 1, KeyName: "alex",
 		Route: "messages", Format: "messages", Model: "claude-opus-5-5",
@@ -274,7 +270,7 @@ func TestMultiTurnDedupAndRetrySharing(t *testing.T) {
 		RespBody:        []byte(`{"type":"error","error":{"type":"rate_limit_error","message":"try again"}}`),
 	})
 
-	// Attempt 2 of Turn 1 (exact retry of turn1Body -> hits writer bodyCache!).
+	// Exact retry hits bodyCache.
 	st.Enqueue(Pending{
 		TS: baseTS.Add(time.Second), RequestID: "req-turn1", KeyID: 1, KeyName: "alex",
 		Route: "messages", Format: "messages", Model: "claude-opus-5-5",
@@ -286,7 +282,7 @@ func TestMultiTurnDedupAndRetrySharing(t *testing.T) {
 		RespBody:        []byte(sseResp),
 	})
 
-	// Turn 2 (shares system[1], tools[0], tools[1], messages[0], and attachment blob!).
+	// Turn 2 shares system[1], tools, msg0, and attachment.
 	st.Enqueue(Pending{
 		TS: baseTS.Add(2 * time.Second), RequestID: "req-turn2", KeyID: 1, KeyName: "alex",
 		Route: "messages", Format: "messages", Model: "claude-opus-5-5",
@@ -302,12 +298,6 @@ func TestMultiTurnDedupAndRetrySharing(t *testing.T) {
 		t.Fatalf("Flush: %v", err)
 	}
 
-	// Count blobs by kind directly in SQLite to prove element-level & retry deduplication:
-	// - system: 3 total (billing turn1, billing turn2, 1 shared stableSys!)
-	// - tool: 2 total (1 shared toolBash, 1 shared toolRead!)
-	// - message: 3 total (1 shared msg0, msg1, msg2!)
-	// - attachment: 1 total (shared across all 3 captures!)
-	// - envelope: 2 total (turn1 retry reused exact envelope blob, plus turn2!)
 	kindCounts := map[string]int{}
 	rows, err := st.db.QueryContext(ctx, `SELECT kind, COUNT(*) FROM blobs GROUP BY kind`)
 	if err != nil {
@@ -324,17 +314,16 @@ func TestMultiTurnDedupAndRetrySharing(t *testing.T) {
 	rows.Close()
 
 	wantCounts := map[string]int{
-		blobKindSystem:     3,
-		blobKindTool:       2,
-		blobKindMessage:    3,
-		blobKindAttachment: 1,
-		blobKindEnvelope:   2,
+		blobKindSystem:     3, // 2 billing headers + 1 shared stableSys
+		blobKindTool:       2, // shared toolBash, toolRead
+		blobKindMessage:    3, // shared msg0 + msg1, msg2
+		blobKindAttachment: 1, // shared across all 3 captures
+		blobKindEnvelope:   2, // turn1 retry reuses envelope + turn2
 	}
 	if !reflect.DeepEqual(kindCounts, wantCounts) {
 		t.Fatalf("dedup blob counts mismatch:\ngot:  %#v\nwant: %#v", kindCounts, wantCounts)
 	}
 
-	// Verify GetByRequestID returns both attempts of req-turn1 ordered by id ASC.
 	attempts, err := st.GetByRequestID(ctx, "req-turn1", true)
 	if err != nil {
 		t.Fatalf("GetByRequestID: %v", err)
@@ -345,7 +334,6 @@ func TestMultiTurnDedupAndRetrySharing(t *testing.T) {
 	if attempts[0].Status != 429 || attempts[1].Status != 200 {
 		t.Fatalf("statuses = [%d, %d], want [429, 200]", attempts[0].Status, attempts[1].Status)
 	}
-	// Headers were sanitized on storage.
 	if attempts[0].ReqHeaders.Get("Authorization") != "" || attempts[0].ReqHeaders.Get("X-Api-Key") != "" || attempts[0].ReqHeaders.Get("Anthropic-Organization-Id") != "" {
 		t.Fatalf("req headers leaked secrets: %#v", attempts[0].ReqHeaders)
 	}
@@ -355,11 +343,9 @@ func TestMultiTurnDedupAndRetrySharing(t *testing.T) {
 	if attempts[0].ReqHeaders.Get("Anthropic-Beta") != "interleaved-thinking-2025-05-14" {
 		t.Fatalf("Anthropic-Beta missing: %#v", attempts[0].ReqHeaders)
 	}
-	// Rehydrated request equals turn1Body semantically with no HTML escaping.
 	if !reflect.DeepEqual(decodeCanonical(t, attempts[1].Request), decodeCanonical(t, turn1Body)) {
 		t.Fatal("rehydrated attempt 2 request mismatch")
 	}
-	// Assembled SSE response + includeRaw=true.
 	respObj := decodeCanonical(t, attempts[1].Response).(map[string]any)
 	if respObj["content"].([]any)[0].(map[string]any)["text"] != "Done <ok>" {
 		t.Fatalf("assembled response mismatch: %#v", respObj)
@@ -368,7 +354,6 @@ func TestMultiTurnDedupAndRetrySharing(t *testing.T) {
 		t.Fatal("includeRaw=true did not return exact raw SSE response")
 	}
 
-	// Verify Get with includeRaw=false omits RawResponse, and unknown ID returns ErrNotFound.
 	recNoRaw, err := st.Get(ctx, attempts[1].ID, false)
 	if err != nil {
 		t.Fatalf("Get: %v", err)
@@ -380,7 +365,6 @@ func TestMultiTurnDedupAndRetrySharing(t *testing.T) {
 		t.Fatalf("Get unknown ID err = %v, want ErrNotFound", err)
 	}
 
-	// Verify Stats JSON contract matches expected tags.
 	stats, err := st.Stats(ctx)
 	if err != nil {
 		t.Fatalf("Stats: %v", err)
@@ -431,7 +415,6 @@ func TestEmptyStatsOmitsTimestamps(t *testing.T) {
 
 func TestQueueSaturationAndLateEnqueueAfterClose(t *testing.T) {
 	var onDropCalls atomic.Int64
-	// Tiny 4 KiB budget: a single 5 KiB capture must be dropped immediately.
 	st, _ := openTestStore(t, Options{
 		MaxQueueBytes: 4096,
 		OnDrop: func() {
@@ -446,7 +429,6 @@ func TestQueueSaturationAndLateEnqueueAfterClose(t *testing.T) {
 	if st.Enqueue(oversized) {
 		t.Fatal("expected Enqueue to drop item exceeding MaxQueueBytes")
 	}
-	// Over-capacity backing slice (small len, large cap > MaxQueueBytes) must also be dropped.
 	overCapBuf := make([]byte, 16, 8192)
 	copy(overCapBuf, `{"model":"m"}`)
 	if st.Enqueue(Pending{RequestID: "req-overcap", ReqBody: overCapBuf}) {
@@ -456,7 +438,6 @@ func TestQueueSaturationAndLateEnqueueAfterClose(t *testing.T) {
 		t.Fatalf("dropped=%d onDrop=%d, want 2/2", st.Dropped(), onDropCalls.Load())
 	}
 
-	// Small item fits and drains on Close.
 	small := Pending{
 		RequestID: "req-fits",
 		KeyName:   "alex",
@@ -474,12 +455,10 @@ func TestQueueSaturationAndLateEnqueueAfterClose(t *testing.T) {
 	if err := st.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
-	// Close is idempotent.
 	if err := st.Close(); err != nil {
 		t.Fatalf("second Close: %v", err)
 	}
 
-	// Late Enqueue after Close must NOT panic, returns false, increments dropped.
 	if st.Enqueue(small) {
 		t.Fatal("expected Enqueue after Close to return false")
 	}
@@ -487,7 +466,6 @@ func TestQueueSaturationAndLateEnqueueAfterClose(t *testing.T) {
 		t.Fatalf("after late enqueue: dropped=%d onDrop=%d, want 3/3", st.Dropped(), onDropCalls.Load())
 	}
 
-	// Prune after Close returns ErrClosed.
 	if _, err := st.Prune(context.Background(), time.Now(), 0); !errors.Is(err, ErrClosed) {
 		t.Fatalf("Prune after Close err = %v, want ErrClosed", err)
 	}
@@ -525,7 +503,6 @@ func TestKeysetExportAndListFilters(t *testing.T) {
 		t.Fatalf("Flush: %v", err)
 	}
 
-	// Export all rows in ascending ID order across 3 batches.
 	var exportedIDs []int64
 	err := st.Export(ctx, Filter{}, false, func(r Record) error {
 		exportedIDs = append(exportedIDs, r.ID)
@@ -543,7 +520,6 @@ func TestKeysetExportAndListFilters(t *testing.T) {
 		}
 	}
 
-	// Filtered Export with AfterID and Limit.
 	var filtered []Record
 	err = st.Export(ctx, Filter{Key: "alex", AfterID: exportedIDs[10], Limit: 25}, false, func(r Record) error {
 		filtered = append(filtered, r)
@@ -561,7 +537,6 @@ func TestKeysetExportAndListFilters(t *testing.T) {
 		}
 	}
 
-	// Export propagates emit error immediately.
 	stopErr := errors.New("stop early")
 	seen := 0
 	err = st.Export(ctx, Filter{}, false, func(Record) error {
@@ -575,7 +550,6 @@ func TestKeysetExportAndListFilters(t *testing.T) {
 		t.Fatalf("early stop: err=%v seen=%d", err, seen)
 	}
 
-	// List newest-first with BeforeID cursor pagination.
 	page1, err := st.List(ctx, Filter{Key: "bot", Limit: 20})
 	if err != nil {
 		t.Fatalf("List page1: %v", err)
@@ -607,8 +581,6 @@ func TestPruneAgeSizeOrphanGCAndCacheInvalidation(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Prune captures older than base + 10 days -> deletes old-1 + old envelope + old message,
-	// while keeping sharedSys + new-1 intact!
 	res, err := st.Prune(ctx, base.Add(10*24*time.Hour), 0)
 	if err != nil {
 		t.Fatalf("Prune age: %v", err)
@@ -620,7 +592,6 @@ func TestPruneAgeSizeOrphanGCAndCacheInvalidation(t *testing.T) {
 		t.Fatalf("BlobsDeleted = %d, want 2", res.BlobsDeleted)
 	}
 
-	// Confirm new-1 still rehydrates cleanly (sharedSys survived GC!).
 	recs, err := st.GetByRequestID(ctx, "new-1", false)
 	if err != nil || len(recs) != 1 {
 		t.Fatalf("new-1 lookup after prune: len=%d err=%v", len(recs), err)
@@ -629,8 +600,7 @@ func TestPruneAgeSizeOrphanGCAndCacheInvalidation(t *testing.T) {
 		t.Fatal("new-1 rehydration corrupted after pruning old-1")
 	}
 
-	// Re-inserting oldBody after Prune MUST succeed (bodyCache was invalidated by Prune,
-	// so deleted blobs are re-inserted without FK failure!).
+	// Re-inserting oldBody after Prune must succeed (bodyCache invalidated).
 	st.Enqueue(Pending{TS: base.Add(31 * 24 * time.Hour), RequestID: "old-replayed", Format: "messages", Status: 200, Outcome: "completed", ReqBody: oldBody, RespBody: []byte(`{"id":"3"}`)})
 	if err := st.Flush(ctx); err != nil {
 		t.Fatal(err)
@@ -640,7 +610,7 @@ func TestPruneAgeSizeOrphanGCAndCacheInvalidation(t *testing.T) {
 		t.Fatalf("replayed capture missing after prune: len=%d err=%v", len(replayed), err)
 	}
 
-	// Now test size-based Prune (maxBytes) with incompressible blobs so DB grows noticeably.
+	// Size-based prune with incompressible blobs so DB size grows.
 	for i := range 30 {
 		rnd := make([]byte, 16*1024)
 		if _, err := rand.Read(rnd); err != nil {
@@ -688,7 +658,6 @@ func TestConcurrentInsertPruneAndReadRace(t *testing.T) {
 	base := time.Date(2026, 11, 26, 0, 0, 0, 0, time.UTC)
 
 	var wg sync.WaitGroup
-	// 4 concurrent producer goroutines enqueueing overlapping and unique requests.
 	for p := range 4 {
 		wg.Add(1)
 		go func(producer int) {
@@ -719,7 +688,6 @@ func TestConcurrentInsertPruneAndReadRace(t *testing.T) {
 		}(p)
 	}
 
-	// Concurrent Prune goroutine deleting older rows & GCing orphan blobs repeatedly.
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
@@ -733,7 +701,6 @@ func TestConcurrentInsertPruneAndReadRace(t *testing.T) {
 		}
 	}()
 
-	// Concurrent readers calling List, Stats, Get, and Export.
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
@@ -766,7 +733,6 @@ func TestConcurrentInsertPruneAndReadRace(t *testing.T) {
 		t.Fatalf("final Flush: %v", err)
 	}
 
-	// Verify DB integrity: zero orphan references and every remaining capture hydrates cleanly.
 	if err := st.Export(ctx, Filter{}, true, func(r Record) error {
 		if len(r.Request) == 0 || !json.Valid(r.Request) {
 			return fmt.Errorf("capture %d invalid request JSON", r.ID)
@@ -779,7 +745,6 @@ func TestConcurrentInsertPruneAndReadRace(t *testing.T) {
 		t.Fatalf("post-stress Export integrity check failed: %v", err)
 	}
 
-	// Verify SQLite foreign_key_check reports 0 violations.
 	rows, err := st.db.QueryContext(ctx, "PRAGMA foreign_key_check")
 	if err != nil {
 		t.Fatal(err)
@@ -802,13 +767,12 @@ func TestExportByteCappedBatchesAndStatsCache(t *testing.T) {
 		},
 	})
 
-	// Prime stats cache when empty.
 	s0, err := st.Stats(ctx)
 	if err != nil || s0.Captures != 0 {
 		t.Fatalf("initial Stats = %+v, %v", s0, err)
 	}
 
-	// Insert 7 captures (~4 KiB each, plus one 10 KiB capture exceeding a 6 KiB batch budget).
+	// Capture 3 (10 KiB) exceeds the 6 KiB batch cap below.
 	for i := range 7 {
 		size := 4096
 		if i == 3 {
@@ -832,7 +796,6 @@ func TestExportByteCappedBatchesAndStatsCache(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Verify live-updated cached Stats matches a fresh full SQLite scan after TTL expiry.
 	sCached, err := st.Stats(ctx)
 	if err != nil {
 		t.Fatal(err)
@@ -850,8 +813,6 @@ func TestExportByteCappedBatchesAndStatsCache(t *testing.T) {
 		t.Fatalf("cached stats drifted from fresh scan:\ncached: %+v\nfresh:  %+v", sCached, sFresh)
 	}
 
-	// Verify byte-capped Export splits into multiple batches (< 100 rows) AND emits
-	// all 7 rows including the 10 KiB row that exceeds the 6 KiB batch budget.
 	origCap := exportMaxBatchBytes
 	exportMaxBatchBytes = 6 * 1024
 	t.Cleanup(func() { exportMaxBatchBytes = origCap })

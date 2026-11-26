@@ -112,7 +112,6 @@ function writeCache(rows: Row[]) {
 	}
 }
 
-// touch dates the list now.
 function touch() {
 	try {
 		const now = new Date();
@@ -211,8 +210,6 @@ function wireGeneral(m: Row): Wire | undefined {
 	return undefined;
 }
 
-// wireClaude routes raidho's pooled OAuth Claude accounts through the
-// "raidho-claude" provider, which supplies Claude Code shaping.
 function wireClaude(m: Row): Wire | undefined {
 	if (m.owned_by !== "claude") return undefined;
 	return { api: "anthropic-messages", baseUrl: url };
@@ -486,7 +483,6 @@ async function ompModels(rows: Row[], wireFn: WireFn): Promise<Model[]> {
 			model.thinking = structuredClone(thinking);
 		}
 
-		// Merge and sanitize compat flags per upstream.
 		const bundledCompat = useBundledCompat && bundled?.compat ? bundled.compat : {};
 		const policyCompat = policy?.compat ?? {};
 		const mergedCompat: Record<string, unknown> = { ...bundledCompat, ...policyCompat };
@@ -551,14 +547,11 @@ async function ompModels(rows: Row[], wireFn: WireFn): Promise<Model[]> {
 			model.promptCache = structuredClone(promptCache);
 		}
 
-		// Declare Anthropic remote compaction endpoint for raidho-claude models
-		// that support server compaction (activates declaresAnthropicCompactionEndpoint2).
+		// Activates omp's remote compaction endpoint for supported raidho-claude models.
 		if (m.owned_by === "claude" && model.compat?.supportsServerCompaction === true) {
 			model.remoteCompaction = { api: "anthropic-messages", enabled: true };
 		}
 
-		// Preserve longContext pricing tier from bundled catalog (and fall back
-		// to bundled cost when raidho omits price).
 		if (model.cost) {
 			if (bundled?.cost?.longContext !== undefined && model.cost.longContext === undefined) {
 				model.cost = { ...model.cost, longContext: structuredClone(bundled.cost.longContext) };
@@ -572,8 +565,7 @@ async function ompModels(rows: Row[], wireFn: WireFn): Promise<Model[]> {
 	});
 }
 
-// Lazy-load pi's builtin catalog only when piModels is actually called, so
-// omp never wastes startup work attempting a failing dynamic import.
+// Lazy-load pi's builtin catalog so omp skips the failing import at startup.
 const PI_PROVIDERS = ["openai", "anthropic", "xai", "openai-codex"] as const;
 let knownPromise: Promise<Map<string, Map<string, Model>>> | undefined;
 

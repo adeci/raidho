@@ -24,7 +24,6 @@ func TestBodyTapBounds(t *testing.T) {
 		t.Fatalf("after overflow: bytes=%q raw=%d trunc=%v", tap.Bytes(), tap.RawBytes(), tap.Truncated())
 	}
 
-	// Verify Bytes() clips/compacts oversized backing capacity.
 	bigTap := NewBodyTap(1 << 20)
 	chunk := bytes.Repeat([]byte("a"), 1024)
 	for range 200 {
@@ -228,37 +227,30 @@ func TestAssembleAnthropicRichAndTruncated(t *testing.T) {
 	if len(content) != 7 {
 		t.Fatalf("len(content) = %d, want 7", len(content))
 	}
-	// 0: thinking + signature
 	b0 := content[0].(map[string]any)
 	if b0["thinking"] != "Step 1. Step 2." || b0["signature"] != "sig_part1_part2" {
 		t.Fatalf("block 0: %#v", b0)
 	}
-	// 1: redacted_thinking
 	b1 := content[1].(map[string]any)
 	if b1["type"] != "redacted_thinking" || b1["data"] != "EroBCgREDACTED" {
 		t.Fatalf("block 1: %#v", b1)
 	}
-	// 2: server_tool_use with parsed JSON input
 	b2 := content[2].(map[string]any)
 	if b2["input"].(map[string]any)["query"] != "go <zstd>" {
 		t.Fatalf("block 2 input: %#v", b2)
 	}
-	// 3: web_search_tool_result
 	b3 := content[3].(map[string]any)
 	if b3["type"] != "web_search_tool_result" || len(b3["content"].([]any)) != 1 {
 		t.Fatalf("block 3: %#v", b3)
 	}
-	// 4: text + citations_delta
 	b4 := content[4].(map[string]any)
 	if b4["text"] != "Found docs." || len(b4["citations"].([]any)) != 1 {
 		t.Fatalf("block 4: %#v", b4)
 	}
-	// 5: zero-argument tool_use preserves empty object input
 	b5 := content[5].(map[string]any)
 	if b5["name"] != "Ping" || len(b5["input"].(map[string]any)) != 0 {
 		t.Fatalf("block 5 zero-arg tool_use = %#v", b5)
 	}
-	// 6: truncated tool_use input kept as raw string
 	b6 := content[6].(map[string]any)
 	if b6["input"] != `{"cmd":"echo hi` {
 		t.Fatalf("block 6 truncated input = %#v, want raw partial JSON string", b6["input"])
@@ -311,7 +303,6 @@ func TestAssembleCodexResponsesEmptyCompletedOutput(t *testing.T) {
 		t.Fatalf("usage = %#v", m["usage"])
 	}
 
-	// Test incomplete/in-progress fallback deltas (no output_item.done!).
 	incompleteSSE := strings.Join([]string{
 		`event: response.created`,
 		`data: {"type":"response.created","response":{"id":"resp_inc","status":"in_progress"}}`,
@@ -393,7 +384,6 @@ func TestAssembleChatMultiChoiceToolCallsAndReasoning(t *testing.T) {
 }
 
 func TestAssembleNon2xxNonStreamAndFallbacks(t *testing.T) {
-	// Non-2xx JSON even when stream=true.
 	errJSON := `{"type":"error","error":{"type":"rate_limit_error","message":"slow down"}}`
 	out := AssembleResponse("messages", true, "application/json", 429, []byte(errJSON), false)
 	m := decodeCanonical(t, out).(map[string]any)
@@ -401,21 +391,18 @@ func TestAssembleNon2xxNonStreamAndFallbacks(t *testing.T) {
 		t.Fatalf("non-2xx JSON failed: %s", string(out))
 	}
 
-	// Non-2xx plain text -> fallback {"raw":..., "truncated":false}.
 	out = AssembleResponse("messages", true, "text/plain", 502, []byte("Bad Gateway"), false)
 	m = decodeCanonical(t, out).(map[string]any)
 	if m["raw"] != "Bad Gateway" || m["truncated"] != false {
 		t.Fatalf("non-2xx raw fallback mismatch: %#v", m)
 	}
 
-	// Empty SSE stream -> fallback {"raw":"", "truncated":true}.
 	out = AssembleResponse("messages", true, "text/event-stream", 200, nil, true)
 	m = decodeCanonical(t, out).(map[string]any)
 	if m["raw"] != "" || m["truncated"] != true {
 		t.Fatalf("empty SSE fallback mismatch: %#v", m)
 	}
 
-	// Unparseable SSE stream -> fallback {"raw":..., "truncated":false}.
 	garbage := "event: weird\ndata: not-json-at-all\n\n"
 	out = AssembleResponse("responses", true, "text/event-stream", 200, []byte(garbage), false)
 	m = decodeCanonical(t, out).(map[string]any)

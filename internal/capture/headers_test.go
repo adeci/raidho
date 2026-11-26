@@ -40,13 +40,11 @@ func TestSanitizeHeaders(t *testing.T) {
 		t.Fatalf("Anthropic-Beta = %q", got)
 	}
 
-	// Mutating output must not mutate input, and vice versa.
 	clean["Content-Type"][0] = "text/plain"
 	if in["Content-Type"][0] != "application/json" {
 		t.Fatal("SanitizeHeaders aliased input slice")
 	}
 
-	// Encode/decode round-trip.
 	enc, codec, err := encodeHeaders(in)
 	if err != nil {
 		t.Fatalf("encodeHeaders: %v", err)
@@ -64,7 +62,6 @@ func TestSanitizeHeaders(t *testing.T) {
 		t.Fatalf("round-trip headers mismatch:\ngot:  %#v\nwant: %#v", dec, want)
 	}
 
-	// Empty/nil headers round-trip cleanly.
 	encNil, codecNil, err := encodeHeaders(nil)
 	if err != nil {
 		t.Fatalf("encodeHeaders(nil): %v", err)

@@ -38,8 +38,6 @@ const HOUR = 3600e3;
 const STALE_MS = 30 * 60e3;
 const UNIT_HRS = { m: 1 / 60, h: 1, d: 24, w: 168 };
 
-// windowLabel formats a quota window name cleanly with its period preserved
-// (e.g. "7d_fable" -> "7d fable", "5h_fable" -> "5h fable", "codex_bengalfox_5h" -> "bengalfox 5h").
 export function windowLabel(name) {
   const txt = String(name || "");
   if (txt === "five_hour") return "5h";
@@ -51,14 +49,11 @@ export function windowLabel(name) {
     .replace(/_/g, " ");
 }
 
-// shortWinTag strips the redundant 7d prefix for compact tags inside the Pool
-// clock's 7d column while keeping 5h prefixes distinct (e.g. "7d_fable" -> "fable",
-// "5h_fable" -> "5h fable").
+// Strip redundant "7d " inside the clock's 7d column while keeping "5h " distinct.
 export function shortWinTag(name) {
   return windowLabel(name).replace(/^7d /, "");
 }
 
-// formatQuotaRefresh summarizes POST /api/admin/accounts/refresh-quota results.
 export function formatQuotaRefresh(res) {
   const refreshed = Array.isArray(res?.refreshed) ? res.refreshed : [];
   const skipped = Array.isArray(res?.skipped) ? res.skipped : [];
@@ -89,7 +84,6 @@ export function formatQuotaRefresh(res) {
 // is reset, so full, until the server reads the quota again.
 export const windowNow = w => (w.resets_at && ms(w.resets_at) <= now() ? { ...w, used: 0, status: "", reset: true } : w);
 
-// windowHours estimates a window's duration in hours to order burst vs primary windows.
 export function windowHours(w, t0 = now()) {
   if (w.name === "month") return 30 * 24;
   if (w.name === "secondary" || w.name === "seven_day") return 7 * 24;
@@ -99,8 +93,6 @@ export function windowHours(w, t0 = now()) {
   return w.resets_at ? Math.max(0, (ms(w.resets_at) - t0) / HOUR) : 0;
 }
 
-// splitWindows maps an account's windows into aligned 5h (short burst), 7d
-// (primary/weekly), and any remaining scoped/secondary windows.
 export function splitWindows(ws, t0 = now()) {
   const shared = ws.filter(w => w.shared);
   const scoped = ws.filter(w => !w.shared);
@@ -121,8 +113,6 @@ export function splitWindows(ws, t0 = now()) {
   return { shortWin, longWin, extraWins: [...extraShared, ...scoped] };
 }
 
-// windowLevel reads a window as of now: "out" at <=10% left or rejected,
-// "low" at <=30% left or when the upstream warns, else null.
 export function windowLevel(w) {
   const left = Math.max(0, 1 - w.used);
   const pctLeft = Math.round(left * 100);
@@ -229,8 +219,6 @@ function priceCell(m, cls) {
 
 export const releaseDate = m => String(m?.created_at || m?.released || "").slice(0, 10);
 
-// cmpModelRelease sorts non-hidden models before hidden ones, then newest
-// release date descending, undated models after dated ones, then id ascending.
 function cmpModelRelease(a, b) {
   const hid = Number(!!a.hidden) - Number(!!b.hidden);
   if (hid) return hid;
@@ -249,7 +237,6 @@ function cmpModelRelease(a, b) {
 // list last, sorting both parts newest release date first.
 export const listed = models => [...models].sort(cmpModelRelease);
 
-// shortModelId drops a redundant "<upstream>/" prefix inside a single-provider list.
 export const shortModelId = m => (m.id.startsWith(m.upstream + "/") ? m.id.slice(m.upstream.length + 1) : m.id);
 
 const MODEL_HEAD = {
@@ -313,7 +300,6 @@ export function modelsTable(list) {
       : emptyRow(head.length, "No models.")));
 }
 
-// overviewModels renders the overview's full-width tabbed models table.
 export function overviewModels(models, { all = false, emptyText = "No models." } = {}) {
   const head = all ? MODEL_HEAD.all : MODEL_HEAD.prov;
   return h("table", modelHead(head),
@@ -345,8 +331,6 @@ export function keyLabels(list) {
   return new Map(list.map(k => [k.id, k.revoked_at && counts.get(k.name) > 1 ? `${k.name} (#${k.id})` : k.name]));
 }
 
-// revokedDrawer wraps revoked keys below the active keys table in a
-// collapsible drawer, closed by default.
 export function revokedDrawer(count, content, { open = false, onToggle } = {}) {
   return h("details.revoked-drawer", { open, ontoggle: onToggle ? e => onToggle(e.currentTarget.open) : null },
     h("summary", `Revoked keys (${int(count)})`),

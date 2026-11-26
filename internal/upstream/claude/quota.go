@@ -149,9 +149,8 @@ func sortWindows(ws []upstream.Window) {
 // source reported it.
 var windowNames = map[string]string{"five_hour": "5h", "seven_day": "7d"}
 
-// canonicalWindowName normalizes Claude window names across both passive
-// response headers and /api/oauth/usage so header merges update poll windows
-// in place instead of creating duplicates.
+// canonicalWindowName aligns response-header and /api/oauth/usage window names
+// so passive merges update polled windows in place.
 func canonicalWindowName(name string) string {
 	name = strings.ToLower(strings.TrimSpace(name))
 	if mapped, ok := windowNames[name]; ok {

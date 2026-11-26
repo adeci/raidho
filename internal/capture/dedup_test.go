@@ -46,7 +46,6 @@ func roundTripDedup(t *testing.T, raw []byte) (dedupResult, json.RawMessage) {
 }
 
 func TestDedupRoundTripClaudeCodeFixture(t *testing.T) {
-	// Load real Claude Code & Pi fixtures from the repo.
 	for _, name := range []string{"interactive-main.json", "pi-shaped.json"} {
 		t.Run(name, func(t *testing.T) {
 			path := filepath.Join("..", "upstream", "claude", "testdata", "gate", name)
@@ -63,7 +62,6 @@ func TestDedupRoundTripClaudeCodeFixture(t *testing.T) {
 
 			res, rehydrated := roundTripDedup(t, wrapper.Body)
 
-			// Must preserve <system-reminder> without HTML escaping.
 			if bytes.Contains(wrapper.Body, []byte("<system-reminder>")) {
 				if !bytes.Contains(rehydrated, []byte("<system-reminder>")) {
 					t.Fatal("rehydrated output lost literal <system-reminder>")
@@ -73,14 +71,12 @@ func TestDedupRoundTripClaudeCodeFixture(t *testing.T) {
 				}
 			}
 
-			// Semantically equal JSON.
 			want := decodeCanonical(t, wrapper.Body)
 			got := decodeCanonical(t, rehydrated)
 			if !reflect.DeepEqual(got, want) {
 				t.Fatalf("semantic round-trip mismatch for %s", name)
 			}
 
-			// Verify element-level blobs exist for system, tools, messages, and envelope.
 			kinds := map[string]int{}
 			for _, b := range res.blobs {
 				kinds[b.kind]++
@@ -154,8 +150,6 @@ func TestDedupClaudeCodeInlineAndOmittedAttachments(t *testing.T) {
 	}
 	res, rehydrated := roundTripDedup(t, raw)
 
-	// Confirm the small inline base64 image was extracted into blobs as kind="attachment"
-	// with media_type="image/png", while the oversized PDF was NOT stored in blobs.
 	var attCount int
 	for _, b := range res.blobs {
 		if b.kind == blobKindAttachment {
@@ -175,13 +169,10 @@ func TestDedupClaudeCodeInlineAndOmittedAttachments(t *testing.T) {
 		t.Fatalf("attachment blob count = %d, want 1", attCount)
 	}
 
-	// Ensure no HTML escaping occurred.
 	if bytes.Contains(rehydrated, []byte(`\u003c`)) || bytes.Contains(rehydrated, []byte(`\u0026`)) {
 		t.Fatalf("rehydrated JSON HTML-escaped characters: %s", string(rehydrated))
 	}
 
-	// Verify rehydrated payload: small image exact round-trip (with cache_control!),
-	// oversized PDF replaced with exact $omitted_attachment placeholder.
 	got := decodeCanonical(t, rehydrated).(map[string]any)
 	msgs := got["messages"].([]any)
 	content := msgs[0].(map[string]any)["content"].([]any)
@@ -318,14 +309,13 @@ func TestDedupRoundTripCodexAndChatFixtures(t *testing.T) {
 }
 
 func TestDedupEdgeCases(t *testing.T) {
-	// String system, string input, large 64-bit integers, and fake user $blob marker.
+	// Scalar system/input, >2^53 int, and literal user $blob object.
 	req := `{"model":"test","big_id":9007199254740993,"system":"plain <sys>","input":"plain <in>","messages":[{"role":"user","content":{"$blob":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}}]}`
 	_, rehydrated := roundTripDedup(t, []byte(req))
 	if !reflect.DeepEqual(decodeCanonical(t, rehydrated), decodeCanonical(t, []byte(req))) {
 		t.Fatalf("edge-case round-trip mismatch:\ngot:  %s\nwant: %s", string(rehydrated), req)
 	}
 
-	// Non-JSON request body falls back to raw_request blob and wraps cleanly as valid JSON.
 	nonJSON := []byte("{broken json <tag>")
 	res, rehydrated := roundTripDedup(t, nonJSON)
 	if len(res.blobs) != 1 || res.blobs[0].kind != blobKindRawRequest {
@@ -339,7 +329,6 @@ func TestDedupEdgeCases(t *testing.T) {
 		t.Fatalf("raw fallback = %q, want %q", got["raw"], string(nonJSON))
 	}
 
-	// Empty request body produces raw_request blob and nil rehydrated JSON.
 	resEmpty, rehEmpty := roundTripDedup(t, nil)
 	if len(resEmpty.blobs) != 1 || resEmpty.blobs[0].kind != blobKindRawRequest {
 		t.Fatalf("expected single raw_request blob for empty body")
@@ -348,7 +337,6 @@ func TestDedupEdgeCases(t *testing.T) {
 		t.Fatalf("expected nil rehydrated JSON for empty body, got %s", string(rehEmpty))
 	}
 
-	// Deeply nested JSON (120 levels, well above old limit 64) round-trips cleanly.
 	var deep any = "leaf"
 	for range 120 {
 		deep = map[string]any{"n": deep}

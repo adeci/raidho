@@ -16,11 +16,9 @@ const (
 	statsCacheTTL    = 30 * time.Second
 )
 
-// exportMaxBatchBytes caps cumulative raw payload bytes loaded per keyset export
-// batch (minimum 1 row per batch). Overridable in tests.
+// Caps cumulative raw bytes per export batch (min 1 row); overridable in tests.
 var exportMaxBatchBytes int64 = 64 << 20
 
-// Filter narrows capture listings and exports. Zero-valued fields are ignored.
 type Filter struct {
 	Key       string
 	Model     string
@@ -34,16 +32,11 @@ type Filter struct {
 	Status    int
 	Since     time.Time
 	Until     time.Time
-	// BeforeID paginates List results (id < BeforeID, newest-first).
-	BeforeID int64
-	// AfterID paginates Export results (id > AfterID, oldest-first).
-	AfterID int64
-	// Limit bounds the number of rows returned. List defaults to 100 when <= 0;
-	// Export treats <= 0 as unlimited.
-	Limit int
+	BeforeID  int64 // List cursor (id < BeforeID, newest-first)
+	AfterID   int64 // Export cursor (id > AfterID, oldest-first)
+	Limit     int   // <= 0: List defaults to 100, Export is unlimited
 }
 
-// Summary contains capture metadata without request/response payloads.
 type Summary struct {
 	ID              int64     `json:"id"`
 	TS              time.Time `json:"ts"`
@@ -74,8 +67,6 @@ type Summary struct {
 	RespTruncated   bool      `json:"resp_truncated,omitempty"`
 }
 
-// Record is a fully hydrated capture containing rehydrated request JSON,
-// assembled response JSON, sanitized headers, and optional raw wire response.
 type Record struct {
 	Summary
 	ReqHeaders  http.Header     `json:"req_headers,omitempty"`
@@ -85,7 +76,6 @@ type Record struct {
 	RawResponse string          `json:"raw_response,omitempty"`
 }
 
-// Stats reports aggregate capture counts and storage usage.
 type Stats struct {
 	Captures    int64     `json:"captures"`
 	Blobs       int64     `json:"blobs"`
@@ -181,7 +171,6 @@ func buildWhereClause(f Filter, extraCond string, extraArg any) (string, []any) 
 	return " WHERE " + strings.Join(conds, " AND "), args
 }
 
-// List returns capture summaries matching f ordered newest-first (by id DESC).
 func (s *Store) List(ctx context.Context, f Filter) ([]Summary, error) {
 	limit := f.Limit
 	if limit <= 0 {
@@ -213,7 +202,6 @@ func (s *Store) List(ctx context.Context, f Filter) ([]Summary, error) {
 	return out, nil
 }
 
-// Get returns a single fully hydrated capture by its numeric ID, or ErrNotFound.
 func (s *Store) Get(ctx context.Context, id int64, includeRaw bool) (Record, error) {
 	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
@@ -244,8 +232,7 @@ func (s *Store) Get(ctx context.Context, id int64, includeRaw bool) (Record, err
 	return hydrateRecord(rawRow, blobs, includeRaw)
 }
 
-// GetByRequestID returns all captured attempts sharing reqID ordered oldest-first
-// (by id ASC). Returns an empty slice when no attempts match.
+// GetByRequestID returns all attempts for reqID, oldest-first.
 func (s *Store) GetByRequestID(ctx context.Context, reqID string, includeRaw bool) ([]Record, error) {
 	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
@@ -306,7 +293,6 @@ func (s *Store) GetByRequestID(ctx context.Context, reqID string, includeRaw boo
 // block WAL checkpoints.
 func (s *Store) Export(ctx context.Context, f Filter, includeRaw bool, emit func(Record) error) error {
 	lastID := f.AfterID
-	// Clear AfterID on the copied filter because we pass keyset cursor explicitly.
 	baseFilter := f
 	baseFilter.AfterID = 0
 	emitted := 0
@@ -334,7 +320,6 @@ func (s *Store) Export(ctx context.Context, f Filter, includeRaw bool, emit func
 			return nil
 		}
 
-		// Hydrate and emit outside any SQLite transaction.
 		blobs, err := decompressBlobMap(rawBlobs)
 		if err != nil {
 			return err
@@ -378,8 +363,7 @@ func (s *Store) readExportBatch(ctx context.Context, f Filter, afterID int64, li
 	where, args := buildWhereClause(f, extraCond, extraArg)
 	args = append(args, limit)
 
-	// Step 1: scan lightweight sizes first so a batch of huge attachment rows
-	// never loads gigabytes into memory at once (minimum 1 row per batch).
+	// Scan row sizes first to bound per-batch memory (always at least 1 row).
 	metaRows, err := tx.QueryContext(ctx,
 		"SELECT id, req_raw_bytes, resp_raw_bytes FROM captures"+where+" ORDER BY id ASC LIMIT ?",
 		args...,
@@ -416,8 +400,6 @@ func (s *Store) readExportBatch(ctx context.Context, f Filter, afterID int64, li
 		return nil, nil, false, nil
 	}
 
-	// Step 2: load full rows and distinct blobs for only the byte-budgeted IDs
-	// inside the same consistent read-only snapshot.
 	placeholders := strings.Repeat("?,", len(ids))
 	placeholders = placeholders[:len(placeholders)-1]
 	idArgs := make([]any, len(ids))
@@ -455,10 +437,8 @@ func (s *Store) readExportBatch(ctx context.Context, f Filter, afterID int64, li
 	return rawRows, rawBlobs, more, nil
 }
 
-// Stats returns aggregate capture counts, raw/stored byte totals, live SQLite
-// page bytes, oldest/newest timestamps, and dropped count. Results are cached
-// for 30s (updated live on capture inserts and invalidated on Prune) so
-// periodic dashboard polling does not repeatedly full-scan blob leaf pages.
+// Stats caches aggregate counts for 30s (updated on insert, invalidated on Prune)
+// so dashboard polling does not repeatedly full-scan blob pages.
 func (s *Store) Stats(ctx context.Context) (Stats, error) {
 	if err := ctx.Err(); err != nil {
 		return Stats{}, err

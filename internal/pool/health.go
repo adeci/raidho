@@ -24,11 +24,8 @@ const (
 	// at most this often.
 	quotaSaveEvery = time.Minute
 
-	// ManualRefreshAllCooldown is the per-account cooldown enforced by
-	// RefreshAllQuotas to protect per-IP upstream usage limits.
+	// Per-account manual refresh cooldowns to stay within per-IP usage limits.
 	ManualRefreshAllCooldown = 30 * time.Second
-	// ManualRefreshOneCooldown is the per-account cooldown enforced by
-	// single-account manual quota refreshes.
 	ManualRefreshOneCooldown = 15 * time.Second
 )
 
@@ -394,7 +391,7 @@ func sortQuotaWindows(ws []upstream.Window) {
 }
 
 func jitterDuration(base time.Duration) time.Duration {
-	// ±25% around base (for 5m: 3m45s..6m15s).
+	// ±25% around base.
 	span := base / 4
 	offset := time.Duration(rand.Int64N(int64(2*span)+1)) - span
 	return base + offset
@@ -435,13 +432,9 @@ func (p *Pool) sleepPace(ctx context.Context) error {
 	}
 }
 
-// PollQuotas asks the usage endpoint periodically (every 5 minutes with ±25%
-// jitter per account) for healthy OAuth accounts, as well as when an account
-// has no quota yet or a window reset passed (with a 2-minute retry guard), and
-// for cooling accounts (after a settle delay when the reset time is known, or
-// sooner when unknown so FetchQuota can learn the reset time, and never for
-// Retry-After cooldowns). Multiple due accounts of the same upstream are paced
-// sequentially to respect per-IP usage rate limits.
+// PollQuotas polls due OAuth accounts (periodic jitter, missing/reset quota,
+// or cooling without a Retry-After floor), pacing same-upstream calls to
+// respect per-IP usage rate limits.
 func (p *Pool) PollQuotas(ctx context.Context) {
 	if err := p.lockQuota(ctx); err != nil {
 		return
@@ -493,9 +486,7 @@ func (p *Pool) PollQuotas(ctx context.Context) {
 	}
 }
 
-// RefreshQuota unconditionally refreshes k's quota, serialized with other
-// quota polls/refreshes. Allows disabled accounts (e.g. after re-login) while
-// rejecting auth_error accounts.
+// RefreshQuota polls k immediately. Allows disabled accounts; rejects auth_error.
 func (p *Pool) RefreshQuota(ctx context.Context, k Key) error {
 	if err := p.lockQuota(ctx); err != nil {
 		return err
@@ -504,11 +495,8 @@ func (p *Pool) RefreshQuota(ctx context.Context, k Key) error {
 	return p.refreshQuotaLocked(ctx, k, true)
 }
 
-// RefreshQuotaWithCooldown refreshes k's quota unless it was polled within
-// cooldown. Explicit single-account refreshes are allowed for disabled accounts
-// (to inspect whether quota reset before re-enabling) and reject auth_error
-// accounts with ErrAccountAuthError. When skipped due to cooldown, refreshed is
-// false and wait is the remaining cooldown duration.
+// RefreshQuotaWithCooldown polls k unless polled within cooldown, returning
+// the remaining wait when skipped. Allows disabled accounts; rejects auth_error.
 func (p *Pool) RefreshQuotaWithCooldown(ctx context.Context, k Key, cooldown time.Duration) (refreshed bool, wait time.Duration, err error) {
 	if err := p.lockQuota(ctx); err != nil {
 		return false, 0, err
@@ -545,7 +533,6 @@ func (p *Pool) RefreshQuotaWithCooldown(ctx context.Context, k Key, cooldown tim
 	return true, 0, nil
 }
 
-// RefreshAllResult summarizes a serialized batch quota refresh.
 type RefreshAllResult struct {
 	Refreshed   []string
 	Skipped     []string
@@ -553,8 +540,7 @@ type RefreshAllResult struct {
 	RetryAfterS int
 }
 
-// RefreshAllQuotas sequentially refreshes all enabled OAuth accounts, skipping
-// any account polled within cooldown and pacing accounts of the same upstream.
+// RefreshAllQuotas polls enabled OAuth accounts outside cooldown, pacing same-upstream calls.
 func (p *Pool) RefreshAllQuotas(ctx context.Context, cooldown time.Duration) (RefreshAllResult, error) {
 	res := RefreshAllResult{
 		Refreshed: []string{},

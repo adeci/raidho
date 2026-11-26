@@ -8,13 +8,11 @@ import (
 )
 
 func TestZstdCodecThresholds(t *testing.T) {
-	// Empty / nil stays raw and non-nil.
 	data, codec := compressBytes(nil)
 	if codec != CodecRaw || data == nil || len(data) != 0 {
 		t.Fatalf("nil input: got codec=%d len=%d isNil=%v", codec, len(data), data == nil)
 	}
 
-	// Below 256 bytes stays raw.
 	small := bytes.Repeat([]byte("a"), 255)
 	data, codec = compressBytes(small)
 	if codec != CodecRaw {
@@ -25,7 +23,6 @@ func TestZstdCodecThresholds(t *testing.T) {
 		t.Fatalf("small round-trip failed: err=%v", err)
 	}
 
-	// >= 256 compressible bytes uses zstd and shrinks.
 	large := bytes.Repeat([]byte("<system-reminder>hello world</system-reminder>\n"), 100)
 	data, codec = compressBytes(large)
 	if codec != CodecZstd {
@@ -39,7 +36,6 @@ func TestZstdCodecThresholds(t *testing.T) {
 		t.Fatalf("compressible round-trip failed: err=%v", err)
 	}
 
-	// Incompressible random data falls back to raw.
 	incomp := make([]byte, 4096)
 	if _, err := rand.Read(incomp); err != nil {
 		t.Fatal(err)
@@ -52,7 +48,6 @@ func TestZstdCodecThresholds(t *testing.T) {
 		t.Fatal("incompressible data mismatch")
 	}
 
-	// Unknown codec returns error.
 	if _, err := decompressBytes([]byte("abc"), 99); err == nil {
 		t.Fatal("expected error for unknown codec")
 	}

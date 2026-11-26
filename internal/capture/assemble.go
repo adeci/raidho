@@ -9,15 +9,10 @@ import (
 	"strings"
 )
 
-// DefaultMaxResponseBytes is the default per-capture cap for BodyTap (32 MiB).
 const DefaultMaxResponseBytes = 32 << 20
 
-// BodyTap buffers up to maxBytes of a response body without ever failing writes.
-// Bytes beyond maxBytes are discarded while RawBytes continues counting total
-// wire bytes and Truncated reports true.
-//
-// BodyTap performs no JSON parsing, hashing, or compression so it is safe on
-// the proxy relay hot path. Not safe for concurrent writes.
+// BodyTap buffers up to maxBytes without ever failing Write, counting total
+// wire bytes past the cap. Not safe for concurrent writes.
 type BodyTap struct {
 	max       int
 	buf       []byte
@@ -25,8 +20,6 @@ type BodyTap struct {
 	truncated bool
 }
 
-// NewBodyTap creates a bounded tap capped at maxBytes (defaults to
-// DefaultMaxResponseBytes when maxBytes <= 0).
 func NewBodyTap(maxBytes int) *BodyTap {
 	if maxBytes <= 0 {
 		maxBytes = DefaultMaxResponseBytes
@@ -34,7 +27,6 @@ func NewBodyTap(maxBytes int) *BodyTap {
 	return &BodyTap{max: maxBytes}
 }
 
-// Write appends up to the remaining capacity and always returns len(p), nil.
 func (t *BodyTap) Write(p []byte) (int, error) {
 	n := len(p)
 	t.rawBytes += int64(n)
@@ -53,8 +45,7 @@ func (t *BodyTap) Write(p []byte) (int, error) {
 	return n, nil
 }
 
-// Bytes returns the captured bytes (at most maxBytes), clipped so its
-// capacity matches its length and oversized backing arrays are released.
+// Bytes clips or clones the buffer so oversized backing arrays are not pinned in the queue.
 func (t *BodyTap) Bytes() []byte {
 	if len(t.buf) == 0 {
 		return nil
@@ -66,20 +57,16 @@ func (t *BodyTap) Bytes() []byte {
 	return slices.Clip(t.buf)
 }
 
-// RawBytes returns the total number of wire bytes passed to Write.
 func (t *BodyTap) RawBytes() int64 { return t.rawBytes }
 
-// Truncated reports whether any written bytes exceeded maxBytes.
 func (t *BodyTap) Truncated() bool { return t.truncated }
 
-// AssembleResponse converts stored raw response wire bytes into structured JSON.
-// For 2xx SSE streams, it reassembles Anthropic Messages, OpenAI Responses
-// (including Codex text/plain), or OpenAI Chat Completions streams. For non-2xx
-// or non-streaming JSON responses, it returns the parsed JSON body. If raw is
-// empty or unparseable, it falls back gracefully to {"raw": ..., "truncated": ...}.
+// AssembleResponse turns raw wire bytes (SSE or JSON) into structured JSON,
+// falling back to {"raw": ..., "truncated": ...}.
 func AssembleResponse(format string, stream bool, contentType string, status int, raw []byte, truncated bool) json.RawMessage {
 	ct := normalizeMediaType(contentType)
 	is2xx := status >= 200 && status < 300
+	// Codex streams SSE as text/plain.
 	isSSE := is2xx && (ct == "text/event-stream" || (stream && ct != "application/json"))
 
 	if !isSSE {
@@ -237,8 +224,6 @@ func jsonMap(m map[string]any, key string) map[string]any {
 	sub, _ := m[key].(map[string]any)
 	return sub
 }
-
-// --- Anthropic Messages SSE ---
 
 type anthropicBlockSlot struct {
 	block        map[string]any
@@ -464,8 +449,6 @@ func assembleAnthropicSSE(events []sseEvent, raw []byte, truncated bool) json.Ra
 	}
 	return json.RawMessage(out)
 }
-
-// --- OpenAI Responses SSE (incl. Codex text/plain) ---
 
 type responsesPartSlot struct {
 	part    map[string]any
@@ -905,8 +888,6 @@ func assembleResponsesSSE(events []sseEvent, raw []byte, truncated bool) json.Ra
 	}
 	return json.RawMessage(out)
 }
-
-// --- OpenAI Chat Completions SSE ---
 
 type chatToolCallSlot struct {
 	id       string

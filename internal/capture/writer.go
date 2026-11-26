@@ -19,9 +19,8 @@ const (
 	pruneMaxSizeBatch  = 100
 )
 
-// Pending holds the raw data for one captured upstream attempt passed to
-// Store.Enqueue. Callers must not mutate ReqBody or RespBody after Enqueue;
-// ReqHeaders and RespHeaders are sanitized and cloned synchronously in Enqueue.
+// Pending is one attempt passed to Enqueue. Callers must not mutate ReqBody
+// or RespBody afterward; headers are sanitized and cloned in Enqueue.
 type Pending struct {
 	TS              time.Time
 	RequestID       string
@@ -50,13 +49,10 @@ type Pending struct {
 	RespHeaders     http.Header
 	RespContentType string
 	RespBody        []byte
-	// RespRawBytes records total wire bytes received before any BodyTap truncation.
-	// If <= 0, len(RespBody) is used.
-	RespRawBytes  int64
-	RespTruncated bool
+	RespRawBytes    int64 // wire bytes before truncation; <= 0 uses len(RespBody)
+	RespTruncated   bool
 }
 
-// PruneResult summarizes rows deleted and live DB page usage across a Prune run.
 type PruneResult struct {
 	CapturesDeleted int64 `json:"captures_deleted"`
 	BlobsDeleted    int64 `json:"blobs_deleted"`
@@ -100,10 +96,8 @@ func pendingBytes(p Pending) int64 {
 	return n
 }
 
-// Enqueue schedules p for asynchronous persistence on the writer goroutine.
-// It never blocks on disk I/O and never panics after Close. If the store is
-// closed or adding p would exceed Options.MaxQueueBytes, Enqueue increments
-// Dropped, calls Options.OnDrop (if configured), and returns false.
+// Enqueue queues p for async persistence without blocking on disk I/O.
+// Returns false (and drops p) if the store is closed or MaxQueueBytes would be exceeded.
 func (s *Store) Enqueue(p Pending) bool {
 	p.ReqHeaders = SanitizeHeaders(p.ReqHeaders)
 	p.RespHeaders = SanitizeHeaders(p.RespHeaders)
@@ -129,13 +123,9 @@ func (s *Store) Enqueue(p Pending) bool {
 	return true
 }
 
-// Prune deletes captures older than olderThan (when non-zero), trims the oldest
-// captures until live SQLite bytes ((page_count - freelist_count) * page_size)
-// are <= maxBytes (when maxBytes > 0), deletes orphaned blobs, and runs
-// incremental vacuum plus a TRUNCATE WAL checkpoint.
-//
-// Prune executes on the single writer goroutine so it cannot race with blob
-// inserts or violate foreign keys.
+// Prune deletes captures older than olderThan (if non-zero), trims oldest rows
+// until live DB bytes <= maxBytes (if > 0), and GCs orphaned blobs. Runs on the
+// writer goroutine so it cannot race with blob inserts.
 func (s *Store) Prune(ctx context.Context, olderThan time.Time, maxBytes int64) (PruneResult, error) {
 	if err := ctx.Err(); err != nil {
 		return PruneResult{}, err
@@ -421,7 +411,6 @@ func (s *Store) execPrune(ctx context.Context, olderThan time.Time, maxBytes int
 	}
 	out.BytesBefore = before
 
-	// 1. Delete captures older than olderThan in batches.
 	if !olderThan.IsZero() {
 		cutoff := olderThan.UnixMilli()
 		for {
@@ -445,8 +434,7 @@ func (s *Store) execPrune(ctx context.Context, olderThan time.Time, maxBytes int
 		}
 	}
 
-	// 2. Garbage-collect orphaned blobs before evaluating maxBytes so newly
-	// freed pages are counted accurately.
+	// GC orphaned blobs before checking maxBytes so freed pages are counted.
 	gcN, err := s.gcOrphanBlobs(ctx)
 	if err != nil {
 		out.BytesAfter, _ = liveDBBytes(ctx, s.db)
@@ -458,8 +446,6 @@ func (s *Store) execPrune(ctx context.Context, olderThan time.Time, maxBytes int
 		out.BlobsDeleted += gcN
 	}
 
-	// 3. Enforce maxBytes by deleting oldest captures + orphan blobs until live
-	// SQLite bytes ((page_count - freelist_count) * page_size) <= maxBytes.
 	if maxBytes > 0 {
 		for {
 			if err := ctx.Err(); err != nil {
@@ -502,7 +488,6 @@ func (s *Store) execPrune(ctx context.Context, olderThan time.Time, maxBytes int
 		}
 	}
 
-	// 4. Reclaim freelist pages and truncate WAL when anything was removed.
 	if out.CapturesDeleted > 0 || out.BlobsDeleted > 0 {
 		s.invalidateStats()
 		_, _ = s.db.ExecContext(ctx, "PRAGMA incremental_vacuum")

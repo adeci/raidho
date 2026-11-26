@@ -148,10 +148,6 @@ func (m *member) windowResetPassed(now time.Time) bool {
 	return false
 }
 
-// pollDue reports whether a healthy OAuth account is due for a usage-endpoint
-// poll: never polled yet, its jittered periodic deadline arrived, or its quota
-// is missing or had a window reset pass since ObservedAt (with a retry guard
-// since the last poll attempt).
 func (m *member) pollDue(now time.Time) bool {
 	if m.polled.IsZero() {
 		return true
