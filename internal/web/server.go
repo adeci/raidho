@@ -172,10 +172,23 @@ func (s *Server) Handler() http.Handler {
 // viewer against DNS rebinding: any other Host except localhost, 127.0.0.1 and
 // ::1 gets 421.
 func (s *Server) hostCheck(next http.Handler) http.Handler {
-	want := normalizeHost(s.Hostname)
+	allowed := map[string]struct{}{
+		"localhost": {},
+		"127.0.0.1": {},
+		"::1":       {},
+	}
+	configured := false
+	for part := range strings.SplitSeq(s.Hostname, ",") {
+		if h := normalizeHost(part); h != "" {
+			allowed[h] = struct{}{}
+			configured = true
+		}
+	}
+	if !configured {
+		return next
+	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		host := normalizeHost(r.Host)
-		if host != want && host != "localhost" && host != "127.0.0.1" && host != "::1" {
+		if _, ok := allowed[normalizeHost(r.Host)]; !ok {
 			writeError(w, http.StatusMisdirectedRequest, "unknown host")
 			return
 		}

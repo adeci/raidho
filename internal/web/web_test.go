@@ -187,6 +187,25 @@ func TestHostCheck(t *testing.T) {
 		}
 	}
 
+	e.server.Hostname = "raidho.test, sequoia.example.ts.net , "
+	multi := e.server.Handler()
+	for host, want := range map[string]int{
+		"raidho.test":                 200,
+		"raidho.test:8443":            200,
+		"sequoia.example.ts.net":      200,
+		"sequoia.example.ts.net:8443": 200,
+		"localhost":                   200,
+		"evil.example":                421,
+	} {
+		req := httptest.NewRequest("GET", "/healthz", nil)
+		req.Host = host
+		w := httptest.NewRecorder()
+		multi.ServeHTTP(w, req)
+		if w.Code != want {
+			t.Errorf("multi Hostname, Host %s: %d, want %d", host, w.Code, want)
+		}
+	}
+
 	e.server.Hostname = ""
 	req := httptest.NewRequest("GET", "/healthz", nil)
 	req.Host = "evil.example"
