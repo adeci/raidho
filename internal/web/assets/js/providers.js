@@ -1,6 +1,6 @@
 import { h, fill, glyph } from "./dom.js";
 import { int, plural } from "./fmt.js";
-import { elOf, formatsOf, listed, shortModelId, overviewModels } from "./tables.js";
+import { elOf, formatsOf, listed, releaseDate, shortModelId, overviewModels } from "./tables.js";
 
 const KEY = "raidho-models-tab";
 
@@ -66,7 +66,7 @@ export class Providers {
     this.groups = [...Map.groupBy(models, m => m.upstream)].map(([up, raw]) => {
       const list = listed(raw);
       const own = list.filter(m => !m.hidden);
-      const newest = own[0]?.created_at ? own[0] : null;
+      const newest = releaseDate(own[0]) ? own[0] : null;
       return { up, models: list, own, formats: formatsOf(list), newest };
     });
     this.update(true);
@@ -118,7 +118,7 @@ export class Providers {
         g.up,
         g.formats || null,
         plural(g.own.length, "model"),
-        g.newest ? `newest ${shortModelId(g.newest)} (${g.newest.created_at.slice(0, 10)})` : null,
+        g.newest ? `newest ${shortModelId(g.newest)} (${releaseDate(g.newest)})` : null,
       ].filter(Boolean).join(" · ");
       return h("button", {
         type: "button",
@@ -161,7 +161,7 @@ export class Providers {
     const isAll = tab === "all";
     const activeGroup = isAll ? null : this.groups.find(g => g.up === tab);
     const rows = isAll
-      ? this.groups.flatMap(g => hitLists.get(g.up))
+      ? listed(this.groups.flatMap(g => hitLists.get(g.up)))
       : (hitLists.get(tab) || []);
 
     if (isAll) {

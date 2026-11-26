@@ -1,5 +1,5 @@
 import { s, h, fill, glyph, element } from "./dom.js";
-import { stateSpan, windowNow, windowLevel, resetsIn } from "./tables.js";
+import { stateSpan, windowNow, windowLevel, windowHours, splitWindows, resetsIn } from "./tables.js";
 import { now, ms, when, span, pct, int, hm, ago } from "./fmt.js";
 
 // The pool clock is a split-hemisphere dial with now at the top. The left half
@@ -12,10 +12,9 @@ const TRAFFIC_IN = 113, TRAFFIC_LEN = 27, RINGS_OUT = 100, RINGS_IN = 30;
 // Past six rings an alias no longer fits beside its ring, so the dial keeps
 // the accounts with the least left; the table beside it lists them all.
 const MAX_RINGS = 6;
-const LEVEL = { low: "var(--warn)", out: "var(--bad)" };
 const RANK = { auth_error: 0, cooling: 1, healthy: 2, disabled: 3 };
+const PROVIDER_ORDER = { claude: 0, codex: 1, grok: 2 };
 const STALE = 30 * 60e3;
-const UNIT_HRS = { m: 1 / 60, h: 1, d: 24, w: 168 };
 
 const ang = hrs => ((-90 + hrs * 15) * Math.PI) / 180;
 const pt = (r, hrs) => [C + r * Math.cos(ang(hrs)), C + r * Math.sin(ang(hrs))];
@@ -26,17 +25,6 @@ function arc(r, h0, h1) {
 }
 // Dial text is var(--muted) unless styled otherwise; see app.css.
 const label = (x, y, text, attrs) => s("text", { x: f2(x), y: f2(y), "text-anchor": "middle", "font-size": 10, ...attrs }, text);
-
-// windowHours orders shared windows from longest (primary, e.g. 7d/month) to
-// shortest (burst sub-window, e.g. 5h).
-function windowHours(w, t0) {
-  if (w.name === "month") return 30 * 24;
-  if (w.name === "secondary") return 7 * 24;
-  if (w.name === "primary") return 5;
-  const m = /^(\d+)([mhdw])$/.exec(w.name);
-  if (m) return Number(m[1]) * UNIT_HRS[m[2]];
-  return w.resets_at ? Math.max(0, (ms(w.resets_at) - t0) / HOUR) : 0;
-}
 
 const leftOf = w => (w ? Math.min(1, Math.max(0, 1 - w.used)) : null);
 
@@ -54,14 +42,29 @@ function read(a, t0) {
   return { a, ws, t, left: leftOf(t), primary, sub };
 }
 
-// ranked puts the accounts with the least headroom first: failed logins,
-// cooling, then the rest by the share left; disabled ones last.
+// ranked picks the accounts with the least headroom first when >6 accounts
+// compete for dial rings.
 const ranked = (accounts, t0) => accounts.map(a => read(a, t0)).sort((x, y) =>
-  (RANK[x.a.state] ?? 3) - (RANK[y.a.state] ?? 3) || (x.left ?? 2) - (y.left ?? 2) || x.a.alias.localeCompare(y.a.alias));
+  (RANK[x.a.state] ?? 3) - (RANK[y.a.state] ?? 3) || (x.left ?? 2) - (y.left ?? 2) || x.a.alias.localeCompare(y.a.alias, undefined, { numeric: true }));
+
+// cmpProvider groups accounts cleanly by provider (claude, codex, grok, then
+// alphabetical fallback) and alias so same-provider accounts always sit adjacent.
+function cmpProvider(x, y) {
+  const px = PROVIDER_ORDER[x.a.kind] ?? 99;
+  const py = PROVIDER_ORDER[y.a.kind] ?? 99;
+  return px - py
+    || String(x.a.kind || "").localeCompare(String(y.a.kind || ""))
+    || x.a.alias.localeCompare(y.a.alias, undefined, { numeric: true });
+}
 
 // A failed login or a disabled account takes no traffic, whatever its quota.
 const onDial = it => it.a.state === "healthy" || it.a.state === "cooling";
-const winTint = (a, w, healthy) => (a.state === "cooling" ? "var(--warn)" : LEVEL[windowLevel(w)] || healthy);
+function winTint(a, w, healthy) {
+  const lv = windowLevel(w);
+  if (lv === "out") return "var(--bad)";
+  if (a.state === "cooling" || lv === "low") return "var(--warn)";
+  return healthy;
+}
 
 function winTitle(a, w, t0) {
   if (!w) return `${a.alias}: no quota reading${a.state === "cooling" ? ", cooling" : ""}`;
@@ -82,13 +85,15 @@ function dial() {
     const [x, y] = pt(147, hr);
     kids.push(label(x, y + 3.5, `−${Math.abs(hr)}h`));
   }
-  // Right hemisphere (0% … 100%): 5% minor ticks, 25% major ticks (amber at 25%).
+  // Right hemisphere (0% … 100%): 5% minor ticks, 25% major ticks,
+  // with crisp threshold markers at 10% (critical) and 30% (warning).
   for (let p = 5; p < 100; p += 5) {
     const major = p % 25 === 0;
+    const thresh = p === 10 || p === 30;
     const hrs = (p / 100) * 12;
-    const [x0, y0] = pt(157, hrs), [x1, y1] = pt(major ? 165 : 162, hrs);
-    const stroke = p === 25 ? "var(--warn)" : major ? "var(--dial-tick-major)" : "var(--dial-tick)";
-    kids.push(s("line", { x1: f2(x0), y1: f2(y0), x2: f2(x1), y2: f2(y1), style: { stroke }, "stroke-width": major ? 1.4 : 1 }));
+    const [x0, y0] = pt(157, hrs), [x1, y1] = pt(major ? 165 : thresh ? 164 : 162, hrs);
+    const stroke = p === 10 ? "var(--bad)" : p === 30 ? "var(--warn)" : major ? "var(--dial-tick-major)" : "var(--dial-tick)";
+    kids.push(s("line", { x1: f2(x0), y1: f2(y0), x2: f2(x1), y2: f2(y1), style: { stroke }, "stroke-width": major || thresh ? 1.4 : 1 }));
   }
   for (const p of [25, 50, 75]) {
     const [x, y] = pt(143, (p / 100) * 12);
@@ -169,31 +174,47 @@ function rings(items, t0) {
   return kids;
 }
 
-function windowRow(w, t0) {
-  const level = windowLevel(w);
-  const soon = !w.reset && w.resets_at && ms(w.resets_at) - t0 <= 12 * HOUR;
-  return [
-    h("td.m", { class: w.shared ? null : "dim", title: w.shared ? w.name : `${w.name}: does not limit the whole account` }, w.name),
-    h("td.n", { class: level === "out" ? "bad" : level === "low" ? "warn" : null }, pct(Math.max(0, 1 - w.used))),
-    h("td.n", { class: soon ? "soon" : "dim", title: w.resets_at && !w.reset ? when(w.resets_at) : null }, resetsIn(w)),
-  ];
+function shortWinTag(name) {
+  return name.replace(/^7d_/, "").replace(/^codex_/, "");
 }
 
-// table lists every account, least headroom first, a row per quota window as
-// the upstream names it.
+function winLine(a, w, t0, sub = false) {
+  const level = windowLevel(w);
+  const pctCls = level === "out" ? "bad" : level === "low" ? "warn" : null;
+  const soon = !w.reset && w.resets_at && ms(w.resets_at) - t0 <= 12 * HOUR;
+  const rst = resetsIn(w);
+  const title = winTitle(a, w, t0) + (w.shared ? "" : " · scoped window");
+  return h("div.clk-win", { class: sub ? "clk-sub" : null, title },
+    sub ? h("span.clk-tag", shortWinTag(w.name)) : null,
+    h("span.clk-pct", { class: pctCls }, pct(leftOf(w))),
+    h("span.clk-rst", { class: soon ? "soon" : null, title: w.resets_at && !w.reset ? when(w.resets_at) : null }, rst || ""));
+}
+
+// table lists every account grouped by provider and alias, 1 crisp row per
+// account with laser-aligned 5h and 7d columns (scoped sub-windows stacked
+// cleanly under 7d).
 function table(items, t0) {
   if (!items.length) return h("p.empty", "No subscription accounts.");
   return h("table",
-    h("thead", h("tr", h("th", "account"), h("th", "window"), h("th.n", "left"), h("th.n", { title: "time to the reset" }, "resets in"))),
-    items.map(({ a, ws }) => {
+    h("thead", h("tr",
+      h("th.clk-acct", "account"),
+      h("th.n.clk-5h", { title: "short burst window (% left and time to reset)" }, "5h"),
+      h("th.n.clk-7d", { title: "primary weekly window (% left and time to reset)" }, "7d"))),
+    h("tbody", items.map(({ a, ws }) => {
       const stale = a.quota && t0 - ms(a.quota.observed_at) > STALE;
-      const name = h("td", { rowspan: Math.max(1, ws.length), title: a.quota ? `${a.alias}: quota read ${ago(a.quota.observed_at)}` : a.alias },
+      const name = h("td.clk-acct", { title: a.quota ? `${a.alias}: quota read ${ago(a.quota.observed_at)}` : a.alias },
         glyph(element(a.kind)), a.alias, a.state === "healthy" ? null : h("div.sub", stateSpan(a)));
-      return h("tbody", { class: stale ? "stale" : null },
-        ws.length
-          ? ws.map((w, j) => h("tr", j ? null : name, windowRow(w, t0)))
-          : h("tr", name, h("td.dim", { colspan: 3 }, "no quota reading")));
-    }));
+      if (!ws.length) {
+        return h("tr", { class: stale ? "stale" : null }, name, h("td.dim.n.clk-q", { colspan: 2 }, "no quota reading"));
+      }
+      const { shortWin, longWin, extraWins } = splitWindows(ws, t0);
+      const cell5h = h("td.n.clk-q.clk-5h",
+        shortWin ? winLine(a, shortWin, t0, false) : h("div.clk-win.clk-none", h("span.dim", "—")));
+      const cell7d = h("td.n.clk-q.clk-7d",
+        longWin ? winLine(a, longWin, t0, false) : (!extraWins.length ? h("div.clk-win.clk-none", h("span.dim", "—")) : null),
+        extraWins.map(w => winLine(a, w, t0, true)));
+      return h("tr", { class: stale ? "stale" : null }, name, cell5h, cell7d);
+    })));
 }
 
 // legend explains the dial; rest are the accounts it leaves out.
@@ -207,16 +228,18 @@ function legend(trafficMax, items, dialed, rest) {
     h("span", trafficMax ? ["past 12 h · max ", h("b", int(trafficMax)), " / 15m"] : "no traffic in 12 h"),
     dialed.length ? h("span", h("i", { style: { background: "var(--ok)" } }), subNames.length ? "% left (main window)" : "% left") : null,
     subNames.length ? h("span", h("i", { style: { background: "var(--accent)", height: "4px", verticalAlign: "2px" } }), subNames.length === 1 ? `${subNames[0]} window` : "short window") : null,
-    hasWarn ? h("span", h("i", { style: { background: "var(--warn)" } }), "under 25% or cooling") : null,
-    hasBad ? h("span", h("i", { style: { background: "var(--bad)" } }), "depleted / rejected") : null,
+    hasWarn ? h("span", h("i", { style: { background: "var(--warn)" } }), "under 30% or cooling") : null,
+    hasBad ? h("span", h("i", { style: { background: "var(--bad)" } }), "under 10% / depleted") : null,
     rest.length ? h("span", `the dial shows the ${dialed.length} with the least left${floor > 0 ? `; the rest have ${pct(floor)} or more` : ""}`) : null);
 }
 
 export function drawClock(el, { quarters, colors, accounts }) {
   const t0 = now();
-  const items = ranked(accounts, t0);
-  const able = items.filter(onDial);
-  const dialed = able.slice(0, MAX_RINGS);
+  const byTight = ranked(accounts, t0);
+  const able = byTight.filter(onDial);
+  const dialed = able.slice(0, MAX_RINGS).sort(cmpProvider);
+  const rest = able.slice(MAX_RINGS);
+  const items = [...byTight].sort(cmpProvider);
   const healthy = accounts.filter(a => a.state === "healthy").length;
   const t = traffic(quarters, colors);
   const svg = s("svg", { viewBox: "0 0 340 340", role: "img", "aria-label": `Pool clock: ${healthy} of ${accounts.length} accounts ready` },
@@ -228,6 +251,6 @@ export function drawClock(el, { quarters, colors, accounts }) {
     label(C, C + 14, "ready", { "font-size": 8.5 }));
   // The table scrolls on its own; a redraw keeps its place.
   const top = el.querySelector(".tbl")?.scrollTop || 0;
-  fill(el, svg, h("div.key", h("div.tbl", table(items, t0)), legend(t.max, items, dialed, able.slice(MAX_RINGS))));
+  fill(el, svg, h("div.key", h("div.tbl", table(items, t0)), legend(t.max, items, dialed, rest)));
   el.querySelector(".tbl").scrollTop = top;
 }

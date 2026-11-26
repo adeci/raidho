@@ -23,6 +23,8 @@ const SERIES_PALETTE = [
 const OTHER_COLOR = "var(--s-other)";
 const TOP_N = 6;
 
+const reducedMotion = () => typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches;
+
 function loadChoice(key, valid, fallback) {
   try {
     const v = localStorage.getItem(key);
@@ -127,7 +129,12 @@ export class UsagePanel {
     this.metric = loadChoice(METRIC_KEY, ["$", "tok", "req"], "$");
     this.span = loadChoice(SPAN_KEY, ["24h", "7d", "30d"], "7d");
     this.focus = null;
+    this.zoom = null;
     this.data = null;
+
+    this.flameCache = null;
+    this.tableCache = null;
+    this.legendCache = null;
 
     // Build stable chart scaffolding once so hover listeners persist across polls.
     this.legendEl = h("div.usage-legend", { "aria-label": "Plotted series" });
@@ -142,6 +149,7 @@ export class UsagePanel {
       saveChoice(BY_KEY, v);
       syncSeg(this.byEl, v);
       this.focus = null;
+      this.zoom = null;
       this.updateMoreLink();
       this.onFetch();
     });
@@ -151,6 +159,7 @@ export class UsagePanel {
       this.metric = v;
       saveChoice(METRIC_KEY, v);
       syncSeg(this.metricEl, v);
+      this.pruneFocus();
       this.redraw();
     });
 
@@ -166,27 +175,22 @@ export class UsagePanel {
     this.updateMoreLink();
 
     document.addEventListener("keydown", e => {
-      if (e.key !== "Escape" || !this.focus) return;
+      if (e.key !== "Escape" || (!this.focus && !this.zoom)) return;
       if (e.target?.closest?.("input, textarea, select")) return;
-      this.focus = null;
-      this.redraw();
+      this.clearAll();
     });
 
-    // Re-evaluate inline flame label thresholds cleanly when viewport resizes.
-    if (typeof ResizeObserver !== "undefined") {
-      let lastW = 0;
-      const ro = new ResizeObserver(entries => {
-        const w = Math.round(entries[0]?.contentRect?.width || 0);
-        if (w > 0 && Math.abs(w - lastW) >= 24) {
-          lastW = w;
-          if (this.data) {
-            const sorted = this.sortedItems();
-            this.renderFlame(sorted, this.colorMap(sorted));
-          }
+    // Live-update Tier 1 / Tier 2 inline labels cleanly as groups widen during
+    // zoom transitions or when the viewport resizes.
+    this.groupRO = typeof ResizeObserver !== "undefined"
+      ? new ResizeObserver(entries => {
+        if (!this.flameCache) return;
+        for (const entry of entries) {
+          const rec = this.flameCache.byEl.get(entry.target);
+          if (rec) this.syncGroupLabels(rec, entry.contentRect.width);
         }
-      });
-      ro.observe(this.flameEl);
-    }
+      })
+      : null;
 
     this.redraw();
   }
@@ -197,11 +201,77 @@ export class UsagePanel {
 
   updateMoreLink() {
     const href = `#usage?by=${this.by}&since=${this.span}`;
-    fill(this.moreEl, h("a", { href }, "more"));
+    fill(this.moreEl, h("a.more", { href }, "more"));
   }
 
-  toggleFocus(next) {
-    this.focus = sameFocus(this.focus, next) ? null : next;
+  hasFlameGroup(label) {
+    const flame = this.data?.flame || [];
+    return flame.some(g => g.label === label && metricVal(g, this.metric) > 0);
+  }
+
+  clearAll() {
+    this.zoom = null;
+    this.focus = null;
+    this.redraw();
+  }
+
+  clearLeafOnly() {
+    if (!this.zoom) return this.clearAll();
+    const by = this.data?.by || this.by;
+    this.focus = by === "key" ? { kind: "item", key: this.zoom } : { kind: "provider", provider: this.zoom };
+    this.redraw();
+  }
+
+  toggleParent(label) {
+    const by = this.data?.by || this.by;
+    const target = by === "key" ? { kind: "item", key: label } : { kind: "provider", provider: label };
+    if (this.zoom === label) {
+      this.zoom = null;
+      this.focus = null;
+    } else {
+      this.zoom = this.hasFlameGroup(label) ? label : null;
+      this.focus = target;
+    }
+    this.redraw();
+  }
+
+  toggleItem(item) {
+    const by = this.data?.by || this.by;
+    if (by === "key") {
+      if (this.zoom === item.key || (this.focus?.kind === "item" && this.focus.key === item.key)) {
+        this.zoom = null;
+        this.focus = null;
+      } else {
+        this.zoom = this.hasFlameGroup(item.key) ? item.key : null;
+        this.focus = { kind: "item", key: item.key };
+      }
+    } else {
+      const target = { kind: "item", key: item.key };
+      if (sameFocus(this.focus, target)) {
+        this.zoom = null;
+        this.focus = null;
+      } else {
+        this.focus = target;
+        this.zoom = item.upstream && this.hasFlameGroup(item.upstream) ? item.upstream : null;
+      }
+    }
+    this.redraw();
+  }
+
+  toggleLeaf(parent, model) {
+    const by = this.data?.by || this.by;
+    const target = by === "key" ? { kind: "leaf", parent, model } : { kind: "item", key: model };
+    const parentFocus = by === "key" ? { kind: "item", key: parent } : { kind: "provider", provider: parent };
+    if (sameFocus(this.focus, target)) {
+      if (this.zoom === parent) {
+        this.focus = parentFocus;
+      } else {
+        this.focus = null;
+      }
+    } else {
+      if (this.hasFlameGroup(parent)) this.zoom = parent;
+      this.focus = target;
+    }
     this.redraw();
   }
 
@@ -225,10 +295,14 @@ export class UsagePanel {
   }
 
   pruneFocus() {
-    const f = this.focus;
-    if (!f || !this.data) return;
+    if (!this.data) return;
     const items = this.data.items || [];
     const flame = this.data.flame || [];
+    if (this.zoom && !this.hasFlameGroup(this.zoom)) {
+      this.zoom = null;
+    }
+    const f = this.focus;
+    if (!f) return;
     if (f.kind === "item") {
       if (!items.some(it => it.key === f.key)) this.focus = null;
     } else if (f.kind === "provider") {
@@ -258,21 +332,99 @@ export class UsagePanel {
   }
 
   renderFocusPill() {
-    if (!this.focus) {
+    if (!this.focus && !this.zoom) {
       this.focusEl.hidden = true;
       fill(this.focusEl, null);
       return;
     }
-    const label = focusLabel(this.focus);
     this.focusEl.hidden = false;
-    fill(this.focusEl, h("button.focus-pill", {
-      type: "button",
-      title: `Focused: ${label} — click or press Esc to clear`,
-      onclick: () => {
-        this.focus = null;
-        this.redraw();
-      },
-    }, h("span.fp-txt", label), h("span.fp-x", { "aria-hidden": "true" }, "×")));
+    const by = this.data?.by || this.by;
+    const nodes = [];
+    if (this.zoom) {
+      nodes.push(h("button.focus-pill.zoom-back", {
+        type: "button",
+        title: "Zoom out to all (Esc)",
+        onclick: () => this.clearAll(),
+      }, "← all"));
+      const hasChildFocus = (by === "key" && this.focus?.kind === "leaf")
+        || (by === "model" && this.focus?.kind === "item");
+      const pillLabel = hasChildFocus ? focusLabel(this.focus) : this.zoom;
+      nodes.push(h("button.focus-pill", {
+        type: "button",
+        title: hasChildFocus
+          ? `Focused: ${pillLabel} — click to clear model focus, Esc to zoom out`
+          : `Zoomed: ${this.zoom} — click or press Esc to zoom out`,
+        onclick: () => (hasChildFocus ? this.clearLeafOnly() : this.clearAll()),
+      }, h("span.fp-txt", pillLabel), h("span.fp-x", { "aria-hidden": "true" }, "×")));
+    } else {
+      const label = focusLabel(this.focus);
+      nodes.push(h("button.focus-pill", {
+        type: "button",
+        title: `Focused: ${label} — click or press Esc to clear`,
+        onclick: () => this.clearAll(),
+      }, h("span.fp-txt", label), h("span.fp-x", { "aria-hidden": "true" }, "×")));
+    }
+    fill(this.focusEl, nodes);
+  }
+
+  syncGroupLabels(rec, groupPx) {
+    // Keep existing text while a sibling group fades out during zoom-in so
+    // labels glide/fade cleanly instead of popping out on frame 0.
+    if (rec.isCollapsed) return;
+    const px = Math.max(0, groupPx || 0);
+    let t1Sig = "none";
+    let t1Kids = null;
+    if (rec.isZoomedTarget && px >= 230) {
+      const text = `100% of selection (${pct1(rec.share)} of total)`;
+      t1Sig = `zoom:${rec.label}:${text}:${rec.color}`;
+      t1Kids = [
+        h("i.fl-dot", { style: { background: rec.color } }),
+        h("span.fl-name", rec.label),
+        h("span.fl-sep", "·"),
+        h("span.fl-pct", text),
+      ];
+    } else if (px >= 112) {
+      const pTxt = pct(rec.share);
+      t1Sig = `full:${rec.label}:${pTxt}:${rec.color}`;
+      t1Kids = [
+        h("i.fl-dot", { style: { background: rec.color } }),
+        h("span.fl-name", rec.label),
+        h("span.fl-sep", "·"),
+        h("span.fl-pct", pTxt),
+      ];
+    } else if (px >= 48) {
+      t1Sig = `short:${rec.label}:${rec.color}`;
+      t1Kids = [
+        h("i.fl-dot", { style: { background: rec.color } }),
+        h("span.fl-name", rec.label),
+      ];
+    }
+    if (rec.t1Sig !== t1Sig) {
+      rec.t1Sig = t1Sig;
+      fill(rec.t1Btn, t1Kids);
+    }
+
+    const nChildren = rec.children.length;
+    if (!nChildren) return;
+    const gapTotal = rec.tight ? 0 : Math.max(0, nChildren - 1) * 2;
+    const childTrackPx = Math.max(0, px - gapTotal);
+    for (const cRec of rec.children) {
+      const cPx = cRec.shareParent * childTrackPx;
+      let cSig = "none";
+      let cKids = null;
+      const pTxt = rec.isZoomedTarget ? pct(cRec.shareParent) : pct(cRec.shareTotal);
+      if (cPx >= 108) {
+        cSig = `full:${cRec.short}:${pTxt}`;
+        cKids = [h("span.fl-name", cRec.short), h("span.fl-sep", "·"), h("span.fl-pct", pTxt)];
+      } else if (cPx >= 44) {
+        cSig = `short:${cRec.short}`;
+        cKids = [h("span.fl-name", cRec.short)];
+      }
+      if (cRec.sig !== cSig) {
+        cRec.sig = cSig;
+        fill(cRec.btn, cKids);
+      }
+    }
   }
 
   renderFlame(sorted, itemColors) {
@@ -283,6 +435,8 @@ export class UsagePanel {
     const rawFlame = Array.isArray(this.data?.flame) ? this.data.flame : [];
 
     if (!this.data) {
+      this.groupRO?.disconnect();
+      this.flameCache = null;
       fill(this.flameEl, h("div.flame-empty", "Loading usage…"));
       return;
     }
@@ -293,6 +447,8 @@ export class UsagePanel {
     const total = groups.reduce((acc, g) => acc + metricVal(g, metric), 0);
 
     if (!total) {
+      this.groupRO?.disconnect();
+      this.flameCache = null;
       const msg = sorted.length > 0 && metric === "$"
         ? `No priced usage in the last ${span} — switch to tok or req.`
         : `No usage in the last ${span}.`;
@@ -300,44 +456,149 @@ export class UsagePanel {
       return;
     }
 
-    const trackW = Math.max(320, (this.flameEl.clientWidth || 1000) - 6 - Math.max(0, groups.length - 1));
-    const providerColors = by === "model"
-      ? palette(groups.map(g => ({ name: g.label, el: elOf(g.upstream || g.label) })))
-      : null;
+    const activeZoom = this.zoom && groups.some(g => g.label === this.zoom) ? this.zoom : null;
+    const groupData = groups.map(g => {
+      const children = (g.children || [])
+        .filter(c => metricVal(c, metric) > 0)
+        .sort((a, b) => cmpMetric(a, b, metric, "label"));
+      return { g, children };
+    });
 
-    const showTip = (e, title, rows, hint) => {
+    const sig = `${by}|${span}|${metric}|${groupData.map(({ g, children }) => `${g.label}:${children.map(c => c.label).join(",")}`).join(";")}`;
+
+    const showTip = (e, tip) => {
+      if (!tip) return;
       showTooltip(e.clientX, e.clientY, [
-        h("div.tip-head", title),
-        ...rows.map(([k, v, cls]) => h("div.tip-row",
+        h("div.tip-head", tip.title),
+        ...tip.rows.map(([k, v, cls]) => h("div.tip-row",
           h("span.tip-name.dim", k),
           h("span.tip-val", { class: cls || null }, v))),
-        h("div.tip-hint", hint),
+        h("div.tip-hint", tip.hint),
       ], { owner: this.flameEl });
     };
     const clearTip = () => hideTooltip(this.flameEl);
 
-    const groupNodes = groups.map(g => {
+    const rebuilt = !this.flameCache || this.flameCache.sig !== sig;
+    if (rebuilt) {
+      this.groupRO?.disconnect();
+      const byEl = new WeakMap();
+      const recs = [];
+      const groupNodes = groupData.map(({ g, children }) => {
+        const rec = {
+          label: g.label,
+          groupEl: null,
+          t1Btn: null,
+          childrenEl: null,
+          children: [],
+          tip: null,
+          t1Sig: "",
+          share: 0,
+          color: OTHER_COLOR,
+          isZoomedTarget: false,
+          isCollapsed: false,
+          tight: false,
+          targetPx: 0,
+        };
+
+        const t1Btn = h("button.flame-cell.tier1", {
+          type: "button",
+          onclick: () => this.toggleParent(g.label),
+          onpointerenter: e => showTip(e, rec.tip),
+          onpointermove: e => showTip(e, rec.tip),
+          onpointerleave: clearTip,
+        });
+        rec.t1Btn = t1Btn;
+
+        const childNodes = children.length
+          ? children.map((c, ci) => {
+            const cRec = {
+              label: c.label,
+              short: shortLeafLabel(c),
+              btn: null,
+              tip: null,
+              sig: "",
+              shareTotal: 0,
+              shareParent: 0,
+            };
+            const btn = h("button.flame-cell.tier2", {
+              type: "button",
+              class: `tint-${ci % 3}`,
+              onclick: () => this.toggleLeaf(g.label, c.label),
+              onpointerenter: e => showTip(e, cRec.tip),
+              onpointermove: e => showTip(e, cRec.tip),
+              onpointerleave: clearTip,
+            });
+            cRec.btn = btn;
+            rec.children.push(cRec);
+            return btn;
+          })
+          : [h("div.flame-empty-sub", { "aria-hidden": "true" })];
+
+        const childrenEl = h("div.flame-children", childNodes);
+        const groupEl = h("div.flame-group", t1Btn, childrenEl);
+        groupEl.addEventListener("transitionend", e => {
+          if (e.target === groupEl && e.propertyName === "flex-grow") {
+            const w = groupEl.getBoundingClientRect().width;
+            this.syncGroupLabels(rec, w > 0 ? w : rec.targetPx);
+          }
+        });
+        rec.childrenEl = childrenEl;
+        rec.groupEl = groupEl;
+        byEl.set(groupEl, rec);
+        recs.push(rec);
+        return groupEl;
+      });
+
+      const track = h("div.flame-track", groupNodes);
+      fill(this.flameEl, track);
+      this.flameCache = { sig, track, recs, byEl };
+      if (this.groupRO) {
+        for (const rec of recs) this.groupRO.observe(rec.groupEl);
+      }
+    }
+
+    const { track, recs } = this.flameCache;
+    track.classList.toggle("zoomed", !!activeZoom);
+
+    const trackW = Math.max(320, (this.flameEl.clientWidth || 1000) - 4 - (activeZoom ? 0 : Math.max(0, groups.length - 1) * 2));
+    const providerColors = by === "model"
+      ? palette(groups.map(g => ({ name: g.label, el: elOf(g.upstream || g.label) })))
+      : null;
+
+    const f = this.focus;
+    const instant = rebuilt || reducedMotion();
+
+    groupData.forEach(({ g, children }, idx) => {
+      const rec = recs[idx];
       const gVal = metricVal(g, metric);
       const gShare = gVal / total;
-      const gPx = gShare * trackW;
       const gColor = by === "key"
         ? (itemColors.get(g.label) || OTHER_COLOR)
         : (providerColors.get(g.label) || elementShade(elOf(g.upstream || g.label), 0));
 
-      const f = this.focus;
+      const isZoomedTarget = activeZoom === g.label;
+      const isCollapsed = !!activeZoom && !isZoomedTarget;
+      const targetGroupPx = isZoomedTarget ? trackW : isCollapsed ? 0 : gShare * trackW;
+
       const gFocused = by === "key"
         ? (f?.kind === "item" && f.key === g.label)
         : (f?.kind === "provider" && f.provider === g.label);
       const gRelated = by === "key"
         ? (f?.kind === "leaf" && f.parent === g.label)
-        : (f?.kind === "item" && (g.children || []).some(c => c.label === f.key));
-      const gDim = !!f && !gFocused && !gRelated;
+        : (f?.kind === "item" && children.some(c => c.label === f.key));
+      const gDim = !activeZoom && !!f && !gFocused && !gRelated;
 
-      const gLabels = gPx >= 112
-        ? [h("span.fl-name", g.label), h("span.fl-sep", "·"), h("span.fl-pct", pct(gShare))]
-        : gPx >= 48
-          ? [h("span.fl-name", g.label)]
-          : null;
+      rec.share = gShare;
+      rec.color = gColor;
+      rec.isZoomedTarget = isZoomedTarget;
+      rec.isCollapsed = isCollapsed;
+      rec.targetPx = targetGroupPx;
+
+      // Normalized flex-grow keeps the sum of sibling flex-grow === 1.0 at
+      // every intermediate frame of zoom-in and zoom-out transitions.
+      rec.groupEl.style.flexGrow = isCollapsed ? "0" : isZoomedTarget ? "1" : String(gShare);
+      rec.groupEl.classList.toggle("is-zoom-target", isZoomedTarget);
+      rec.groupEl.classList.toggle("is-collapsed", isCollapsed);
 
       const gRows = [
         ["cost", usd(g.cost_micros), "cost"],
@@ -346,89 +607,98 @@ export class UsagePanel {
         ["share", pct1(gShare)],
       ];
       if (g.revoked_at) gRows.push(["status", `revoked ${stamp(g.revoked_at)}`, "dim"]);
+      rec.tip = {
+        title: g.label,
+        rows: gRows,
+        hint: isZoomedTarget ? "click or press Esc to zoom out" : "click to zoom in",
+      };
 
-      const gTarget = by === "key" ? { kind: "item", key: g.label } : { kind: "provider", provider: g.label };
-      const gBtn = h("button.flame-cell.tier1", {
-        type: "button",
-        class: gFocused ? "is-focus" : gDim ? "is-dim" : gRelated ? "is-rel" : null,
-        "aria-pressed": String(gFocused),
-        "aria-label": `${g.label}: ${formatMetric(metric, gVal)} (${pct1(gShare)})`,
-        style: { "--fc": gColor },
-        onclick: () => this.toggleFocus(gTarget),
-        onpointerenter: e => showTip(e, g.label, gRows, gFocused ? "click to clear focus" : "click to focus"),
-        onpointermove: e => showTip(e, g.label, gRows, gFocused ? "click to clear focus" : "click to focus"),
-        onpointerleave: clearTip,
-      }, gLabels);
+      const t1 = rec.t1Btn;
+      t1.style.setProperty("--fc", gColor);
+      t1.classList.toggle("is-focus", gFocused || (isZoomedTarget && !gRelated));
+      t1.classList.toggle("is-rel", gRelated);
+      t1.classList.toggle("is-dim", gDim);
+      t1.classList.toggle("is-zoom", isZoomedTarget);
+      t1.setAttribute("aria-pressed", String(isZoomedTarget || gFocused));
+      t1.setAttribute("aria-label", `${g.label}: ${formatMetric(metric, gVal)} (${pct1(gShare)})`);
+      if (isCollapsed) t1.setAttribute("tabindex", "-1");
+      else t1.removeAttribute("tabindex");
 
-      const children = (g.children || [])
-        .filter(c => metricVal(c, metric) > 0)
-        .sort((a, b) => cmpMetric(a, b, metric, "label"));
       const childSum = children.reduce((acc, c) => acc + metricVal(c, metric), 0);
-      const tightChildren = children.length > 1 && gPx < children.length * 4;
-      const childTrackW = Math.max(0, gPx - (tightChildren ? 0 : Math.max(0, children.length - 1)));
+      const tightChildren = children.length > 1 && targetGroupPx < children.length * 6;
+      rec.tight = tightChildren;
+      rec.childrenEl.classList.toggle("tight", tightChildren);
+
       const seenEl = {};
+      children.forEach((c, ci) => {
+        const cRec = rec.children[ci];
+        const cVal = metricVal(c, metric);
+        const cShareTotal = cVal / total;
+        const cShareParent = childSum > 0 ? cVal / childSum : 0;
+        const el = elOf(c.upstream || g.upstream || g.label);
+        const shadeIdx = (seenEl[el] = (seenEl[el] ?? -1) + 1);
+        const cColor = elementShade(el, shadeIdx);
 
-      const childNodes = children.length
-        ? children.map((c, ci) => {
-          const cVal = metricVal(c, metric);
-          const cShareTotal = cVal / total;
-          const cShareParent = childSum > 0 ? cVal / childSum : 0;
-          const cPx = cShareParent * childTrackW;
-          const el = elOf(c.upstream || g.upstream || g.label);
-          const shadeIdx = (seenEl[el] = (seenEl[el] ?? -1) + 1);
-          const cColor = elementShade(el, shadeIdx);
+        const cTarget = by === "key"
+          ? { kind: "leaf", parent: g.label, model: c.label }
+          : { kind: "item", key: c.label };
+        const cDirect = sameFocus(f, cTarget);
+        const cParentOnly = (by === "key" && f?.kind === "item" && f.key === g.label)
+          || (by === "model" && f?.kind === "provider" && f.provider === g.label);
+        const cFocused = cDirect || (!isZoomedTarget && cParentOnly);
+        const cDim = isZoomedTarget
+          ? (!!f && !cParentOnly && !cDirect)
+          : (!!f && !cFocused);
 
-          const cFocused = by === "key"
-            ? ((f?.kind === "leaf" && f.parent === g.label && f.model === c.label) || (f?.kind === "item" && f.key === g.label))
-            : ((f?.kind === "item" && f.key === c.label) || (f?.kind === "provider" && f.provider === g.label));
-          const cDim = !!f && !cFocused;
-
-          const short = shortLeafLabel(c);
-          const cLabels = cPx >= 112
-            ? [h("span.fl-name", short), h("span.fl-sep", "·"), h("span.fl-pct", pct(cShareTotal))]
-            : cPx >= 48
-              ? [h("span.fl-name", short)]
-              : null;
-
-          const cRows = [
+        cRec.shareTotal = cShareTotal;
+        cRec.shareParent = cShareParent;
+        cRec.tip = {
+          title: `${g.label} › ${c.label}`,
+          rows: [
             ["cost", usd(c.cost_micros), "cost"],
             ["tokens", tok(c.tokens)],
             ["requests", int(c.requests)],
             ["of total", pct1(cShareTotal)],
             [`of ${g.label}`, pct1(cShareParent)],
-          ];
-          const cTarget = by === "key"
-            ? { kind: "leaf", parent: g.label, model: c.label }
-            : { kind: "item", key: c.label };
-          const cDirect = sameFocus(f, cTarget);
+          ],
+          hint: cDirect ? "click to clear model focus" : "click to focus model",
+        };
 
-          return h("button.flame-cell.tier2", {
-            type: "button",
-            class: `tint-${ci % 3}${cFocused ? " is-focus" : ""}${cDim ? " is-dim" : ""}`,
-            "aria-pressed": String(cDirect),
-            "aria-label": `${g.label} › ${c.label}: ${formatMetric(metric, cVal)} (${pct1(cShareTotal)})`,
-            style: { flex: `${cVal} 1 0%`, "--fc": cColor },
-            onclick: () => this.toggleFocus(cTarget),
-            onpointerenter: e => showTip(e, `${g.label} › ${c.label}`, cRows, cDirect ? "click to clear focus" : "click to focus"),
-            onpointermove: e => showTip(e, `${g.label} › ${c.label}`, cRows, cDirect ? "click to clear focus" : "click to focus"),
-            onpointerleave: clearTip,
-          }, cLabels);
-        })
-        : [h("div.flame-empty-sub", { "aria-hidden": "true" })];
+        const btn = cRec.btn;
+        btn.style.flexGrow = String(cShareParent);
+        btn.style.setProperty("--fc", cColor);
+        btn.classList.toggle("is-focus", cDirect || (!isZoomedTarget && cFocused));
+        btn.classList.toggle("is-dim", cDim);
+        btn.setAttribute("aria-pressed", String(cDirect));
+        btn.setAttribute("aria-label", `${g.label} › ${c.label}: ${formatMetric(metric, cVal)} (${pct1(cShareTotal)})`);
+        if (isCollapsed) btn.setAttribute("tabindex", "-1");
+        else btn.removeAttribute("tabindex");
+      });
 
-      return h("div.flame-group", { style: { flex: `${gVal} 1 0%` } },
-        gBtn,
-        h("div.flame-children", { class: tightChildren ? "tight" : null }, childNodes));
+      const curPx = rec.groupEl.getBoundingClientRect().width;
+      this.syncGroupLabels(rec, instant || curPx <= 0 ? targetGroupPx : curPx);
     });
-
-    fill(this.flameEl, h("div.flame-track", groupNodes));
   }
 
   renderTable(sorted, itemColors) {
-    const prevTop = this.tableEl.scrollTop;
     const by = this.data?.by || this.by;
     const span = this.data?.span || this.span;
     const metric = this.metric;
+    const sig = `${by}|${span}|${metric}|${sorted.map(it => `${it.key}:${it.requests}:${it.tokens}:${it.cost_micros}:${it.cache_read}:${it.unpriced}:${it.revoked_at || ""}`).join(";")}`;
+
+    if (this.tableCache && this.tableCache.sig === sig && sorted.length) {
+      for (const it of sorted) {
+        const tr = this.tableCache.rows.get(it.key);
+        if (!tr) continue;
+        const focused = this.isItemFocused(it);
+        const dimmed = !!this.focus && !focused;
+        tr.classList.toggle("is-focus", focused);
+        tr.classList.toggle("is-dim", dimmed);
+      }
+      return;
+    }
+
+    const prevTop = this.tableEl.scrollTop;
     const maxVal = Math.max(0, ...sorted.map(it => metricVal(it, metric)));
 
     const head = h("thead", h("tr",
@@ -444,6 +714,7 @@ export class UsagePanel {
       return { class: "u-bar-cell", style: { "--bar-w": `${w.toFixed(1)}%`, "--bar-c": color } };
     };
 
+    const rowMap = new Map();
     const bodyRows = sorted.length
       ? sorted.map(it => {
         const color = itemColors.get(it.key) || OTHER_COLOR;
@@ -483,9 +754,9 @@ export class UsagePanel {
         const reqBar = barAttrs(it.requests, color, metric === "req");
         const tokBar = barAttrs(it.tokens, color, metric === "tok");
 
-        return h("tr", {
+        const tr = h("tr", {
           class: rowCls,
-          onclick: () => this.toggleFocus({ kind: "item", key: it.key }),
+          onclick: () => this.toggleItem(it),
         },
           nameCell,
           h("td.n.u-col-req", { class: reqBar.class || null, style: reqBar.style || null }, int(it.requests)),
@@ -496,11 +767,14 @@ export class UsagePanel {
             style: costBar.style || null,
             title: it.unpriced ? `${int(it.unpriced)} unpriced` : null,
           }, costText));
+        rowMap.set(it.key, tr);
+        return tr;
       })
       : [h("tr", h("td.empty", { colspan: 5 }, this.data ? `No usage in the last ${span}.` : "Loading…"))];
 
     fill(this.tableEl, h("table.usage-table", head, h("tbody", bodyRows)));
     this.tableEl.scrollTop = prevTop;
+    this.tableCache = sorted.length ? { sig, rows: rowMap } : null;
   }
 
   renderChart(sorted, itemColors) {
@@ -524,6 +798,7 @@ export class UsagePanel {
     const series = plotted.map(it => {
       const focused = this.isItemFocused(it);
       return {
+        item: it,
         key: it.key,
         label: it.key,
         upstream: it.upstream,
@@ -534,19 +809,36 @@ export class UsagePanel {
       };
     });
 
+    const legendSig = `${by}|${series.map(sr => `${sr.key}:${sr.color}`).join(";")}`;
     if (series.length) {
-      fill(this.legendEl, series.map(sr => {
-        const direct = this.focus?.kind === "item" && this.focus.key === sr.key;
-        const chipLabel = by === "model" ? shortModelName(sr.label, sr.upstream) : sr.label;
-        return h("button.u-chip", {
-          type: "button",
-          class: sr.focused ? "is-focus" : sr.dimmed ? "is-dim" : null,
-          "aria-pressed": String(direct),
-          title: sr.label,
-          onclick: () => this.toggleFocus({ kind: "item", key: sr.key }),
-        }, h("i", { style: { background: sr.color } }), h("span", chipLabel));
-      }));
+      if (this.legendCache && this.legendCache.sig === legendSig) {
+        for (const sr of series) {
+          const btn = this.legendCache.chips.get(sr.key);
+          if (!btn) continue;
+          const direct = this.focus?.kind === "item" && this.focus.key === sr.key;
+          btn.classList.toggle("is-focus", sr.focused);
+          btn.classList.toggle("is-dim", sr.dimmed);
+          btn.setAttribute("aria-pressed", String(direct));
+        }
+      } else {
+        const chips = new Map();
+        fill(this.legendEl, series.map(sr => {
+          const direct = this.focus?.kind === "item" && this.focus.key === sr.key;
+          const chipLabel = by === "model" ? shortModelName(sr.label, sr.upstream) : sr.label;
+          const btn = h("button.u-chip", {
+            type: "button",
+            class: sr.focused ? "is-focus" : sr.dimmed ? "is-dim" : null,
+            "aria-pressed": String(direct),
+            title: sr.label,
+            onclick: () => this.toggleItem(sr.item),
+          }, h("i", { style: { background: sr.color } }), h("span", chipLabel));
+          chips.set(sr.key, btn);
+          return btn;
+        }));
+        this.legendCache = { sig: legendSig, chips };
+      }
     } else {
+      this.legendCache = null;
       fill(this.legendEl, h("span.dim", this.data ? `no ${by === "model" ? "model" : "key"} series` : "loading…"));
     }
 
@@ -557,8 +849,10 @@ export class UsagePanel {
       series,
       W: 600,
       H: 204,
-      padTop: 12,
+      padTop: 8,
       padBottom: 4,
+      smooth: true,
+      headroom: 1.12,
       formatValue: fmt,
       formatBucket: idx => bucketLabel(buckets[idx], bucketMS),
       emptyHoverText: metric === "tok" ? "no tokens" : metric === "req" ? "no requests" : "no cost",

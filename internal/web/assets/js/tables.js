@@ -34,15 +34,53 @@ export function stateCell(a) {
       cooled.length === 1 ? [`${cooled[0].model} `, countdown(cooled[0].until)] : `${cooled.length} models cooling`) : null);
 }
 
+const HOUR = 3600e3;
+const UNIT_HRS = { m: 1 / 60, h: 1, d: 24, w: 168 };
+
 // windowNow reads a quota window as of now: once its reset time has passed it
 // is reset, so full, until the server reads the quota again.
 export const windowNow = w => (w.resets_at && ms(w.resets_at) <= now() ? { ...w, used: 0, status: "", reset: true } : w);
 
-// windowLevel reads a window as of now: "out" when it is used up or
-// rejected, "low" under a quarter left or when the upstream warns, else null.
+// windowHours estimates a window's duration in hours to order burst vs primary windows.
+export function windowHours(w, t0 = now()) {
+  if (w.name === "month") return 30 * 24;
+  if (w.name === "secondary") return 7 * 24;
+  if (w.name === "primary") return 5;
+  const m = /^(\d+)([mhdw])$/.exec(w.name);
+  if (m) return Number(m[1]) * UNIT_HRS[m[2]];
+  return w.resets_at ? Math.max(0, (ms(w.resets_at) - t0) / HOUR) : 0;
+}
+
+// splitWindows maps an account's windows into aligned 5h (short burst), 7d
+// (primary/weekly), and any remaining scoped/secondary windows.
+export function splitWindows(ws, t0 = now()) {
+  const shared = ws.filter(w => w.shared);
+  const scoped = ws.filter(w => !w.shared);
+  const byLen = [...shared].sort((x, y) => windowHours(x, t0) - windowHours(y, t0));
+  let shortWin = null;
+  let longWin = null;
+  const extraShared = [];
+  for (const w of byLen) {
+    const hrs = windowHours(w, t0);
+    if (!shortWin && hrs <= 24 && w.name !== "7d" && w.name !== "secondary" && w.name !== "month") {
+      shortWin = w;
+    } else if (!longWin) {
+      longWin = w;
+    } else {
+      extraShared.push(w);
+    }
+  }
+  return { shortWin, longWin, extraWins: [...extraShared, ...scoped] };
+}
+
+// windowLevel reads a window as of now: "out" at <=10% left or rejected,
+// "low" at <=30% left or when the upstream warns, else null.
 export function windowLevel(w) {
   const left = Math.max(0, 1 - w.used);
-  return left <= 0 || w.status === "rejected" ? "out" : left < 0.25 || w.status === "allowed_warning" ? "low" : null;
+  const pctLeft = Math.round(left * 100);
+  if (pctLeft <= 10 || w.status === "rejected") return "out";
+  if (pctLeft <= 30 || w.status === "allowed_warning") return "low";
+  return null;
 }
 
 // resetsIn counts down to a window's reset; past it, the window reads "reset"
@@ -51,21 +89,32 @@ export const resetsIn = w => (w.reset
   ? h("span", { title: `reset ${stamp(w.resets_at)}, not read since` }, "reset")
   : w.resets_at ? countdown(w.resets_at, "", "reset") : null);
 
-function meter(raw) {
+function meter(raw, slotCls = null) {
   const w = windowNow(raw);
   const left = Math.max(0, 1 - w.used);
+  const level = windowLevel(w);
+  const pctCls = level === "out" ? "bad" : level === "low" ? "warn" : null;
   const title = w.reset ? `${w.name}: reset ${stamp(w.resets_at)}, not read since`
     : `${w.name}: ${pct(w.used)} used${w.resets_at ? ", resets " + stamp(w.resets_at) : ""}${w.status ? ", " + w.status : ""}`;
-  return h("div.q", { title },
-    h("div.t", h("span", h("i", w.name + " "), pct(left)), resetsIn(w) || h("span", "")),
-    h("div.bar", h("i", { class: windowLevel(w), style: { width: (left * 100).toFixed(1) + "%" } })));
+  return h("div.q", { class: slotCls, title },
+    h("div.t", h("span", h("i", w.name + " "), h("b", { class: pctCls }, pct(left))), resetsIn(w) || h("span", "")),
+    h("div.bar", h("i", { class: level, style: { width: (left * 100).toFixed(1) + "%" } })));
 }
 
 export function quotaCell(a) {
   const q = a.quota;
   if (!q?.windows?.length) return h("td.dim", "—");
+  const t0 = now();
+  const ws = q.windows.map(windowNow);
+  const { shortWin, longWin, extraWins } = splitWindows(ws, t0);
   const notes = Object.entries(q.notes || {}).map(([k, v]) => `${k}: ${v}`).join("\n");
-  return h("td", { title: notes || null }, h("div.qs", { class: now() - ms(q.observed_at) > 30 * 60e3 ? "stale" : null }, q.windows.map(meter)));
+  const slots = [
+    shortWin ? meter(shortWin, "q-slot") : h("div.q.q-slot.q-empty", { "aria-hidden": "true" }, h("span.dim", "—")),
+    longWin ? meter(longWin, "q-slot") : h("div.q.q-slot.q-empty", { "aria-hidden": "true" }, h("span.dim", "—")),
+    ...extraWins.map(w => meter(w, "q-extra")),
+  ];
+  return h("td", { title: notes || null },
+    h("div.qs", { class: t0 - ms(q.observed_at) > 30 * 60e3 ? "stale" : null }, slots));
 }
 
 export const checkedCell = a => h("td.n.dim", a.quota?.observed_at ? ago(a.quota.observed_at) : "—");
@@ -117,15 +166,43 @@ function priceCell(m, cls) {
   return h("td.n", { class: cls }, `${perM(m.price.input)} / ${perM(m.price.output)}`);
 }
 
+export const releaseDate = m => String(m?.created_at || m?.released || "").slice(0, 10);
+
+// cmpModelRelease sorts non-hidden models before hidden ones, then newest
+// release date descending, undated models after dated ones, then id ascending.
+export function cmpModelRelease(a, b) {
+  const hid = Number(!!a.hidden) - Number(!!b.hidden);
+  if (hid) return hid;
+  const da = releaseDate(a);
+  const db = releaseDate(b);
+  if (da && db) {
+    const c = db.localeCompare(da);
+    if (c) return c;
+  } else if (da || db) {
+    return da ? -1 : 1;
+  }
+  return String(a.id || "").localeCompare(String(b.id || ""));
+}
+
 // listed puts the models an upstream serves but keeps out of its own model
-// list last; both parts keep the server's order, newest first.
-export const listed = models => [...models.filter(m => !m.hidden), ...models.filter(m => m.hidden)];
+// list last, sorting both parts newest release date first.
+export const listed = models => [...models].sort(cmpModelRelease);
 
 // shortModelId drops a redundant "<upstream>/" prefix inside a single-provider list.
 export const shortModelId = m => (m.id.startsWith(m.upstream + "/") ? m.id.slice(m.upstream.length + 1) : m.id);
 
 const MODEL_HEAD = {
-  full: ["model", ["name", "opt"], "released", ["context", "n"], ["max out", "n"], ["in / out per M", "n"], ["cache r / w per M", "n"], ["req today", "n"], ["today", "n"]],
+  full: [
+    ["model", "m-id"],
+    ["name", "opt m-name"],
+    ["released", "m-rel"],
+    ["context", "n m-ctx", "context window"],
+    ["max out", "n m-out", "max output tokens"],
+    ["in / out $/M", "n m-price", "input / output USD per 1M tokens"],
+    ["cache r / w", "n m-cache", "cache read / write USD per 1M tokens"],
+    ["req", "n m-req", "requests today"],
+    ["today", "n m-cost", "API-equivalent cost today"],
+  ],
   prov: [["model", "m-id"], ["released", "m-rel"], ["context", "n m-ctx", "context window"], ["in / out $/M", "n m-price", "input / output USD per 1M tokens"], ["req today", "n m-req", "requests today"], ["today", "n m-cost", "API-equivalent cost today"]],
   all: [["model", "m-id"], ["formats", "m-fmt"], ["released", "m-rel"], ["context", "n m-ctx", "context window"], ["in / out $/M", "n m-price", "input / output USD per 1M tokens"], ["req today", "n m-req", "requests today"], ["today", "n m-cost", "API-equivalent cost today"]],
 };
@@ -148,16 +225,19 @@ export const formatsOf = models => [...new Set(models.flatMap(m => m.formats || 
 
 function modelRow(m) {
   const name = named(m);
+  const rel = releaseDate(m);
+  const cost = costCell(m.today);
+  cost.classList.add("m-cost");
   return h("tr", { "data-q": `${m.upstream} ${(m.formats || []).join(" ")}`, class: m.hidden ? "hid" : null },
-    h("td.m", { title: m.id }, modelId(m, false)),
-    h("td.dim.opt", { title: name || null }, name),
-    h("td.m", { class: m.created_at ? null : "dim" }, m.created_at ? m.created_at.slice(0, 10) : "—"),
-    h("td.n", m.context_window ? tok(m.context_window) : "—"),
-    h("td.n", m.max_output_tokens ? tok(m.max_output_tokens) : "—"),
-    priceCell(m),
-    h("td.n.dim", rates(m, "cache_read", "cache_write")),
-    h("td.n", int(m.today.requests)),
-    costCell(m.today));
+    h("td.m.m-id", { title: m.id }, modelId(m, false)),
+    h("td.dim.opt.m-name", { title: name || null }, name),
+    h("td.m.m-rel", { class: rel ? null : "dim" }, rel || "—"),
+    h("td.n.m-ctx", m.context_window ? tok(m.context_window) : "—"),
+    h("td.n.m-out", m.max_output_tokens ? tok(m.max_output_tokens) : "—"),
+    priceCell(m, "m-price"),
+    h("td.n.dim.m-cache", rates(m, "cache_read", "cache_write")),
+    h("td.n.m-req", int(m.today.requests)),
+    cost);
 }
 
 // modelsTable groups the models under their upstream and its formats, newest
@@ -179,12 +259,13 @@ export function overviewModels(models, { all = false, emptyText = "No models." }
     h("tbody", models.length
       ? models.map(m => {
         const fmts = (m.formats || []).join(", ");
+        const rel = releaseDate(m);
         const cost = costCell(m.today);
         cost.classList.add("m-cost");
         return h("tr", { class: m.hidden ? "hid" : null },
           h("td.m.m-id", { title: m.id }, modelId(m, !all, all)),
           all ? h("td.dim.m-fmt", { title: fmts || null }, fmts || "—") : null,
-          h("td.m.m-rel", { class: m.created_at ? null : "dim" }, m.created_at ? m.created_at.slice(0, 10) : "—"),
+          h("td.m.m-rel", { class: rel ? null : "dim" }, rel || "—"),
           h("td.n.m-ctx", m.context_window ? tok(m.context_window) : "—"),
           priceCell(m, "m-price"),
           h("td.n.m-req", int(m.today.requests)),
