@@ -1,5 +1,5 @@
 import { h, s, glyph, element, oauthKinds, countdown } from "./dom.js";
-import { int, tok, usd, money, perM, pct, ago, ms, now, hms, stamp, stampSec, dur } from "./fmt.js";
+import { int, plural, tok, usd, money, perM, pct, ago, ms, now, hms, stamp, stampSec, dur } from "./fmt.js";
 
 // els maps upstream names to their element. Only the accounts list tells
 // which static upstreams are local servers.
@@ -378,6 +378,16 @@ export function usageTable(groups, total, by, onPick) {
 
 const OUTCOME_CLASS = { completed: "ok", client_closed: "dim", incomplete: "cool", truncated: "cool" };
 
+export function scrubBadge(hits, blocked = false) {
+  const n = Number(hits) || 0;
+  if (n <= 0) return null;
+  const label = `${plural(n, "secret")} ${blocked ? "blocked" : "scrubbed"}`;
+  return h("span.scrub-badge", { class: blocked ? "blocked" : null, title: label, "aria-label": label },
+    s("svg", { viewBox: "0 0 12 12", "aria-hidden": "true" },
+      s("path", { d: "M6 1.2L10.2 2.7V5.6C10.2 8.2 8.4 10 6 10.9C3.6 10 1.8 8.2 1.8 5.6V2.7Z" })),
+    int(n));
+}
+
 function outcome(r) {
   const cls = r.status >= 400 ? "bad" : OUTCOME_CLASS[r.outcome] || "bad";
   return h("span", { class: cls, title: r.error_code || null }, `${r.status || "—"} ${r.outcome}${r.error_code ? " · " + r.error_code : ""}`);
@@ -390,14 +400,16 @@ export function requestsTable(rows) {
       h("th", "status"), h("th.n", { title: "time to first token" }, "ttft"), h("th.n", "duration"), h("th.n", { title: "incl. cache" }, "in"),
       h("th.n", "cache"), h("th.n", "out"), h("th.n", "cost"))),
     h("tbody", rows.length ? rows.map(r => {
-      const statusTitle = `${r.status || "—"} ${r.outcome}${r.error_code ? " · " + r.error_code : ""}${r.tier && r.tier !== "standard" ? " · " + r.tier : ""}`;
+      const blocked = r.scrub_action === "block" || r.error_code === "secret_blocked";
+      const scrubNote = r.scrub_hits > 0 ? ` · ${plural(r.scrub_hits, "secret")} ${blocked ? "blocked" : "scrubbed"}` : "";
+      const statusTitle = `${r.status || "—"} ${r.outcome}${r.error_code ? " · " + r.error_code : ""}${r.tier && r.tier !== "standard" ? " · " + r.tier : ""}${scrubNote}`;
       const acc = r.upstream ? r.upstream + (r.account && r.account !== r.upstream ? " › " + r.account : "") : "router";
       return h("tr", { "data-q": r.request_id },
         h("td.m.dim", { title: stamp(r.ts) }, hms(r.ts)), h("td.m.dim.opt", { title: r.request_id }, r.request_id.slice(0, 8)),
         h("td.m.req-key", { title: r.key || null }, r.key || "—"), h("td.dim.opt", r.route),
         h("td.m.req-model", { title: r.model || null }, r.model ? [r.upstream ? glyph(elOf(r.upstream)) : s("svg", { class: "el", "aria-hidden": "true" }), r.model] : "—"),
         h("td.dim.req-acc", { title: acc }, acc), h("td.dim.opt", r.sticky || "—"),
-        h("td.req-status", { title: statusTitle }, outcome(r), r.tier && r.tier !== "standard" ? h("span.dim", " · " + r.tier) : null),
+        h("td.req-status", { title: statusTitle }, outcome(r), r.tier && r.tier !== "standard" ? h("span.dim", " · " + r.tier) : null, scrubBadge(r.scrub_hits, blocked)),
         h("td.n.dim", dur(r.ttft_ms)), h("td.n.dim", dur(r.duration_ms)),
         h("td.n", { title: `input ${int(r.input)} · cache read ${int(r.cache_read)} · write ${int(r.cache_write)} · long write ${int(r.cache_write_long)}` }, tok(prompt(r))),
         h("td.n.dim", cacheShare(r)),

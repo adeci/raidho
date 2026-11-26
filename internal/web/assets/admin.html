@@ -41,12 +41,19 @@
     </nav>
     <main>
       <section class="wide" data-view="keys">
-        <h2>Keys<em class="cap-stats" id="capture-stats"></em></h2>
+        <div class="keys-head">
+          <h2>Keys</h2>
+          <div class="keys-stats">
+            <em class="cap-stats" id="capture-stats"></em>
+            <div class="scrub-stats" id="scrub-stats"></div>
+          </div>
+        </div>
         <div class="panel">
           <form class="form" id="key-form">
             <label class="f">name<input name="name" required maxlength="64" placeholder="e.g. laptop" autocomplete="off"></label>
             <label class="f grow">models<input name="allow" placeholder="all" autocomplete="off" title="UPSTREAM or UPSTREAM/MODEL, comma-separated, * as a wildcard"></label>
             <label class="f">in-flight cap<input name="cap" type="number" min="1" max="1024" value="16"></label>
+            <label class="f">scrub<select name="scrub" title="Secret scrubbing mode for this key"><option value="off" selected>off</option><option value="redact">redact</option><option value="block">block</option></select></label>
             <label class="check-opt" title="Capture request and response payloads for this key"><input name="capture" type="checkbox">Capture payloads</label>
             <button class="btn primary" type="submit">Create key</button>
           </form>

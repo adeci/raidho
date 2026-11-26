@@ -1,6 +1,6 @@
 import { h, s, fill, glyph, elapsed } from "./dom.js";
-import { tok, usd, hms, dur, stamp, setServerNow } from "./fmt.js";
-import { elOf, cacheShare, prompt } from "./tables.js";
+import { plural, tok, usd, hms, dur, stamp, setServerNow } from "./fmt.js";
+import { elOf, cacheShare, prompt, scrubBadge } from "./tables.js";
 
 // Finished attempts kept below the ones in flight.
 const MAX = 80;
@@ -16,13 +16,14 @@ const OUTCOME_CLASS = { completed: "ok", client_closed: "dim", incomplete: "warn
 // state is waiting or streaming while in flight, then the outcome, led by
 // the status when it is an error and replaced by the error code if any.
 function state(a) {
+  const badge = a.scrub_hits > 0 ? scrubBadge(a.scrub_hits, a.scrub_action === "block" || a.error_code === "secret_blocked") : null;
   if (a.in_flight) {
     const out = a.ttft_ms != null;
-    return h("span.run", { class: out ? "out" : null }, out ? "streaming" : "waiting");
+    return h("span.run", { class: out ? "out" : null }, out ? "streaming" : "waiting", badge);
   }
   const failed = a.status >= 400;
   const text = [failed ? a.status : null, a.error_code || (a.outcome || "ended").replaceAll("_", " ")].filter(Boolean).join(" ");
-  return h("span", { class: failed ? "bad" : OUTCOME_CLASS[a.outcome] || "bad" }, text);
+  return h("span", { class: failed ? "bad" : OUTCOME_CLASS[a.outcome] || "bad" }, text, badge);
 }
 
 function cells(a) {
@@ -51,6 +52,7 @@ const detail = a => [
   `${a.route}${a.stream ? ", streamed" : ""}${a.client ? " from " + a.client : ""}`,
   a.upstream ? `${a.upstream}${a.account && a.account !== a.upstream ? " account " + a.account : ""}${a.sticky ? ", " + a.sticky : ""}` : "refused by the router",
   a.in_flight ? null : `status ${a.status || "none"}, ${a.outcome}${a.error_code ? ", " + a.error_code : ""}`,
+  a.scrub_hits > 0 ? `scrubbed: ${plural(a.scrub_hits, "secret")} (${a.scrub_action === "block" || a.error_code === "secret_blocked" ? "blocked" : "redacted"})` : null,
 ].filter(Boolean).join("\n");
 
 // Feed shows the attempts in flight, oldest first, above the finished ones,

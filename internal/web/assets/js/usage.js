@@ -19,7 +19,8 @@ function setParams(view, values) {
     if (v) p.set(k, v);
     else p.delete(k);
   }
-  location.hash = `#${view}?${p}`;
+  const qs = p.toString();
+  location.hash = qs ? `#${view}?${qs}` : `#${view}`;
 }
 
 const defaultSince = view => (view === "usage" ? "24h" : "1h");
@@ -31,7 +32,9 @@ function range(view) {
 
 function filterQuery(view) {
   const p = params();
-  return { ...range(view), key: p.get("key"), model: p.get("model"), account: p.get("account") };
+  const q = { ...range(view), key: p.get("key"), model: p.get("model"), account: p.get("account") };
+  if (view === "requests" && p.get("scrubbed") === "1") q.scrubbed = "1";
+  return q;
 }
 
 const reloadIcon = () => s("svg", { viewBox: "0 0 16 16", "aria-hidden": "true" },
@@ -123,12 +126,16 @@ class Filtered {
     const view = this.view, p = params();
     const buttons = () => [...this.controls.querySelectorAll("button")];
     const focused = buttons().indexOf(document.activeElement);
-    const hasFilter = !!(p.get("key") || p.get("model") || p.get("account"));
+    const hasFilter = !!(p.get("key") || p.get("model") || p.get("account") || (view === "requests" && p.get("scrubbed") === "1"));
     fill(this.controls,
       h("div.f", "time", h("span.when", rangePicker(range(view), r => setParams(view, { since: r.since, from: r.from, to: r.to })), this.reload)),
       group ? h("div.f", "group by", seg("group by", GROUPS.map(g => [g, g]), group, g => setParams(view, { by: g }))) : null,
       ["key", "model", "account"].map(k => h("div.f", k, new Combo(k, lists[k], p.get(k) || "", v => setParams(view, { [k]: v })).el)),
-      hasFilter ? h("button.btn", { type: "button", title: "Clear key, model and account filters", onclick: () => setParams(view, { key: "", model: "", account: "" }) }, "clear") : null);
+      hasFilter ? h("button.btn.clear-btn", {
+        type: "button",
+        title: view === "requests" ? "Clear filters" : "Clear key, model and account filters",
+        onclick: () => setParams(view, view === "requests" ? { key: "", model: "", account: "", scrubbed: "" } : { key: "", model: "", account: "" }),
+      }, "clear") : null);
     buttons()[focused]?.focus();
   }
 }
@@ -182,10 +189,18 @@ export class UsageView extends Filtered {
 export class RequestsView extends Filtered {
   constructor(search, refresh) {
     super("requests", "r", search, refresh);
+    this.scrubBtn = $("#r-scrubbed");
+    if (this.scrubBtn) {
+      this.scrubBtn.addEventListener("click", () => {
+        const on = params().get("scrubbed") === "1";
+        setParams("requests", { scrubbed: on ? "" : "1" });
+      });
+    }
   }
 
   async load(lists, signal) {
     this.filters(lists, null);
+    if (this.scrubBtn) this.scrubBtn.setAttribute("aria-pressed", String(params().get("scrubbed") === "1"));
     await this.pager.load(signal);
   }
 }

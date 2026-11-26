@@ -67,6 +67,7 @@ export function initActivityMetric() {
 }
 
 const unpriced = n => (n ? h("span.warn", `, ${int(n)} unpriced`) : null);
+const scrubbed = (n, month) => (n > 0 ? h("span.ok", { title: month > 0 ? `${int(month)} scrubbed this month` : null }, ` · ${int(n)} scrubbed`) : null);
 const sub = (...kids) => h("span.sub", ...kids);
 
 const still = matchMedia("(prefers-reduced-motion: reduce)");
@@ -120,7 +121,7 @@ function headline(o) {
   fill($("#f-inflight"), int(o.in_flight));
   fill($("#c-inflight"), "in flight", sub("peak ", h("b", int(o.peak_in_flight)), o.peak_at ? ` at ${hm(o.peak_at)}` : ""));
   ease($("#f-requests"), t.requests, int);
-  fill($("#c-requests"), "requests today", sub(h("b", int(t.attempts)), " attempts"));
+  fill($("#c-requests"), "requests today", sub(h("b", int(t.attempts)), " attempts", scrubbed(t.scrubbed_requests, o.month?.scrubbed_requests)));
   ease($("#f-tokens"), prompt(t) + t.output, tok);
   fill($("#c-tokens"), "tokens today", sub(h("b", pct(prompt(t) ? t.cache_read / prompt(t) : 0)), " cached"));
   ease($("#f-cost"), t.cost_micros, v => money(v, t.unpriced));
