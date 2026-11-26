@@ -103,10 +103,18 @@ export function accountsTable(list) {
 }
 
 // A price is null when no source has one; four zero rates are free.
+const isFree = m => !!(m.price && !m.price.input && !m.price.output && !m.price.cache_read && !m.price.cache_write);
+
 function rates(m, a, b) {
   const p = m.price;
   if (!p) return "—";
-  return p.input || p.output || p.cache_read || p.cache_write ? `${perM(p[a])} / ${perM(p[b])}` : "free";
+  return isFree(m) ? "free" : `${perM(p[a])} / ${perM(p[b])}`;
+}
+
+function priceCell(m, cls) {
+  if (!m.price) return h("td.n.dim", { class: cls }, "—");
+  if (isFree(m)) return h("td.n", { class: cls }, h("span.tag.free", "free"));
+  return h("td.n", { class: cls }, `${perM(m.price.input)} / ${perM(m.price.output)}`);
 }
 
 // listed puts the models an upstream serves but keeps out of its own model
@@ -118,15 +126,18 @@ export const shortModelId = m => (m.id.startsWith(m.upstream + "/") ? m.id.slice
 
 const MODEL_HEAD = {
   full: ["model", ["name", "opt"], "released", ["context", "n"], ["max out", "n"], ["in / out per M", "n"], ["cache r / w per M", "n"], ["req today", "n"], ["today", "n"]],
-  short: ["model", ["ctx", "n", "context window"], ["in / out $/M", "n", "input / output USD per 1M tokens"], ["req", "n", "requests today"], ["today", "n", "API-equivalent cost today"]],
+  prov: [["model", "m-id"], ["released", "m-rel"], ["context", "n m-ctx", "context window"], ["in / out $/M", "n m-price", "input / output USD per 1M tokens"], ["req today", "n m-req", "requests today"], ["today", "n m-cost", "API-equivalent cost today"]],
+  all: [["model", "m-id"], ["formats", "m-fmt"], ["released", "m-rel"], ["context", "n m-ctx", "context window"], ["in / out $/M", "n m-price", "input / output USD per 1M tokens"], ["req today", "n m-req", "requests today"], ["today", "n m-cost", "API-equivalent cost today"]],
 };
 const modelHead = cols => h("thead", h("tr", cols.map(c => (Array.isArray(c) ? h("th", { class: c[1], title: c[2] || null }, c[0]) : h("th", c)))));
 
-function modelId(m, short) {
+function modelId(m, short, withGlyph = false) {
   const text = short ? shortModelId(m) : m.id;
-  return m.hidden
-    ? h("div.id", h("span", text), h("span.tag", { title: "served, but left out of the upstream's own model list" }, "hidden"))
-    : text;
+  if (!withGlyph && !m.hidden) return text;
+  return h("div.id",
+    withGlyph ? glyph(elOf(m.upstream)) : null,
+    h("span", text),
+    m.hidden ? h("span.tag", { title: "served, but left out of the upstream's own model list" }, "hidden") : null);
 }
 
 // named is a model's display name where it says more than its id.
@@ -135,16 +146,16 @@ const named = m => (m.display_name && m.display_name !== m.id && !m.id.endsWith(
 // An upstream's models all come in the same formats.
 export const formatsOf = models => [...new Set(models.flatMap(m => m.formats || []))].join(", ");
 
-function modelRow(m, full) {
-  const name = full ? named(m) : "";
+function modelRow(m) {
+  const name = named(m);
   return h("tr", { "data-q": `${m.upstream} ${(m.formats || []).join(" ")}`, class: m.hidden ? "hid" : null },
-    h("td.m", { title: m.id }, modelId(m, !full)),
-    full ? h("td.dim.opt", { title: name || null }, name) : null,
-    full ? h("td.m", { class: m.created_at ? null : "dim" }, m.created_at ? m.created_at.slice(0, 10) : "—") : null,
+    h("td.m", { title: m.id }, modelId(m, false)),
+    h("td.dim.opt", { title: name || null }, name),
+    h("td.m", { class: m.created_at ? null : "dim" }, m.created_at ? m.created_at.slice(0, 10) : "—"),
     h("td.n", m.context_window ? tok(m.context_window) : "—"),
-    full ? h("td.n", m.max_output_tokens ? tok(m.max_output_tokens) : "—") : null,
-    h("td.n", { class: m.price ? null : "dim" }, rates(m, "input", "output")),
-    full ? h("td.n.dim", rates(m, "cache_read", "cache_write")) : null,
+    h("td.n", m.max_output_tokens ? tok(m.max_output_tokens) : "—"),
+    priceCell(m),
+    h("td.n.dim", rates(m, "cache_read", "cache_write")),
     h("td.n", int(m.today.requests)),
     costCell(m.today));
 }
@@ -157,13 +168,30 @@ export function modelsTable(list) {
     h("tbody", list.length
       ? [...Map.groupBy(list, m => m.upstream)].map(([up, models]) => [
         h("tr.group", h("th", { colspan: head.length }, glyph(elOf(up)), up, h("span", formatsOf(models)))),
-        listed(models).map(m => modelRow(m, true))])
+        listed(models).map(modelRow)])
       : emptyRow(head.length, "No models.")));
 }
 
-// upstreamModels lists one upstream's models, as given, in the overview's
-// shorter columns.
-export const upstreamModels = models => h("table", modelHead(MODEL_HEAD.short), h("tbody", models.map(m => modelRow(m, false))));
+// overviewModels renders the overview's full-width tabbed models table.
+export function overviewModels(models, { all = false, emptyText = "No models." } = {}) {
+  const head = all ? MODEL_HEAD.all : MODEL_HEAD.prov;
+  return h("table", modelHead(head),
+    h("tbody", models.length
+      ? models.map(m => {
+        const fmts = (m.formats || []).join(", ");
+        const cost = costCell(m.today);
+        cost.classList.add("m-cost");
+        return h("tr", { class: m.hidden ? "hid" : null },
+          h("td.m.m-id", { title: m.id }, modelId(m, !all, all)),
+          all ? h("td.dim.m-fmt", { title: fmts || null }, fmts || "—") : null,
+          h("td.m.m-rel", { class: m.created_at ? null : "dim" }, m.created_at ? m.created_at.slice(0, 10) : "—"),
+          h("td.n.m-ctx", m.context_window ? tok(m.context_window) : "—"),
+          priceCell(m, "m-price"),
+          h("td.n.m-req", int(m.today.requests)),
+          cost);
+      })
+      : emptyRow(head.length, emptyText)));
+}
 
 export const allowText = allow => (!allow?.length || (allow.length === 1 && allow[0] === "*") ? "all" : allow.join(", "));
 
@@ -175,23 +203,37 @@ export function keyLabels(list) {
   return new Map(list.map(k => [k.id, k.revoked_at && counts.get(k.name) > 1 ? `${k.name} (#${k.id})` : k.name]));
 }
 
-// sortKeys places active keys ahead of revoked ones while preserving relative order.
-export const sortKeys = list => [...list].sort((a, b) => !!a.revoked_at - !!b.revoked_at);
+// revokedDrawer wraps revoked keys below the active keys table in a
+// collapsible drawer, closed by default.
+export function revokedDrawer(count, content, { open = false, onToggle } = {}) {
+  return h("details.revoked-drawer", { open, ontoggle: onToggle ? e => onToggle(e.currentTarget.open) : null },
+    h("summary", `Revoked keys (${int(count)})`),
+    content);
+}
 
-export function keysTable(list) {
-  const sorted = sortKeys(list);
-  return h("table",
-    h("thead", h("tr", h("th", "key"), h("th", "models"), h("th.n", "live / cap"), h("th", "created"), h("th", "last used"),
-      h("th.n", "req today"), h("th.n", "today"), h("th.n", "req month"), h("th.n", "month"))),
-    h("tbody", sorted.length ? sorted.map(k => {
-      const allow = allowText(k.allow);
-      return h("tr", { class: k.revoked_at ? "gone" : null },
-        keyCell(k), h("td.m.dim.allow-col", { title: allow }, allow),
-        h("td.n", `${int(k.in_flight)} / ${int(k.inflight_cap)}`), h("td.m.dim", stamp(k.created_at)),
-        h("td.m.dim", ago(k.last_used_at)),
-        h("td.n", int(k.today.requests)), costCell(k.today),
-        h("td.n", int(k.month.requests)), costCell(k.month));
-    }) : emptyRow(9, "No keys.")));
+function keysHead() {
+  return h("thead", h("tr", h("th", "key"), h("th", "models"), h("th.n", "live / cap"), h("th", "created"), h("th", "last used"),
+    h("th.n", "req today"), h("th.n", "today"), h("th.n", "req month"), h("th.n", "month")));
+}
+
+function keysRows(list) {
+  return list.map(k => {
+    const allow = allowText(k.allow);
+    return h("tr", { class: k.revoked_at ? "gone" : null },
+      keyCell(k), h("td.m.dim.allow-col", { title: allow }, allow),
+      h("td.n", `${int(k.in_flight)} / ${int(k.inflight_cap)}`), h("td.m.dim", stamp(k.created_at)),
+      h("td.m.dim", ago(k.last_used_at)),
+      h("td.n", int(k.today.requests)), costCell(k.today),
+      h("td.n", int(k.month.requests)), costCell(k.month));
+  });
+}
+
+export function keysTable(list, { revokedOpen = false, onToggleRevoked } = {}) {
+  const active = list.filter(k => !k.revoked_at);
+  const revoked = list.filter(k => k.revoked_at);
+  const main = h("table", keysHead(), h("tbody", active.length ? keysRows(active) : emptyRow(9, revoked.length ? "No active keys." : "No keys.")));
+  if (!revoked.length) return main;
+  return [main, revokedDrawer(revoked.length, h("table", keysHead(), h("tbody", keysRows(revoked))), { open: revokedOpen, onToggle: onToggleRevoked })];
 }
 
 export function keyUsageTable(list, onPick, { showRevoked = false, onToggleRevoked } = {}) {
@@ -201,7 +243,7 @@ export function keyUsageTable(list, onPick, { showRevoked = false, onToggleRevok
       || b.month.cost_micros - a.month.cost_micros || b.month.attempts - a.month.attempts || !!a.revoked_at - !!b.revoked_at || a.name.localeCompare(b.name));
   const hiddenRevoked = used.filter(k => k.revoked_at && !k.today.attempts);
   const shown = showRevoked ? used : used.filter(k => !k.revoked_at || k.today.attempts > 0);
-  const tbl = h("table",
+  const table = h("table",
     h("thead", h("tr", h("th", "key"), h("th.n", "req"), h("th.n", "sess"), h("th.n", { title: "incl. cache" }, "in"), h("th.n", "out"),
       h("th.n", "cache"), h("th.n", "today"), h("th.n", "month"))),
     h("tbody", shown.length ? shown.map(k => {
@@ -213,12 +255,14 @@ export function keyUsageTable(list, onPick, { showRevoked = false, onToggleRevok
         h("td.n.dim", cacheShare(k.today)),
         costCell(k.today), costCell(k.month));
     }) : emptyRow(8, hiddenRevoked.length ? "No usage today." : "No usage this month.")));
-  if (!hiddenRevoked.length) return tbl;
+  if (!hiddenRevoked.length) return { table, meta: null };
   const count = plural(hiddenRevoked.length, "revoked key");
-  return [tbl, h("p.note",
+  const meta = [
     showRevoked ? `showing ${count} with no usage today · ` : `${count} with no usage today · `,
     onToggleRevoked ? [h("button.link", { type: "button", onclick: onToggleRevoked }, showRevoked ? "hide" : "show"), " · "] : null,
-    h("a", { href: "#usage?by=key&since=month" }, "month history"))];
+    h("a", { href: "#usage?by=key&since=month" }, "month history"),
+  ];
+  return { table, meta };
 }
 
 export function usageTable(groups, total, by, onPick) {

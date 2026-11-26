@@ -1,34 +1,58 @@
 import { h, fill, glyph } from "./dom.js";
-import { int } from "./fmt.js";
-import { elOf, formatsOf, listed, shortModelId, upstreamModels } from "./tables.js";
+import { int, plural } from "./fmt.js";
+import { elOf, formatsOf, listed, shortModelId, overviewModels } from "./tables.js";
 
-const KEY = "raidho-models-open";
+const KEY = "raidho-models-tab";
 
-function remembered() {
+function loadTab() {
   try {
-    const list = JSON.parse(localStorage.getItem(KEY));
-    return new Set(Array.isArray(list) ? list : []);
+    return localStorage.getItem(KEY) || null;
   } catch {
-    return new Set();
+    return null;
   }
 }
 
-// Providers is the overview's models section: a row per upstream that opens
-// to its models. Which upstreams are open outlasts redraws and reloads. While
-// the filter has text, it opens the upstreams with a matching model id, shows
-// only those models and hides the other upstreams.
+const matchModel = (m, words) => {
+  const hay = `${m.upstream} ${m.id} ${m.display_name || ""} ${(m.formats || []).join(" ")}`.toLowerCase();
+  return words.every(w => hay.includes(w));
+};
+
+// Providers is the overview's full-width tabbed models section: one tab per
+// upstream plus an "all" tab, rendering into a fixed-height scrollable table
+// so switching tabs or filtering never shifts the page.
 export class Providers {
-  constructor(list, input) {
-    this.list = list;
+  constructor(root, input, meta) {
+    this.tabsEl = root.querySelector(".ptabs");
+    this.panel = root.querySelector(".models-box");
     this.input = input;
-    this.open = remembered();
+    this.meta = meta;
+    this.saved = loadTab();
+    this.filterTab = null;
     this.models = null;
-    input.addEventListener("input", () => this.filter());
+    this.groups = [];
+    input.addEventListener("input", () => {
+      if (!this.words().length) this.filterTab = null;
+      this.update(false);
+    });
     input.addEventListener("keydown", e => {
       if (e.key !== "Escape" || !input.value) return;
       e.preventDefault();
       input.value = "";
-      this.filter();
+      this.filterTab = null;
+      this.update(false);
+    });
+    this.tabsEl.addEventListener("keydown", e => {
+      const tabs = [...this.tabsEl.querySelectorAll('[role="tab"]')];
+      const i = tabs.indexOf(e.target);
+      if (i < 0 || !tabs.length) return;
+      let next = -1;
+      if (e.key === "ArrowRight") next = (i + 1) % tabs.length;
+      else if (e.key === "ArrowLeft") next = (i - 1 + tabs.length) % tabs.length;
+      else if (e.key === "Home") next = 0;
+      else if (e.key === "End") next = tabs.length - 1;
+      if (next < 0) return;
+      e.preventDefault();
+      this.pick(tabs[next].dataset.tab);
     });
   }
 
@@ -36,72 +60,123 @@ export class Providers {
   render(models) {
     if (models === this.models) return;
     this.models = models;
-    const top = this.list.scrollTop;
-    const groups = [...Map.groupBy(models, m => m.upstream)];
-    fill(this.list,
-      h("div.ph", h("span", "provider"), h("span.n", "models"), h("span", "formats"), h("span", "newest")),
-      groups.length ? groups.map(([up, list]) => this.provider(up, list)) : h("p.empty", "No models."),
-      h("p.empty.none", { hidden: true }, "No model matches."));
-    this.filter();
-    this.list.scrollTop = top;
-  }
-
-  provider(up, all) {
     // The server lists each upstream's models newest first, undated ones
-    // last. The ones the upstream keeps out of its own list come after them
-    // and count for neither the number nor the newest.
-    const models = listed(all);
-    const own = models.filter(m => !m.hidden);
-    const newest = own[0]?.created_at ? own[0] : null;
-    const formats = formatsOf(models);
-    const d = h("details", { "data-up": up, open: this.open.has(up) },
-      h("summary", { onclick: () => this.toggle(d, up) },
-        h("span", glyph(elOf(up)), up),
-        h("span.n.count", int(own.length)),
-        h("span.dim", { title: formats }, formats),
-        h("span.m", { class: newest ? null : "dim", title: newest ? `${newest.id}, released ${newest.created_at.slice(0, 10)}` : "no release dates" },
-          newest ? shortModelId(newest) : "—")),
-      h("div.prov-list", upstreamModels(models)));
-    d.models = models;
-    d.own = own.length;
-    return d;
-  }
-
-  // toggle runs before the click opens or closes d. While the filter has
-  // text, opening is its business and nothing is remembered.
-  toggle(d, up) {
-    if (this.words().length) return;
-    if (d.open) this.open.delete(up);
-    else this.open.add(up);
-    try {
-      localStorage.setItem(KEY, JSON.stringify([...this.open]));
-    } catch {}
+    // last. Hidden models come after them and do not count toward the tab
+    // total or newest release.
+    this.groups = [...Map.groupBy(models, m => m.upstream)].map(([up, raw]) => {
+      const list = listed(raw);
+      const own = list.filter(m => !m.hidden);
+      const newest = own[0]?.created_at ? own[0] : null;
+      return { up, models: list, own, formats: formatsOf(list), newest };
+    });
+    this.update(true);
   }
 
   words() {
     return this.input.value.toLowerCase().split(/\s+/).filter(Boolean);
   }
 
-  filter() {
+  pick(id) {
+    this.saved = id;
+    if (this.words().length) this.filterTab = id;
+    try { localStorage.setItem(KEY, id); } catch {}
+    this.update(false);
+  }
+
+  update(keepScroll) {
     const words = this.words();
-    let shown = 0;
-    for (const d of this.list.querySelectorAll("details")) {
-      const rows = d.querySelector("tbody").rows;
-      let hits = 0, own = 0;
-      d.models.forEach((m, i) => {
-        const hit = words.every(w => m.id.toLowerCase().includes(w));
-        rows[i].hidden = !hit;
-        if (hit) {
-          hits++;
-          if (!m.hidden) own++;
-        }
-      });
-      d.hidden = !hits;
-      d.open = words.length ? hits > 0 : this.open.has(d.dataset.up);
-      d.querySelector(".count").textContent = words.length ? `${int(own)} of ${int(d.own)}` : int(d.own);
-      if (hits) shown++;
+    const filtering = words.length > 0;
+    const hasAll = this.groups.length > 1;
+    const hitLists = new Map();
+    let totalOwn = 0;
+    let totalHits = 0;
+    for (const g of this.groups) {
+      totalOwn += g.own.length;
+      const hits = filtering ? g.models.filter(m => matchModel(m, words)) : g.models;
+      hitLists.set(g.up, hits);
+      totalHits += hits.length;
     }
-    const none = this.list.querySelector(".none");
-    if (none) none.hidden = !words.length || shown > 0;
+
+    const valid = id => !!id && (id === "all" ? hasAll : this.groups.some(g => g.up === id));
+    const base = valid(this.saved) ? this.saved : (this.groups[0]?.up || "all");
+    let tab = base;
+    if (filtering) {
+      const cand = valid(this.filterTab) ? this.filterTab : base;
+      // When filtering misses the active provider, surface cross-provider
+      // matches in "all" without overwriting the user's saved tab.
+      tab = !this.filterTab && cand !== "all" && hasAll && !hitLists.get(cand)?.length && totalHits > 0 ? "all" : cand;
+    }
+
+    const focusTab = this.tabsEl.contains(document.activeElement);
+    const tabsLeft = this.tabsEl.scrollLeft;
+    const panelTop = keepScroll ? this.panel.scrollTop : 0;
+
+    const tabNodes = this.groups.map(g => {
+      const n = filtering ? hitLists.get(g.up).length : g.own.length;
+      const active = tab === g.up;
+      const title = [
+        g.up,
+        g.formats || null,
+        plural(g.own.length, "model"),
+        g.newest ? `newest ${shortModelId(g.newest)} (${g.newest.created_at.slice(0, 10)})` : null,
+      ].filter(Boolean).join(" · ");
+      return h("button", {
+        type: "button",
+        role: "tab",
+        "data-tab": g.up,
+        "aria-selected": String(active),
+        tabindex: active ? "0" : "-1",
+        class: filtering && !n ? "dim" : null,
+        title,
+        onclick: () => this.pick(g.up),
+      }, glyph(elOf(g.up)), g.up, h("span.cnt", int(n)));
+    });
+    if (hasAll) {
+      const n = filtering ? totalHits : totalOwn;
+      const active = tab === "all";
+      tabNodes.push(
+        h("span.ptab-sep", { "aria-hidden": "true" }),
+        h("button.all", {
+          type: "button",
+          role: "tab",
+          "data-tab": "all",
+          "aria-selected": String(active),
+          tabindex: active ? "0" : "-1",
+          class: filtering && !n ? "dim" : null,
+          title: `All ${this.groups.length} providers · ${plural(totalOwn, "model")}`,
+          onclick: () => this.pick("all"),
+        }, "all", h("span.cnt", int(n))));
+    }
+    fill(this.tabsEl, tabNodes);
+    this.tabsEl.scrollLeft = tabsLeft;
+    if (focusTab) this.tabsEl.querySelector('[aria-selected="true"]')?.focus();
+
+    if (!this.groups.length) {
+      fill(this.meta, null);
+      fill(this.panel, overviewModels([], { all: false, emptyText: "No models." }));
+      this.panel.scrollTop = 0;
+      return;
+    }
+
+    const isAll = tab === "all";
+    const activeGroup = isAll ? null : this.groups.find(g => g.up === tab);
+    const rows = isAll
+      ? this.groups.flatMap(g => hitLists.get(g.up))
+      : (hitLists.get(tab) || []);
+
+    if (isAll) {
+      fill(this.meta, filtering
+        ? `${plural(this.groups.length, "provider")} · ${int(totalHits)} matching`
+        : plural(this.groups.length, "provider"));
+    } else {
+      const parts = [activeGroup?.formats || null, filtering ? `${int(rows.length)} matching` : null].filter(Boolean);
+      fill(this.meta, parts.join(" · ") || null);
+    }
+
+    fill(this.panel, overviewModels(rows, {
+      all: isAll,
+      emptyText: filtering ? "No model matches." : "No models.",
+    }));
+    this.panel.scrollTop = panelTop;
   }
 }

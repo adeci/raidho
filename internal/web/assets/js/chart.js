@@ -71,7 +71,7 @@ const stack = (m, colors) => [...colors].map(([name, color]) => [name, color, m.
 
 // buckets are oldest first. drawActivity returns { peak, unit }.
 export function drawActivity(svg, strip, axisEl, activity, colors) {
-  const W = 600, H = 150, top = 8;
+  const W = 600, H = 224, top = 8;
   const span = activity.span || "1h";
   const bucketMS = activity.bucket_ms || 60e3;
   const buckets = activity.buckets || [];

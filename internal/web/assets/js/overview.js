@@ -100,12 +100,14 @@ export function renderOverview(o, accounts) {
   fill($("#o-accounts"), accountsTable(accounts));
 }
 
-const providers = new Providers($("#o-models"), $("#o-models-filter"));
+const providers = new Providers($("#o-models"), $("#o-models-filter"), $("#o-models-meta"));
 let showRevokedKeys = false;
 let lastKeys = [];
 
 function renderKeys() {
-  fill($("#o-keys"), keyUsageTable(lastKeys, (k, label) => {
+  const box = $("#o-keys");
+  const top = box.scrollTop;
+  const { table, meta } = keyUsageTable(lastKeys, (k, label) => {
     const since = k.today.attempts > 0 ? "today" : "month";
     location.hash = `#usage?since=${since}&by=model&key=${encodeURIComponent(label)}`;
   }, {
@@ -114,7 +116,10 @@ function renderKeys() {
       showRevokedKeys = !showRevokedKeys;
       renderKeys();
     },
-  }));
+  });
+  fill(box, table);
+  fill($("#o-keys-meta"), meta);
+  box.scrollTop = top;
 }
 
 export function renderSide(models, keys) {

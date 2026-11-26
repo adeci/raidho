@@ -47,12 +47,13 @@ for (const name of ["usage", "accounts", "models", "keys", "requests"]) searches
 const usage = new UsageView(searches.usage, refresh);
 const requests = new RequestsView(searches.requests, refresh);
 
+let keysRevokedOpen = false;
+
 const LOAD = {
   async overview(signal) {
     const [o, accounts] = await Promise.all([get("/api/overview" + query({ span: activitySpan() }), { signal }), fetchList("accounts", 0, signal)]);
     if (signal?.aborted) return;
     setServerNow(o.now);
-    fill($("#host"), o.hostname || location.host);
     renderOverview(o, accounts);
     footer(o.prices, o.catalog);
     const [models, keys] = await Promise.all([fetchList("models", 30e3, signal), fetchList("keys", 10e3, signal)]);
@@ -82,7 +83,12 @@ const LOAD = {
   async keys(signal) {
     const keys = await fetchList("keys", 0, signal);
     if (signal?.aborted) return;
-    fill($("#k-table"), keysTable(keys));
+    fill($("#k-table"), keysTable(keys, {
+      revokedOpen: keysRevokedOpen,
+      onToggleRevoked: open => {
+        if (!searches.keys.input.value.trim()) keysRevokedOpen = open;
+      },
+    }));
   },
 };
 
@@ -134,7 +140,6 @@ function connState() {
   el.title = conn.error || (conn.at ? `updated ${span(Date.now() - conn.at)} ago` : "");
 }
 
-fill($("#host"), location.host);
 onConn(connState);
 initActivitySpan(() => refresh());
 feed = new Feed($("#feed"), $("#feed-em"), setInFlight);

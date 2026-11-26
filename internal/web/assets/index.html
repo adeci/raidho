@@ -12,8 +12,7 @@
 <body>
 <div class="wrap">
   <header>
-    <svg class="mark" viewBox="0 0 100 100" aria-hidden="true"><defs><clipPath id="mark-clip"><rect width="100" height="79.36"/></clipPath></defs><circle cx="50" cy="50" r="43" stroke-width="3.6"/><circle class="knock" cx="50" cy="7" r="5.2" stroke-width="3"/><circle class="knock" cx="87.24" cy="71.5" r="5.2" stroke-width="3"/><circle class="knock" cx="12.76" cy="71.5" r="5.2" stroke-width="3"/><g clip-path="url(#mark-clip)" stroke-width="8"><path d="M38.68 87.36V27.36L62.08 40.36L38.68 53.36"/><path d="M38.68 53.36L69.07 83.25"/></g></svg>
-    <a class="name" href="#overview">raidho</a><span class="host" id="host"></span>
+    <a class="brand" href="#overview"><svg class="mark" viewBox="0 0 100 100" aria-hidden="true"><defs><clipPath id="mark-clip"><rect width="100" height="79.36"/></clipPath></defs><circle cx="50" cy="50" r="43" stroke-width="3.6"/><circle class="knock" cx="50" cy="7" r="5.2" stroke-width="3"/><circle class="knock" cx="87.24" cy="71.5" r="5.2" stroke-width="3"/><circle class="knock" cx="12.76" cy="71.5" r="5.2" stroke-width="3"/><g clip-path="url(#mark-clip)" stroke-width="8"><path d="M38.68 87.36V27.36L62.08 40.36L38.68 53.36"/><path d="M38.68 53.36L69.07 83.25"/></g></svg><span class="name">raidho</span></a>
     <span class="conn" id="conn" role="status">connecting</span>
     <span class="spacer"></span>
     <button class="btn icon" type="button" data-theme-toggle aria-label="Switch theme"><svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="6.25"/><path d="M8 1.75a6.25 6.25 0 0 1 0 12.5z"/></svg></button>
@@ -35,7 +34,7 @@
       <div class="row">
         <section>
           <h2>Activity<span class="seg compact" id="act-span" role="group" aria-label="Activity timeframe"></span><em id="apm-max"></em></h2>
-          <div class="chart"><svg id="apm" viewBox="0 0 600 150" preserveAspectRatio="none" role="img" aria-label="Activity over the selected timeframe"></svg></div>
+          <div class="chart"><svg id="apm" viewBox="0 0 600 224" preserveAspectRatio="none" role="img" aria-label="Activity over the selected timeframe"></svg></div>
           <div class="strip" id="strip" aria-label="Events over the selected timeframe"></div>
           <div class="axis" id="apm-axis" aria-hidden="true"></div>
           <div class="legend" id="apm-legend"></div>
@@ -59,16 +58,18 @@
         </div>
       </section>
 
-      <div class="row even">
-        <section>
-          <h2>Usage by key <small>today</small><em><a href="#usage?by=key&amp;since=today">more</a></em></h2>
-          <div class="scroll" id="o-keys"></div>
-        </section>
-        <section>
-          <h2>Models<input class="filter" id="o-models-filter" type="search" placeholder="filter" aria-label="Filter models by id" autocomplete="off" spellcheck="false"><em><a href="#models">all</a></em></h2>
-          <div class="provs" id="o-models"></div>
-        </section>
-      </div>
+      <section class="wide">
+        <h2>Usage by key <small>today</small><span class="meta" id="o-keys-meta"></span><em><a href="#usage?by=key&amp;since=today">more</a></em></h2>
+        <div class="box keys-box" id="o-keys"></div>
+      </section>
+
+      <section class="wide">
+        <h2>Models <small id="o-models-meta"></small><input class="filter" id="o-models-filter" type="search" placeholder="filter" aria-label="Filter models" autocomplete="off" spellcheck="false"><em><a href="#models">more</a></em></h2>
+        <div class="models-panel" id="o-models">
+          <div class="ptabs" role="tablist" aria-label="Model providers"></div>
+          <div class="box models-box" role="tabpanel"></div>
+        </div>
+      </section>
     </div>
 
     <div data-view="usage" hidden>

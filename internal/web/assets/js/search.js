@@ -18,32 +18,49 @@ export class Search {
 
   apply() {
     const words = this.input.value.toLowerCase().split(/\s+/).filter(Boolean);
-    for (const table of this.view.querySelectorAll("table")) {
-      const body = table.tBodies[0];
-      body.querySelector(".nomatch")?.remove();
-      const rows = [...body.rows].filter(r => !r.querySelector(".empty") && !r.classList.contains("group"));
-      let shown = 0;
-      for (const r of rows) {
-        const text = [...r.cells].map(c => c.textContent).concat(r.dataset.q || "").join(" ").toLowerCase();
-        r.hidden = !words.every(w => text.includes(w));
-        if (!r.hidden) shown++;
+    const sections = Map.groupBy(this.view.querySelectorAll("table"), t => t.closest("section"));
+    for (const [section, tables] of sections) {
+      let totalShown = 0;
+      let totalRows = 0;
+      for (const table of tables) {
+        const body = table.tBodies[0];
+        body.querySelector(".nomatch")?.remove();
+        const rows = [...body.rows].filter(r => !r.querySelector(".empty") && !r.classList.contains("group"));
+        let shown = 0;
+        for (const r of rows) {
+          const text = [...r.cells].map(c => c.textContent).concat(r.dataset.q || "").join(" ").toLowerCase();
+          r.hidden = !words.every(w => text.includes(w));
+          if (!r.hidden) shown++;
+        }
+        // A group header row stays while a row under it matches.
+        let group = null;
+        for (const r of body.rows) {
+          if (r.classList.contains("group")) (group = r).hidden = true;
+          else if (group && !r.hidden) group.hidden = false;
+        }
+        if (table.tFoot) table.tFoot.hidden = words.length > 0;
+        totalShown += shown;
+        totalRows += rows.length;
+        const drawer = table.closest("details.revoked-drawer");
+        if (drawer) {
+          if (words.length) {
+            if (!("savedOpen" in drawer.dataset)) drawer.dataset.savedOpen = drawer.open ? "1" : "";
+            if (shown) drawer.open = true;
+          } else if ("savedOpen" in drawer.dataset) {
+            drawer.open = drawer.dataset.savedOpen === "1";
+            delete drawer.dataset.savedOpen;
+          }
+        }
+        if (words.length && rows.length && !shown) body.append(h("tr.nomatch", h("td.empty", { colspan: table.tHead.rows[0].cells.length }, "No matches.")));
       }
-      // A group header row stays while a row under it matches.
-      let group = null;
-      for (const r of body.rows) {
-        if (r.classList.contains("group")) (group = r).hidden = true;
-        else if (group && !r.hidden) group.hidden = false;
-      }
-      const head = table.closest("section").querySelector("h2");
+      const head = section.querySelector("h2");
       let count = head.querySelector(".count");
-      if (table.tFoot) table.tFoot.hidden = words.length > 0;
-      if (!words.length || !rows.length) {
+      if (!words.length || !totalRows) {
         count?.remove();
         continue;
       }
       if (!count) head.append(count = h("em.count"));
-      count.textContent = `${shown} of ${rows.length}`;
-      if (!shown) body.append(h("tr.nomatch", h("td.empty", { colspan: table.tHead.rows[0].cells.length }, "No matches.")));
+      count.textContent = `${totalShown} of ${totalRows}`;
     }
   }
 }
