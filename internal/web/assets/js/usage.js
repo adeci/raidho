@@ -5,7 +5,7 @@ import { usageTable, requestsTable } from "./tables.js";
 import { Combo } from "./pop.js";
 import { rangePicker } from "./range.js";
 import { Heatmap, dayRange, selectedDayFromRange } from "./heatmap.js";
-import { morphNumber } from "./morph.js";
+import { morphNumber, morphReset } from "./morph.js";
 
 const GROUPS = ["key", "model", "account", "day"];
 const PAGE = 50;
@@ -163,6 +163,7 @@ function patchUsageRow(rec, g, onPick, dur) {
   morphNumber(rec.costSpan, costText, g.attempts ? g.cost_micros : NaN, { duration: dur });
   rec.unpDiv.hidden = !g.unpriced;
   if (g.unpriced) morphNumber(rec.unpNum, int(g.unpriced), g.unpriced, { duration: dur });
+  else morphReset(rec.unpNum);
 }
 
 function makeUsageRow(g, foot, onPick, dur) {

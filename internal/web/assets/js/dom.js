@@ -4,6 +4,10 @@ const SVG = "http://www.w3.org/2000/svg";
 
 export const $ = (sel, root = document) => root.querySelector(sel);
 
+if (typeof document !== "undefined") {
+  document.addEventListener("touchstart", () => {}, { passive: true });
+}
+
 function build(el, attrs, kids) {
   if (attrs && (typeof attrs !== "object" || attrs instanceof Node || Array.isArray(attrs))) {
     kids.unshift(attrs);
@@ -122,6 +126,11 @@ export async function copy(text, button) {
   setTimeout(() => { button.textContent = label; }, 2000);
 }
 
+let lastActiveTab = null;
+const reducedMQ = typeof window !== "undefined" && typeof window.matchMedia === "function"
+  ? window.matchMedia("(prefers-reduced-motion: reduce)")
+  : null;
+
 export function showView(name) {
   let activeTab = null;
   for (const a of document.querySelectorAll("nav.tabs a")) {
@@ -133,5 +142,15 @@ export function showView(name) {
     }
   }
   for (const el of document.querySelectorAll("[data-view]")) el.hidden = el.dataset.view !== name;
-  activeTab?.scrollIntoView?.({ inline: "nearest", block: "nearest" });
+  if (activeTab && activeTab !== lastActiveTab) {
+    const prev = lastActiveTab;
+    lastActiveTab = activeTab;
+    const nav = activeTab.closest("nav.tabs");
+    if (nav && nav.scrollWidth > nav.clientWidth) {
+      const tabLeft = activeTab.offsetParent === nav ? activeTab.offsetLeft : activeTab.offsetLeft - nav.offsetLeft;
+      const left = Math.max(0, tabLeft - (nav.clientWidth - activeTab.offsetWidth) / 2);
+      const reduced = !prev || !!reducedMQ?.matches;
+      nav.scrollTo?.({ left, behavior: reduced ? "auto" : "smooth" });
+    }
+  }
 }

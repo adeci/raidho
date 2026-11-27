@@ -2,7 +2,7 @@ import { $, h, fill } from "./dom.js";
 import { get, query } from "./api.js";
 import { int, plural, tok, usd, money, now } from "./fmt.js";
 import { showTooltip, hideTooltip } from "./spline.js";
-import { morphNumber } from "./morph.js";
+import { morphNumber, morphReset } from "./morph.js";
 
 const METRIC_KEY = "raidho-heatmap-metric";
 const METRICS = [["cost", "$"], ["tokens", "tok"]];
@@ -158,6 +158,7 @@ export class Heatmap {
           this.metric = val;
           saveMetric(val);
           for (const b of this.metricEl.children) b.setAttribute("aria-pressed", String(b.dataset.val === val));
+          if (this.summaryRefs) morphReset(this.summaryRefs.valEl);
           this.paint();
         },
       }, text)));
@@ -382,6 +383,8 @@ export class Heatmap {
         }
         morphNumber(r.valEl, valTxt, valNum);
         if (r.valUnit.nodeValue !== unitTxt) r.valUnit.nodeValue = unitTxt;
+      } else {
+        morphReset(r.valEl);
       }
       r.staleEl.hidden = !this.error;
     }

@@ -2,7 +2,7 @@ import { $, h, fill, copy } from "./dom.js";
 import { get, post } from "./api.js";
 import { int, plural, stamp, ago } from "./fmt.js";
 import { allowText, costCell, keyCell, revokedDrawer, emptyRow } from "./tables.js";
-import { morphNumber } from "./morph.js";
+import { morphNumber, morphReset } from "./morph.js";
 
 const path = name => `/api/admin/keys/${encodeURIComponent(name)}`;
 // No rules, or "all", allow every model.
@@ -43,7 +43,7 @@ function renderCaptureStats(stats) {
     const countB = h("b");
     const bytesEl = h("span");
     const ratioEl = h("span");
-    const dedupWrap = h("span", { hidden: true }, " (", ratioEl, " dedup)");
+    const dedupWrap = h("span", { hidden: true }, " ", h("span.nowrap", "(", ratioEl, " dedup)"));
     const sizeWrap = h("span", { hidden: true }, " · ", bytesEl, " stored", dedupWrap);
     const dropNum = h("span");
     const dropWrap = h("span", { hidden: true }, " · ", h("span.warn", dropNum, " dropped"));
@@ -60,10 +60,16 @@ function renderCaptureStats(stats) {
     capCache.dedupWrap.hidden = !(ratio >= 1.05);
     if (ratio >= 1.05) {
       morphNumber(capCache.ratioEl, `${ratio >= 100 ? Math.round(ratio) : ratio.toFixed(1)}×`, ratio);
+    } else {
+      morphReset(capCache.ratioEl);
     }
+  } else {
+    morphReset(capCache.bytesEl);
+    morphReset(capCache.ratioEl);
   }
   capCache.dropWrap.hidden = !(dropped > 0);
   if (dropped > 0) morphNumber(capCache.dropNum, int(dropped), dropped);
+  else morphReset(capCache.dropNum);
 
   const tip = [];
   if (Number.isFinite(stats.blobs)) tip.push(`${int(stats.blobs)} blobs`);
@@ -85,7 +91,7 @@ function makeScrubSummary() {
   const blkNum = h("span");
   const blkWrap = h("span", { hidden: true }, " · ", h("span.bad", blkNum, " blocked"));
   const rulesNum = h("span");
-  const rulesWrap = h("span", { hidden: true }, " (", rulesNum, " rules)");
+  const rulesWrap = h("span", { hidden: true }, " ", h("span.nowrap", "(", rulesNum, " rules)"));
   const activeWrap = h("span", "Scrubbed: ", reqB, reqUnit, " · ", hitB, hitUnit, blkWrap, rulesWrap);
   const idleB = h("b");
   const idleWrap = h("span", { hidden: true }, "Scrub: ", idleB, " rules");
@@ -97,6 +103,7 @@ function patchScrubSummary(s, reqs, hits, blocked, rulesEnabled, rulesTotal) {
   s.activeWrap.hidden = !active;
   s.idleWrap.hidden = active;
   if (active) {
+    morphReset(s.idleB);
     morphNumber(s.reqB, int(reqs), reqs);
     const rTxt = reqs === 1 ? " req" : " reqs";
     if (s.reqUnit.nodeValue !== rTxt) s.reqUnit.nodeValue = rTxt;
@@ -105,9 +112,15 @@ function patchScrubSummary(s, reqs, hits, blocked, rulesEnabled, rulesTotal) {
     if (s.hitUnit.nodeValue !== hTxt) s.hitUnit.nodeValue = hTxt;
     s.blkWrap.hidden = !(blocked > 0);
     if (blocked > 0) morphNumber(s.blkNum, int(blocked), blocked);
+    else morphReset(s.blkNum);
     s.rulesWrap.hidden = !(rulesTotal > 0);
     if (rulesTotal > 0) morphNumber(s.rulesNum, `${int(rulesEnabled)}/${int(rulesTotal)}`, rulesEnabled);
+    else morphReset(s.rulesNum);
   } else {
+    morphReset(s.reqB);
+    morphReset(s.hitB);
+    morphReset(s.blkNum);
+    morphReset(s.rulesNum);
     morphNumber(s.idleB, rulesTotal > 0 ? `${int(rulesEnabled)}/${int(rulesTotal)}` : "0", rulesEnabled);
   }
 }

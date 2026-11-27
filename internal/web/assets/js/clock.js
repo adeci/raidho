@@ -733,7 +733,10 @@ export function drawClock(el, { quarters, colors, accounts, active }) {
     prev.activeMap = active instanceof Map ? active : new Map();
 
     if (tSig !== prev.trafficSig) {
-      prev.touchedBar = null;
+      if (prev.touchedBar) {
+        hideTooltip(el);
+        prev.touchedBar = null;
+      }
       const t = traffic(quarters, colors, prev);
       prev.trafficG.replaceChildren(...t.kids);
       prev.trafficMax = t.max;
@@ -814,7 +817,7 @@ export function drawClock(el, { quarters, colors, accounts, active }) {
   st.trafficG = s("g", { class: "clk-traffic" }, t.kids);
 
   const clipId = `clk-hub-clip-${++clipSeq}`;
-  const defs = s("defs", null, s("clipPath", { id: clipId }, s("rect", { x: C - 22, y: C - 16, width: 44, height: 19 })));
+  const defs = s("defs", null, s("clipPath", { id: clipId }, s("rect", { x: C - 30, y: C - 16, width: 60, height: 19 })));
   const hubCur = s("text", { class: "clk-hub-cur", x: C, y: C - 1.5, "text-anchor": "middle" }, st.hubText);
   const hubNumG = s("g", { class: "clk-hub-num", "clip-path": `url(#${clipId})` }, hubCur);
   const hubGroup = s("g", { class: "clk-hub" },

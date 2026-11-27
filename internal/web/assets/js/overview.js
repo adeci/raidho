@@ -5,7 +5,7 @@ import { palette, drawActivity, legend } from "./chart.js";
 import { drawClock, setPoolLive } from "./clock.js";
 import { Providers } from "./providers.js";
 import { UsagePanel } from "./usage-panel.js";
-import { morphNumber } from "./morph.js";
+import { morphNumber, morphReset } from "./morph.js";
 
 const SPAN_KEY = "raidho-activity-span";
 const SPANS = ["1h", "6h", "24h", "7d", "30d"];
@@ -78,6 +78,7 @@ export function initActivityMetric() {
       curMetric = v;
       try { localStorage.setItem(METRIC_KEY, v); } catch {}
       for (const b of el.children) b.setAttribute("aria-pressed", String(b.textContent === v));
+      if (apmMaxRefs) morphReset(apmMaxRefs.numEl);
       redrawActivity();
     },
   }, v)));
@@ -87,6 +88,7 @@ let feedLive = false;
 let lastPeak = null;
 let lastActive = new Map();
 let currentInFlight = null;
+let lastOverviewInFlight = null;
 let settledInFlight = null;
 let pendingInFlight = null;
 let inflightTimer = 0;
@@ -132,6 +134,8 @@ function patchRequestsCaption(t, monthScrubbed) {
     morphNumber(ref.scrubNum, int(n), n);
     const tip = monthScrubbed > 0 ? `${int(monthScrubbed)} scrubbed this month` : "";
     if (ref.scrubEl.title !== tip) ref.scrubEl.title = tip;
+  } else {
+    morphReset(ref.scrubNum);
   }
 }
 
@@ -164,6 +168,7 @@ function patchCostCaption(o) {
   const u = o.today.unpriced || 0;
   ref.unpEl.hidden = !(u > 0);
   if (u > 0) morphNumber(ref.unpNum, int(u), u);
+  else morphReset(ref.unpNum);
 }
 
 function applyInFlight(n) {
@@ -185,15 +190,25 @@ function applyInFlight(n) {
 }
 
 export function setFeedLive(live) {
-  feedLive = !!live;
+  const next = !!live;
+  if (feedLive === next) return;
+  feedLive = next;
+  if (!feedLive) {
+    currentInFlight = null;
+    if (lastOverviewInFlight !== null) {
+      clearTimeout(inflightTimer);
+      applyInFlight(lastOverviewInFlight);
+    }
+  }
 }
 
 export function setInFlight(n, active) {
-  currentInFlight = n;
   if (active instanceof Map) {
     lastActive = active;
     setPoolLive($("#clock"), lastActive);
   }
+  if (n == null) return;
+  currentInFlight = n;
   if (settledInFlight === null) {
     clearTimeout(inflightTimer);
     applyInFlight(n);
@@ -226,9 +241,10 @@ function upstreams(accounts, o, buckets) {
 
 function headline(o) {
   const t = o.today;
+  lastOverviewInFlight = o.in_flight || 0;
   if (!feedLive) {
     clearTimeout(inflightTimer);
-    applyInFlight(o.in_flight || 0);
+    applyInFlight(lastOverviewInFlight);
   }
   patchInFlightCaption(lastPeak);
   morphNumber($("#f-requests"), int(t.requests), t.requests, { duration: 320 });

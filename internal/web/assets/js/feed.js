@@ -28,11 +28,11 @@ function state(a) {
   const badge = a.scrub_hits > 0 ? scrubBadge(a.scrub_hits, a.scrub_action === "block" || a.error_code === "secret_blocked") : null;
   if (a.in_flight) {
     const out = a.ttft_ms != null;
-    return h("span.f-state.run", { class: out ? "out" : null }, out ? "streaming" : "waiting", badge);
+    return h("span.f-state.run", { class: out ? "out" : null }, h("span.f-state-txt", out ? "streaming" : "waiting"), badge);
   }
   const failed = a.status >= 400;
   const text = [failed ? a.status : null, a.error_code || (a.outcome || "ended").replaceAll("_", " ")].filter(Boolean).join(" ");
-  return h("span.f-state", { class: failed ? "bad" : OUTCOME_CLASS[a.outcome] || "bad" }, text, badge);
+  return h("span.f-state", { class: failed ? "bad" : OUTCOME_CLASS[a.outcome] || "bad" }, h("span.f-state-txt", text), badge);
 }
 
 const detailLines = a => [
@@ -89,13 +89,19 @@ export class Feed {
     this.lastSeen = 0;
     this.lastEventSeq = 0;
     this.connectedAt = 0;
-    this.missedMismatch = 0;
+    this.missedInFlight = 0;
+    this.ghostInFlight = 0;
     this.lastAttempts = null;
     this.lastCheckedEventSeq = 0;
     this.lastCount = null;
     this.lastActiveSig = null;
     this.openId = null;
     this.closed = false;
+    this.expandMQ = typeof window !== "undefined" && typeof window.matchMedia === "function"
+      ? window.matchMedia("(max-width: 640px)")
+      : null;
+    this._onExpandChange = () => this.syncExpandable();
+    this.expandMQ?.addEventListener?.("change", this._onExpandChange);
     this._onPageHide = () => this.close();
     this._onPageShow = e => {
       if (!e?.persisted) return;
@@ -158,6 +164,9 @@ export class Feed {
   }
 
   stop() {
+    window.removeEventListener("pagehide", this._onPageHide);
+    window.removeEventListener("pageshow", this._onPageShow);
+    this.expandMQ?.removeEventListener?.("change", this._onExpandChange);
     this.close();
   }
 
@@ -200,7 +209,8 @@ export class Feed {
       this.retry = RETRY_BASE_MS;
       this.state = "ok";
       this.lastSeen = Date.now();
-      this.missedMismatch = 0;
+      this.missedInFlight = 0;
+      this.ghostInFlight = 0;
       this.lastAttempts = null;
       this.lastCheckedEventSeq = this.lastEventSeq;
       setServerNow(snap.now);
@@ -249,7 +259,8 @@ export class Feed {
     }
     if (immediate) {
       this.retry = RETRY_BASE_MS;
-      this.missedMismatch = 0;
+      this.missedInFlight = 0;
+      this.ghostInFlight = 0;
       this.connect();
       return;
     }
@@ -259,10 +270,10 @@ export class Feed {
       this.staleTimer = setTimeout(() => {
         this.staleTimer = 0;
         if (this.closed || this.state === "ok") return;
-        this.setLive(false);
-        this.lastCount = 0;
+        this.lastCount = null;
         this.lastActiveSig = "";
-        this.onInFlight?.(0, new Map());
+        this.setLive(false);
+        this.onInFlight?.(null, new Map());
       }, STALE_GRACE_MS);
     }
     const delay = this.retry;
@@ -297,30 +308,53 @@ export class Feed {
     if (this.state !== "ok") {
       if (attempts != null) this.lastAttempts = attempts;
       this.lastCheckedEventSeq = this.lastEventSeq;
-      this.missedMismatch = 0;
+      this.missedInFlight = 0;
+      this.ghostInFlight = 0;
       return;
     }
     const stale = Date.now() - this.lastSeen > RECONCILE_STALE_MS;
-    const inFlightMismatch = inFlight > 0 && this.inFlight() === 0;
+    const liveCount = this.inFlight();
+    const missing = inFlight > 0 && liveCount === 0;
+    const ghost = inFlight === 0 && liveCount > 0;
     const attemptsDrift =
       attempts != null &&
       this.lastAttempts != null &&
       attempts > this.lastAttempts &&
       this.lastEventSeq === this.lastCheckedEventSeq;
-    if (inFlightMismatch || attemptsDrift) {
-      this.missedMismatch++;
-      if (attemptsDrift || stale || this.missedMismatch >= 2) {
-        if (attempts != null) this.lastAttempts = attempts;
-        this.lastCheckedEventSeq = this.lastEventSeq;
-        this.missedMismatch = 0;
-        this.reconnect(true);
-        return;
-      }
-    } else {
-      this.missedMismatch = 0;
+    this.missedInFlight = missing ? this.missedInFlight + 1 : 0;
+    this.ghostInFlight = ghost ? this.ghostInFlight + 1 : 0;
+    if (attemptsDrift || ((missing || ghost) && stale) || this.missedInFlight >= 2 || this.ghostInFlight >= 2) {
+      if (attempts != null) this.lastAttempts = attempts;
+      this.lastCheckedEventSeq = this.lastEventSeq;
+      this.missedInFlight = 0;
+      this.ghostInFlight = 0;
+      this.reconnect(true);
+      return;
     }
     if (attempts != null) this.lastAttempts = attempts;
     this.lastCheckedEventSeq = this.lastEventSeq;
+  }
+
+  isExpandable() {
+    return !!this.expandMQ?.matches;
+  }
+
+  syncRowExpandable(row) {
+    if (this.isExpandable()) {
+      const isOpen = this.openId === row.entry?.id;
+      row.classList.toggle("is-open", isOpen);
+      row.setAttribute("aria-expanded", String(isOpen));
+      row.setAttribute("tabindex", "0");
+    } else {
+      row.classList.remove("is-open");
+      row.removeAttribute("aria-expanded");
+      row.removeAttribute("tabindex");
+    }
+  }
+
+  syncExpandable() {
+    if (!this.isExpandable()) this.openId = null;
+    for (const row of this.rows.values()) this.syncRowExpandable(row);
   }
 
   // put adds or updates a's row. A new row and a row that just finished go
@@ -337,15 +371,20 @@ export class Feed {
           role: "row",
           class: live ? "new" : null,
           onclick: () => this.toggleRow(row),
+          onkeydown: e => {
+            if (!this.isExpandable()) return;
+            if (e.key === "Enter" || e.key === " ") {
+              e.preventDefault();
+              this.toggleRow(row);
+            }
+          },
         });
         this.rows.set(a.id, row);
       }
       row.entry = a;
       row.title = detail(a);
       row.classList.toggle("on", a.in_flight);
-      const isOpen = this.openId === a.id;
-      row.classList.toggle("is-open", isOpen);
-      row.setAttribute("aria-expanded", String(isOpen));
+      this.syncRowExpandable(row);
       fill(row, cells(a));
       if (moves) this.body.insertBefore(row, [...this.body.children].find(r => r !== row && !r.classList.contains("on")) || null);
       this.trim();
@@ -353,7 +392,7 @@ export class Feed {
   }
 
   toggleRow(row) {
-    if (!window.matchMedia("(max-width: 640px), (pointer: coarse)").matches) return;
+    if (!this.isExpandable()) return;
     if (window.getSelection?.().toString()) return;
     const id = row.entry?.id;
     if (id == null) return;

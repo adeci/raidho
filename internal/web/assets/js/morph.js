@@ -5,7 +5,7 @@ const reducedMQ = typeof window !== "undefined" && typeof window.matchMedia === 
   : null;
 
 function parseNum(str) {
-  const m = /([+-−]?\d[\d,]*(?:\.\d+)?)\s*([kKmMbBtT])?/.exec(str);
+  const m = /([+\-−]?\d[\d,]*(?:\.\d+)?)\s*(?:([kKmMbBtT])(?![a-zA-Z]))?/.exec(str);
   if (!m) return NaN;
   let v = Number(m[1].replaceAll(",", "").replace("−", "-"));
   const u = m[2]?.toLowerCase();
@@ -79,7 +79,6 @@ function mountStatic(el, st, str, tokens, nextNum, dur) {
   settle(st);
   const vis = document.createElement("span");
   vis.className = "morph morph-vis";
-  vis.setAttribute("aria-hidden", "true");
   if (dur != null) vis.style.setProperty("--morph-ms", `${dur}ms`);
   const slots = new Map();
   for (const tok of tokens) {
@@ -88,8 +87,6 @@ function mountStatic(el, st, str, tokens, nextNum, dur) {
     vis.append(rec.slot);
   }
   el.replaceChildren(vis);
-  el.setAttribute("aria-label", str);
-  st.ownedAria = true;
   st.vis = vis;
   st.slots = slots;
   st.tokens = tokens;
@@ -101,11 +98,7 @@ function mountStatic(el, st, str, tokens, nextNum, dur) {
 
 function mountPlain(el, st, str, nextNum, reduced) {
   settle(st);
-  if (st.ownedAria) {
-    el.removeAttribute("aria-label");
-    st.ownedAria = false;
-  }
-  if (st.vis || el.textContent !== str) el.textContent = str;
+  if (st.vis || el.firstElementChild || el.textContent !== str) el.textContent = str;
   st.vis = null;
   st.slots = null;
   st.tokens = null;
@@ -129,7 +122,6 @@ export function morphReset(el) {
   const st = states.get(el);
   if (!st) return;
   settle(st);
-  if (st.ownedAria) el.removeAttribute("aria-label");
   states.delete(el);
 }
 
@@ -145,7 +137,7 @@ export function morphNumber(el, text, num, opts) {
   if (st && attached && st.text === str && st.reduced === reduced) return;
 
   if (!st) {
-    st = { text: null, num: NaN, vis: null, slots: null, tokens: null, timer: 0, dur: null, reduced: false, ownedAria: false };
+    st = { text: null, num: NaN, vis: null, slots: null, tokens: null, timer: 0, dur: null, reduced: false };
     states.set(el, st);
   } else if (!attached) {
     settle(st);
@@ -229,6 +221,7 @@ export function morphNumber(el, text, num, opts) {
 
   for (const ex of exiting) {
     ex.rec.slot.classList.add("morph-exit");
+    ex.rec.slot.setAttribute("aria-hidden", "true");
     ex.rec.slot.style.width = `${ex.oldW}px`;
     ex.rec.cur.style.transform = "translate3d(0, 0, 0)";
     ex.rec.cur.style.opacity = "1";
@@ -279,8 +272,6 @@ export function morphNumber(el, text, num, opts) {
     }
   }
 
-  el.setAttribute("aria-label", str);
-  st.ownedAria = true;
   st.tokens = tokens;
   st.text = str;
   st.num = nextNum;
