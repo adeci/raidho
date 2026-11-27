@@ -123,9 +123,15 @@ export async function copy(text, button) {
 }
 
 export function showView(name) {
+  let activeTab = null;
   for (const a of document.querySelectorAll("nav.tabs a")) {
-    if (a.getAttribute("href") === "#" + name) a.setAttribute("aria-current", "page");
-    else a.removeAttribute("aria-current");
+    if (a.getAttribute("href") === "#" + name) {
+      a.setAttribute("aria-current", "page");
+      activeTab = a;
+    } else {
+      a.removeAttribute("aria-current");
+    }
   }
   for (const el of document.querySelectorAll("[data-view]")) el.hidden = el.dataset.view !== name;
+  activeTab?.scrollIntoView?.({ inline: "nearest", block: "nearest" });
 }

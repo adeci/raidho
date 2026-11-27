@@ -2,8 +2,9 @@ import { h, fill, glyph } from "./dom.js";
 
 let shown = null;
 let uid = 0;
+const isCoarse = () => typeof matchMedia === "function" && matchMedia("(pointer: coarse)").matches;
 
-document.addEventListener("mousedown", e => {
+document.addEventListener("pointerdown", e => {
   if (shown && !shown.el.contains(e.target)) shown.close();
 });
 
@@ -123,7 +124,7 @@ export class Combo {
     this.pop = new Popover(button, h("div.combo", this.input, this.list.el), () => {
       this.input.value = "";
       this.filter();
-      this.input.focus();
+      if (!isCoarse()) this.input.focus();
     });
     this.el = this.pop.el;
   }

@@ -29,7 +29,7 @@ export const stateSpan = a => h("span", { class: STATE_CLASS[a.state] || "off" }
 
 export function stateCell(a) {
   const cooled = (a.model_cooldowns || []).filter(c => ms(c.until) > now());
-  return h("td", stateSpan(a),
+  return h("td.ac-state", stateSpan(a),
     cooled.length ? h("div.sub", { title: cooled.map(c => `${c.model} until ${stamp(c.until)}`).join("\n") },
       cooled.length === 1 ? [`${cooled[0].model} `, countdown(cooled[0].until)] : `${cooled.length} models cooling`) : null);
 }
@@ -144,7 +144,7 @@ function meter(raw, slotCls = null) {
 
 export function quotaCell(a) {
   const q = a.quota;
-  if (!q?.windows?.length) return h("td.dim", "—");
+  if (!q?.windows?.length) return h("td.dim.ac-quota.ac-quota-empty", "—");
   const t0 = now();
   const ws = q.windows.map(windowNow);
   const { shortWin, longWin, extraWins } = splitWindows(ws, t0);
@@ -155,41 +155,41 @@ export function quotaCell(a) {
     longWin ? meter(longWin, "q-slot") : h("div.q.q-slot.q-empty", { "aria-hidden": "true" }, h("span.dim", "—")),
     ...extraWins.map(w => meter(w, "q-extra")),
   ];
-  return h("td", { title: notes || null },
+  return h("td.ac-quota", { title: notes || null },
     h("div.qs", { class: obsAt && t0 - ms(obsAt) > STALE_MS ? "stale" : null }, slots));
 }
 
 export function checkedCell(a) {
   const q = a.quota;
   const obsAt = q?.observed_at || q?.polled_at || "";
-  if (a.kind === "static" || !obsAt) return h("td.n.dim", "—");
+  if (a.kind === "static" || !obsAt) return h("td.n.dim.ac-checked.ac-checked-empty", "—");
   const stale = now() - ms(obsAt) > STALE_MS;
   const lines = [];
   if (q.observed_at) lines.push(`observed ${stampSec(q.observed_at)}`);
   if (q.polled_at) lines.push(`polled ${stampSec(q.polled_at)}`);
-  return h("td.n", { class: stale ? "warn" : "dim", title: lines.join("\n") || null }, `updated ${ago(obsAt)}`);
+  return h("td.n.ac-checked", { class: stale ? "warn" : "dim", title: lines.join("\n") || null }, `updated ${ago(obsAt)}`);
 }
 
-export const keyCell = k => h("td.m", k.name, k.revoked_at ? h("div.sub", "revoked " + stamp(k.revoked_at)) : null);
+export const keyCell = k => h("td.m.k-name", k.name, k.revoked_at ? h("div.sub", "revoked " + stamp(k.revoked_at)) : null);
 
 export const emptyRow = (cols, text) => h("tr", h("td.empty", { colspan: cols }, text));
 
 // costCell takes ledger totals; a row without attempts gets a dash, not $0.
-export function costCell(t) {
-  if (!t.attempts) return h("td.n.dim", "—");
+export function costCell(t, cls = null) {
+  if (!t.attempts) return h("td.n.dim", { class: cls }, "—");
   const text = money(t.cost_micros, t.unpriced);
-  return h("td.n", h("span", { class: text === "—" ? "dim" : "cost" }, text),
+  return h("td.n", { class: cls }, h("span", { class: text === "—" ? "dim" : "cost" }, text),
     t.unpriced ? h("div.unpriced", { title: "no price; not in the total" }, `${int(t.unpriced)} unpriced`) : null);
 }
 
 function accountName(a) {
   const el = element(a.kind, a.auth);
   const sub = a.kind === "static" ? (el === "local" ? "local server" : "API key") : a.plan || "";
-  return h("td", glyph(el), a.alias, sub ? h("div.sub", sub) : null);
+  return h("td.ac-name", glyph(el), a.alias, sub ? h("div.sub", sub) : null);
 }
 
 export function accountsTable(list) {
-  return h("table",
+  return h("table.accts",
     h("thead", h("tr",
       h("th", "account"), h("th", "state"), h("th.n", "live"),
       h("th.n", { title: "sessions bound here (24 h)" }, "sess"),
@@ -197,9 +197,9 @@ export function accountsTable(list) {
       h("th.n", { title: "when quota was last observed or polled" }, "checked"),
       h("th.n", "month attempts"), h("th.n", { title: "incl. cache" }, "month in / out"), h("th.n", "month cost"))),
     h("tbody", list.length ? list.map(a => h("tr",
-      accountName(a), stateCell(a), h("td.n", int(a.in_flight)), h("td.n", int(a.sessions)), quotaCell(a), checkedCell(a),
-      h("td.n", int(a.month.attempts)), h("td.n", `${tok(prompt(a.month))} / ${tok(a.month.output)}`),
-      costCell(a.month))) : emptyRow(9, "No accounts.")));
+      accountName(a), stateCell(a), h("td.n.ac-live", int(a.in_flight)), h("td.n.ac-sess", int(a.sessions)), quotaCell(a), checkedCell(a),
+      h("td.n.ac-mreq", int(a.month.attempts)), h("td.n.ac-mio", `${tok(prompt(a.month))} / ${tok(a.month.output)}`),
+      costCell(a.month, "ac-cost"))) : emptyRow(9, "No accounts.")));
 }
 
 // A price is null when no source has one; four zero rates are free.
@@ -274,18 +274,17 @@ export const formatsOf = models => [...new Set(models.flatMap(m => m.formats || 
 function modelRow(m) {
   const name = named(m);
   const rel = releaseDate(m);
-  const cost = costCell(m.today);
-  cost.classList.add("m-cost");
+  const cacheTxt = rates(m, "cache_read", "cache_write");
   return h("tr", { "data-q": `${m.upstream} ${(m.formats || []).join(" ")}`, class: m.hidden ? "hid" : null },
     h("td.m.m-id", { title: m.id }, modelId(m, false)),
     h("td.dim.opt.m-name", { title: name || null }, name),
-    h("td.m.m-rel", { class: rel ? null : "dim" }, rel || "—"),
-    h("td.n.m-ctx", m.context_window ? tok(m.context_window) : "—"),
-    h("td.n.m-out", m.max_output_tokens ? tok(m.max_output_tokens) : "—"),
+    h("td.m.m-rel", { class: rel ? null : "dim m-none" }, rel || "—"),
+    h("td.n.m-ctx", { class: m.context_window ? null : "m-none" }, m.context_window ? tok(m.context_window) : "—"),
+    h("td.n.m-out", { class: m.max_output_tokens ? null : "m-none" }, m.max_output_tokens ? tok(m.max_output_tokens) : "—"),
     priceCell(m, "m-price"),
-    h("td.n.dim.m-cache", rates(m, "cache_read", "cache_write")),
+    h("td.n.dim.m-cache", { class: cacheTxt === "—" ? "m-none" : null }, cacheTxt),
     h("td.n.m-req", int(m.today.requests)),
-    cost);
+    costCell(m.today, "m-cost"));
 }
 
 // modelsTable groups the models under their upstream and its formats, newest
@@ -346,29 +345,29 @@ function keysRows(list) {
   return list.map(k => {
     const allow = allowText(k.allow);
     return h("tr", { class: k.revoked_at ? "gone" : null },
-      keyCell(k), h("td.m.dim.allow-col", { title: allow }, allow),
-      h("td.n", `${int(k.in_flight)} / ${int(k.inflight_cap)}`), h("td.m.dim", stamp(k.created_at)),
-      h("td.m.dim", ago(k.last_used_at)),
-      h("td.n", int(k.today.requests)), costCell(k.today),
-      h("td.n", int(k.month.requests)), costCell(k.month));
+      keyCell(k), h("td.m.dim.allow-col.k-allow", { title: allow }, allow),
+      h("td.n.k-cap", `${int(k.in_flight)} / ${int(k.inflight_cap)}`), h("td.m.dim.k-created", stamp(k.created_at)),
+      h("td.m.dim.k-used", ago(k.last_used_at)),
+      h("td.n.k-treq", int(k.today.requests)), costCell(k.today, "k-tcost"),
+      h("td.n.k-mreq", int(k.month.requests)), costCell(k.month, "k-mcost"));
   });
 }
 
 export function keysTable(list, { revokedOpen = false, onToggleRevoked } = {}) {
   const active = list.filter(k => !k.revoked_at);
   const revoked = list.filter(k => k.revoked_at);
-  const main = h("table", keysHead(), h("tbody", active.length ? keysRows(active) : emptyRow(9, revoked.length ? "No active keys." : "No keys.")));
+  const main = h("table.keys-tbl", keysHead(), h("tbody", active.length ? keysRows(active) : emptyRow(9, revoked.length ? "No active keys." : "No keys.")));
   if (!revoked.length) return main;
-  return [main, revokedDrawer(revoked.length, h("table", keysHead(), h("tbody", keysRows(revoked))), { open: revokedOpen, onToggle: onToggleRevoked })];
+  return [main, revokedDrawer(revoked.length, h("table.keys-tbl", keysHead(), h("tbody", keysRows(revoked))), { open: revokedOpen, onToggle: onToggleRevoked })];
 }
 
 export function usageTable(groups, total, by, onPick) {
   const pickable = g => onPick && !g.label.startsWith("(");
   const row = (g, foot) => h("tr", { class: !foot && pickable(g) ? "click" : null, onclick: !foot && pickable(g) ? () => onPick(g) : null },
-    h("td.m", foot ? "total" : g.label), h("td.n", int(g.requests)), h("td.n", int(g.attempts)), h("td.n", int(g.sessions)),
-    h("td.n", tok(g.input)), h("td.n.dim", `${tok(g.cache_read)} / ${tok(g.cache_write + g.cache_write_long)}`), h("td.n", tok(g.output)),
-    h("td.n", { class: g.failed ? "bad" : "dim" }, int(g.failed)), costCell(g));
-  return h("table",
+    h("td.m.ug-name", foot ? "total" : g.label), h("td.n.ug-req", int(g.requests)), h("td.n.ug-att", int(g.attempts)), h("td.n.ug-sess", int(g.sessions)),
+    h("td.n.ug-in", tok(g.input)), h("td.n.dim.ug-cache", `${tok(g.cache_read)} / ${tok(g.cache_write + g.cache_write_long)}`), h("td.n.ug-out", tok(g.output)),
+    h("td.n.ug-fail", { class: g.failed ? "bad" : "dim" }, int(g.failed)), costCell(g, "ug-cost"));
+  return h("table.usage-groups",
     h("thead", h("tr", h("th", by), h("th.n", "requests"), h("th.n", { title: "incl. failovers" }, "attempts"),
       h("th.n", "sessions"), h("th.n", { title: "excl. cache" }, "in"), h("th.n", "cache r / w"),
       h("th.n", { title: "incl. reasoning" }, "out"), h("th.n", "failed"), h("th.n", "cost"))),
@@ -404,16 +403,19 @@ export function requestsTable(rows) {
       const scrubNote = r.scrub_hits > 0 ? ` · ${plural(r.scrub_hits, "secret")} ${blocked ? "blocked" : "scrubbed"}` : "";
       const statusTitle = `${r.status || "—"} ${r.outcome}${r.error_code ? " · " + r.error_code : ""}${r.tier && r.tier !== "standard" ? " · " + r.tier : ""}${scrubNote}`;
       const acc = r.upstream ? r.upstream + (r.account && r.account !== r.upstream ? " › " + r.account : "") : "router";
+      const hasTok = r.input != null || r.output != null;
+      const pTok = prompt(r);
       return h("tr", { "data-q": r.request_id },
-        h("td.m.dim", { title: stamp(r.ts) }, hms(r.ts)), h("td.m.dim.opt", { title: r.request_id }, r.request_id.slice(0, 8)),
-        h("td.m.req-key", { title: r.key || null }, r.key || "—"), h("td.dim.opt", r.route),
+        h("td.m.dim.req-ts", { title: stamp(r.ts) }, hms(r.ts)), h("td.m.dim.opt.req-id", { title: r.request_id }, r.request_id.slice(0, 8)),
+        h("td.m.req-key", { title: r.key || null }, r.key || "—"), h("td.dim.opt.req-route", r.route),
         h("td.m.req-model", { title: r.model || null }, r.model ? [r.upstream ? glyph(elOf(r.upstream)) : s("svg", { class: "el", "aria-hidden": "true" }), r.model] : "—"),
-        h("td.dim.req-acc", { title: acc }, acc), h("td.dim.opt", r.sticky || "—"),
+        h("td.dim.req-acc", { title: acc }, acc), h("td.dim.opt.req-sticky", r.sticky || "—"),
         h("td.req-status", { title: statusTitle }, outcome(r), r.tier && r.tier !== "standard" ? h("span.dim", " · " + r.tier) : null, scrubBadge(r.scrub_hits, blocked)),
-        h("td.n.dim", dur(r.ttft_ms)), h("td.n.dim", dur(r.duration_ms)),
-        h("td.n", { title: `input ${int(r.input)} · cache read ${int(r.cache_read)} · write ${int(r.cache_write)} · long write ${int(r.cache_write_long)}` }, tok(prompt(r))),
-        h("td.n.dim", cacheShare(r)),
-        h("td.n", tok(r.output)),
-        h("td.n", { class: r.cost_micros != null ? "cost" : "dim", title: r.cost_micros == null && (r.input != null || r.output != null) ? "no price" : null }, usd(r.cost_micros)));
+        h("td.n.dim.req-ttft", { class: r.ttft_ms == null ? "req-none" : null }, dur(r.ttft_ms)),
+        h("td.n.dim.req-dur", dur(r.duration_ms)),
+        h("td.n.req-in", { class: hasTok ? null : "req-none", title: `input ${int(r.input)} · cache read ${int(r.cache_read)} · write ${int(r.cache_write)} · long write ${int(r.cache_write_long)}` }, tok(pTok)),
+        h("td.n.dim.req-cache", { class: hasTok && pTok ? null : "req-none" }, cacheShare(r)),
+        h("td.n.req-out", { class: hasTok ? null : "req-none" }, tok(r.output)),
+        h("td.n.req-cost", { class: r.cost_micros != null ? "cost" : "dim", title: r.cost_micros == null && hasTok ? "no price" : null }, usd(r.cost_micros)));
     }) : emptyRow(14, "No requests.")));
 }

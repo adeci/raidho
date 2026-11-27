@@ -56,13 +56,13 @@ export const upstreamsView = {
     const el = $("#up-status");
     const res = await get("/api/upstreams", { signal });
     if (signal?.aborted) return null;
-    fill($("#up-table"), h("table",
+    fill($("#up-table"), h("table.admin-ups",
       h("thead", h("tr", h("th", "upstream"), h("th", "base URL"), h("th", "auth"), h("th", "key"), h("th", "formats"), h("th", "price provider"), h("th"))),
       h("tbody", res.upstreams.length ? res.upstreams.map(u => h("tr",
-        h("td.m", glyph(element("static", u.auth)), u.name), h("td.m.dim.url-col", { title: u.base_url }, u.base_url), h("td", u.auth),
-        h("td.dim", u.auth === "none" ? "—" : u.has_key ? "stored" : h("span.warn", "missing")),
-        h("td.dim", u.formats.join(", ")), h("td.dim", u.price_provider || "own list"),
-        h("td", h("div.actions",
+        h("td.m.au-name", glyph(element("static", u.auth)), u.name), h("td.m.dim.url-col.au-url", { title: u.base_url }, u.base_url), h("td.au-auth", u.auth),
+        h("td.dim.au-key", u.auth === "none" ? "—" : u.has_key ? "stored" : h("span.warn", "missing")),
+        h("td.dim.au-fmt", u.formats.join(", ")), h("td.dim.au-price", u.price_provider || "own list"),
+        h("td.au-act", h("div.actions",
           h("button.btn.small", { type: "button", onclick: () => { upstreamForm(u, act); $("#up-form").scrollIntoView({ block: "nearest" }); } }, "edit"),
           h("button.btn.small.danger", { type: "button", onclick: () => {
             if (confirm(`Remove ${u.name}?`)) act(el, () => del(path(u.name)), `Removed ${u.name}.`);
@@ -87,14 +87,14 @@ export const catalogView = {
     if (signal?.aborted) return null;
     const auth = new Map(ups.upstreams.map(u => [u.name, u.auth]));
     const p = prices.status;
-    fill($("#catalog-table"), h("table",
-      h("thead", h("tr", h("th", "source"), h("th.n", "models"), h("th", "last success"), h("th", "last error"))),
+    fill($("#catalog-table"), h("table.admin-cat",
+      h("thead", h("tr", h("th.cat-src", "source"), h("th.n.cat-cnt", "models"), h("th.cat-ok", "last success"), h("th.cat-err", "last error"))),
       h("tbody",
         models.upstreams.map(c => h("tr",
-          h("td.m", glyph(element(auth.has(c.upstream) ? "static" : c.upstream, auth.get(c.upstream))), c.upstream), h("td.n", int(c.models)),
-          h("td.dim", ago(c.refreshed_at)), h("td", { class: c.error ? "warn" : "dim" }, c.error ? `${ago(c.error_at)}: ${c.error}` : "—"))),
-        h("tr", h("td.m", "models.dev prices"), h("td.n", int(p.models)), h("td.dim", ago(p.fetched_at)),
-          h("td", { class: p.error ? "warn" : "dim" }, p.error ? `${ago(p.error_at)}: ${p.error}` : "—")))));
+          h("td.m.cat-src", glyph(element(auth.has(c.upstream) ? "static" : c.upstream, auth.get(c.upstream))), c.upstream), h("td.n.cat-cnt", int(c.models)),
+          h("td.dim.cat-ok", ago(c.refreshed_at)), h("td.cat-err", { class: c.error ? "warn" : "dim cat-err-none" }, c.error ? `${ago(c.error_at)}: ${c.error}` : "—"))),
+        h("tr", h("td.m.cat-src", "models.dev prices"), h("td.n.cat-cnt", int(p.models)), h("td.dim.cat-ok", ago(p.fetched_at)),
+          h("td.cat-err", { class: p.error ? "warn" : "dim cat-err-none" }, p.error ? `${ago(p.error_at)}: ${p.error}` : "—")))));
     return models;
   },
 };

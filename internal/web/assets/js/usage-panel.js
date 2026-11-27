@@ -525,9 +525,9 @@ export class UsagePanel {
         const t1Btn = h("button.flame-cell.tier1", {
           type: "button",
           onclick: () => this.toggleParent(g.label),
-          onpointerenter: e => showTip(e, rec.tip),
-          onpointermove: e => showTip(e, rec.tip),
-          onpointerleave: clearTip,
+          onpointerenter: e => { if (e.pointerType === "mouse") showTip(e, rec.tip); },
+          onpointermove: e => { if (e.pointerType === "mouse") showTip(e, rec.tip); },
+          onpointerleave: e => { if (e.pointerType === "mouse") clearTip(); },
         });
         rec.t1Btn = t1Btn;
 
@@ -546,9 +546,9 @@ export class UsagePanel {
               type: "button",
               class: `tint-${ci % 3}`,
               onclick: () => this.toggleLeaf(g.label, c.label),
-              onpointerenter: e => showTip(e, cRec.tip),
-              onpointermove: e => showTip(e, cRec.tip),
-              onpointerleave: clearTip,
+              onpointerenter: e => { if (e.pointerType === "mouse") showTip(e, cRec.tip); },
+              onpointermove: e => { if (e.pointerType === "mouse") showTip(e, cRec.tip); },
+              onpointerleave: e => { if (e.pointerType === "mouse") clearTip(); },
             });
             cRec.btn = btn;
             rec.children.push(cRec);

@@ -129,9 +129,9 @@ class Filtered {
     const focused = buttons().indexOf(document.activeElement);
     const hasFilter = !!(p.get("key") || p.get("model") || p.get("account") || (view === "requests" && p.get("scrubbed") === "1"));
     fill(this.controls,
-      h("div.f", "time", h("span.when", rangePicker(range(view), r => setParams(view, { since: r.since, from: r.from, to: r.to })), this.reload)),
-      group ? h("div.f", "group by", seg("group by", GROUPS.map(g => [g, g]), group, g => setParams(view, { by: g }))) : null,
-      ["key", "model", "account"].map(k => h("div.f", k, new Combo(k, lists[k], p.get(k) || "", v => setParams(view, { [k]: v })).el)),
+      h("div.f.f-time", "time", h("span.when", rangePicker(range(view), r => setParams(view, { since: r.since, from: r.from, to: r.to })), this.reload)),
+      group ? h("div.f.f-group", "group by", seg("group by", GROUPS.map(g => [g, g]), group, g => setParams(view, { by: g }))) : null,
+      ["key", "model", "account"].map(k => h("div.f.f-pick", k, new Combo(k, lists[k], p.get(k) || "", v => setParams(view, { [k]: v })).el)),
       hasFilter ? h("button.btn.clear-btn", {
         type: "button",
         title: view === "requests" ? "Clear filters" : "Clear key, model and account filters",
@@ -166,22 +166,22 @@ function patchUsageRow(rec, g, onPick, dur) {
 }
 
 function makeUsageRow(g, foot, onPick, dur) {
-  const reqTd = h("td.n");
-  const attTd = h("td.n");
-  const sessTd = h("td.n");
-  const inTd = h("td.n");
+  const reqTd = h("td.n.ug-req");
+  const attTd = h("td.n.ug-att");
+  const sessTd = h("td.n.ug-sess");
+  const inTd = h("td.n.ug-in");
   const crSpan = h("span");
   const cwSpan = h("span");
-  const cacheTd = h("td.n.dim", crSpan, " / ", cwSpan);
-  const outTd = h("td.n");
-  const failTd = h("td.n");
+  const cacheTd = h("td.n.dim.ug-cache", crSpan, " / ", cwSpan);
+  const outTd = h("td.n.ug-out");
+  const failTd = h("td.n.ug-fail");
   const costSpan = h("span");
   const unpNum = h("span");
   const unpDiv = h("div.unpriced", { title: "no price; not in the total", hidden: true }, unpNum, " unpriced");
-  const costTd = h("td.n", costSpan, unpDiv);
+  const costTd = h("td.n.ug-cost", costSpan, unpDiv);
   const rec = { tr: null, foot, item: g, onPick: null, reqTd, attTd, sessTd, inTd, crSpan, cwSpan, outTd, failTd, costSpan, unpDiv, unpNum };
   rec.tr = h("tr", { onclick: () => rec.onPick?.(rec.item) },
-    h("td.m", foot ? "total" : g.label), reqTd, attTd, sessTd, inTd, cacheTd, outTd, failTd, costTd);
+    h("td.m.ug-name", foot ? "total" : g.label), reqTd, attTd, sessTd, inTd, cacheTd, outTd, failTd, costTd);
   patchUsageRow(rec, g, onPick, dur);
   return rec;
 }
@@ -192,6 +192,10 @@ export class UsageView extends Filtered {
     this.prevRange = null;
     this.groupsCache = null;
     this.heatmap = new Heatmap(dayStr => this.pickDay(dayStr));
+  }
+
+  onShow() {
+    this.heatmap.ensureScrolled();
   }
 
   pickDay(dayStr) {
@@ -235,7 +239,7 @@ export class UsageView extends Filtered {
     const rows = groups.map(g => makeUsageRow(g, false, onPick, 220));
     const foot = makeUsageRow(total, true, null, 240);
     const tbody = h("tbody", rows.map(r => r.tr));
-    const table = h("table",
+    const table = h("table.usage-groups",
       h("thead", h("tr", byTh, h("th.n", "requests"), h("th.n", { title: "incl. failovers" }, "attempts"),
         h("th.n", "sessions"), h("th.n", { title: "excl. cache" }, "in"), h("th.n", "cache r / w"),
         h("th.n", { title: "incl. reasoning" }, "out"), h("th.n", "failed"), h("th.n", "cost"))),

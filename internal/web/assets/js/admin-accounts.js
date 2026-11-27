@@ -161,15 +161,15 @@ export const accountsView = {
     const res = await get("/api/admin/accounts", { signal });
     if (signal?.aborted) return null;
     const accounts = res.accounts.filter(a => a.kind !== "static");
-    fill($("#account-table"), h("table",
+    fill($("#account-table"), h("table.admin-accts",
       h("thead", h("tr", h("th", "account"), h("th", "login"), h("th", "state"), h("th", "quota"), h("th.n", { title: "when quota was last observed or polled" }, "checked"), h("th", "added"), h("th"))),
       h("tbody", accounts.length ? accounts.map(a => h("tr",
-        h("td", glyph(element(a.kind)), editable(a.alias, { maxlength: 64, "aria-label": `alias of ${a.alias}` },
+        h("td.aa-name", glyph(element(a.kind)), editable(a.alias, { maxlength: 64, "aria-label": `alias of ${a.alias}` },
           v => act(el, () => post(path(a.account_id) + "/alias", { alias: v }), `Renamed to ${v}.`)), h("div.sub", a.plan || "—")),
-        h("td.m", a.label || "—"),
+        h("td.m.aa-login", a.label || "—"),
         stateCell(a), quotaCell(a), checkedCell(a),
-        h("td.m.dim", stamp(a.created_at)),
-        h("td", h("div.actions",
+        h("td.m.dim.aa-added", stamp(a.created_at)),
+        h("td.aa-act", h("div.actions",
           a.state === "disabled" || a.state === "auth_error"
             ? h("button.btn.small", { type: "button", onclick: () => act(el, () => post(path(a.account_id) + "/enable"), `Enabled ${a.alias}.`) }, "enable")
             : h("button.btn.small", { type: "button", onclick: () => act(el, () => post(path(a.account_id) + "/disable"), `Disabled ${a.alias}.`) }, "disable"),

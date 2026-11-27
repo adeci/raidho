@@ -28,41 +28,46 @@ function state(a) {
   const badge = a.scrub_hits > 0 ? scrubBadge(a.scrub_hits, a.scrub_action === "block" || a.error_code === "secret_blocked") : null;
   if (a.in_flight) {
     const out = a.ttft_ms != null;
-    return h("span.run", { class: out ? "out" : null }, out ? "streaming" : "waiting", badge);
+    return h("span.f-state.run", { class: out ? "out" : null }, out ? "streaming" : "waiting", badge);
   }
   const failed = a.status >= 400;
   const text = [failed ? a.status : null, a.error_code || (a.outcome || "ended").replaceAll("_", " ")].filter(Boolean).join(" ");
-  return h("span", { class: failed ? "bad" : OUTCOME_CLASS[a.outcome] || "bad" }, text, badge);
+  return h("span.f-state", { class: failed ? "bad" : OUTCOME_CLASS[a.outcome] || "bad" }, text, badge);
 }
+
+const detailLines = a => [
+  `${stamp(a.ts)}, request ${a.request_id}`,
+  `${a.route}${a.stream ? ", streamed" : ""}${a.client ? " from " + a.client : ""}`,
+  a.upstream ? `${a.upstream}${a.account && a.account !== a.upstream ? " account " + a.account : ""}${a.sticky ? ", " + a.sticky : ""}` : "refused by the router",
+  a.ttft_ms != null ? `ttft ${dur(a.ttft_ms)}${!a.in_flight && a.duration_ms != null ? " · duration " + dur(a.duration_ms) : ""}` : null,
+  a.in_flight ? null : `status ${a.status || "none"}, ${a.outcome}${a.error_code ? ", " + a.error_code : ""}`,
+  a.scrub_hits > 0 ? `scrubbed: ${plural(a.scrub_hits, "secret")} (${a.scrub_action === "block" || a.error_code === "secret_blocked" ? "blocked" : "redacted"})` : null,
+].filter(Boolean);
+
+const detail = a => detailLines(a).join("\n");
 
 function cells(a) {
   const done = !a.in_flight;
   const counted = done && (a.input != null || a.output != null);
   const cost = a.cost_micros != null ? usd(a.cost_micros) : counted ? "—" : "";
   return [
-    h("span.dim", hms(a.ts)),
-    h("span", { title: a.key }, a.key || "—"),
-    // A refusal never reached an upstream: no glyph, but the same indent.
-    h("span", { title: a.model }, a.model ? [a.upstream ? glyph(elOf(a.upstream)) : s("svg", { class: "el", "aria-hidden": "true" }), a.model] : "—"),
-    h("span", { class: a.upstream ? "x" : "x dim", title: a.account || a.upstream || null }, a.account || a.upstream || "router"),
-    state(a),
-    h("span.num.dim.x", a.ttft_ms != null ? dur(a.ttft_ms) : ""),
-    h("span.num", done ? dur(a.duration_ms) : elapsed(a.ts)),
-    h("span.num.x", counted ? tok(prompt(a)) : ""),
-    h("span.num.dim.x", counted && prompt(a) ? cacheShare(a) : ""),
-    h("span.num", counted ? tok(a.output) : ""),
-    h("span.num", { class: cost === "—" ? "dim" : "cost", title: cost === "—" ? "no price" : null }, done ? cost : ""),
+    h("div.r-main",
+      h("span.f-model", { title: a.model }, a.model ? [a.upstream ? glyph(elOf(a.upstream)) : s("svg", { class: "el", "aria-hidden": "true" }), a.model] : "—"),
+      state(a),
+      h("span.num.f-dur", done ? dur(a.duration_ms) : elapsed(a.ts)),
+      h("span.num.f-cost", { class: cost === "—" ? "dim" : "cost", title: cost === "—" ? "no price" : null }, done ? cost : "")),
+    h("div.r-meta",
+      h("span.dim.f-ts", hms(a.ts)),
+      h("span.f-key", { title: a.key }, a.key || "—"),
+      h("span.f-acc", { class: a.upstream ? "x" : "x dim", title: a.account || a.upstream || null }, a.account || a.upstream || "router"),
+      h("span.num.dim.x.f-ttft", a.ttft_ms != null ? dur(a.ttft_ms) : ""),
+      h("span.num.f-dur-m", done ? dur(a.duration_ms) : ""),
+      h("span.num.x.f-in", counted ? tok(prompt(a)) : ""),
+      h("span.num.f-out", counted ? tok(a.output) : ""),
+      h("span.num.dim.x.f-cache", counted && prompt(a) ? cacheShare(a) : "")),
+    h("div.r-detail", detailLines(a).map(line => h("div", line))),
   ];
 }
-
-// detail is a row's tooltip: what the columns leave out.
-const detail = a => [
-  `${stamp(a.ts)}, request ${a.request_id}`,
-  `${a.route}${a.stream ? ", streamed" : ""}${a.client ? " from " + a.client : ""}`,
-  a.upstream ? `${a.upstream}${a.account && a.account !== a.upstream ? " account " + a.account : ""}${a.sticky ? ", " + a.sticky : ""}` : "refused by the router",
-  a.in_flight ? null : `status ${a.status || "none"}, ${a.outcome}${a.error_code ? ", " + a.error_code : ""}`,
-  a.scrub_hits > 0 ? `scrubbed: ${plural(a.scrub_hits, "secret")} (${a.scrub_action === "block" || a.error_code === "secret_blocked" ? "blocked" : "redacted"})` : null,
-].filter(Boolean).join("\n");
 
 // Feed shows the attempts in flight, oldest first, above the finished ones,
 // latest first. onInFlight receives the live count of in-flight attempts on
@@ -89,6 +94,7 @@ export class Feed {
     this.lastCheckedEventSeq = 0;
     this.lastCount = null;
     this.lastActiveSig = null;
+    this.openId = null;
     this.closed = false;
     this._onPageHide = () => this.close();
     this._onPageShow = e => {
@@ -202,6 +208,7 @@ export class Feed {
       this.body.replaceChildren();
       // Both lists come oldest first.
       for (const a of [...(snap.in_flight || []), ...(snap.recent || [])]) this.put(a, false);
+      if (this.openId && !this.rows.has(this.openId)) this.openId = null;
       this.status();
       this.setLive(true);
       this.emitInFlight();
@@ -326,16 +333,39 @@ export class Feed {
     this.steady(() => {
       if (!row) {
         this.body.querySelector(".empty")?.remove();
-        row = h("div.r", { role: "row", class: live ? "new" : null });
+        row = h("div.r", {
+          role: "row",
+          class: live ? "new" : null,
+          onclick: () => this.toggleRow(row),
+        });
         this.rows.set(a.id, row);
       }
       row.entry = a;
       row.title = detail(a);
       row.classList.toggle("on", a.in_flight);
+      const isOpen = this.openId === a.id;
+      row.classList.toggle("is-open", isOpen);
+      row.setAttribute("aria-expanded", String(isOpen));
       fill(row, cells(a));
       if (moves) this.body.insertBefore(row, [...this.body.children].find(r => r !== row && !r.classList.contains("on")) || null);
       this.trim();
     });
+  }
+
+  toggleRow(row) {
+    if (!window.matchMedia("(max-width: 640px), (pointer: coarse)").matches) return;
+    if (window.getSelection?.().toString()) return;
+    const id = row.entry?.id;
+    if (id == null) return;
+    const open = this.openId !== id;
+    if (this.openId && this.openId !== id) {
+      const prev = this.rows.get(this.openId);
+      prev?.classList.remove("is-open");
+      prev?.setAttribute("aria-expanded", "false");
+    }
+    this.openId = open ? id : null;
+    row.classList.toggle("is-open", open);
+    row.setAttribute("aria-expanded", String(open));
   }
 
   trim() {
@@ -343,6 +373,7 @@ export class Feed {
     for (const r of this.body.children) if (!r.classList.contains("on")) done++;
     for (; done > MAX; done--) {
       const last = this.body.lastElementChild;
+      if (this.openId === last.entry.id) this.openId = null;
       this.rows.delete(last.entry.id);
       last.remove();
     }

@@ -258,7 +258,12 @@ document.addEventListener("keydown", e => {
   search.input.focus();
   search.input.select();
 });
-window.addEventListener("hashchange", () => { showView(view()); refresh(); });
+function activateView() {
+  const name = view();
+  showView(name);
+  if (name === "usage") usage.onShow();
+}
+window.addEventListener("hashchange", () => { activateView(); refresh(); });
 window.addEventListener("online", () => {
   feed.ensureLive();
   if (!document.hidden) refresh();
@@ -277,5 +282,5 @@ setInterval(() => {
   if (tick() && !document.hidden) refresh();
   connState();
 }, 1000);
-showView(view());
+activateView();
 refresh();

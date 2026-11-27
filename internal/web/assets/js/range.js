@@ -54,7 +54,7 @@ export function rangePicker(range, onPick) {
       from.value = stamp(range.from || start(range.since));
       to.value = range.to ? stamp(range.to) : "now";
       msg.textContent = "";
-      list.el.focus();
+      if (!(typeof matchMedia === "function" && matchMedia("(pointer: coarse)").matches)) list.el.focus();
     });
   return pop.el;
 }

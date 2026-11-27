@@ -146,6 +146,7 @@ export class Heatmap {
     this.gen = 0;
     this.error = false;
     this.summaryRefs = null;
+    this.scrolled = false;
 
     if (this.metricEl) {
       fill(this.metricEl, METRICS.map(([val, text]) => h("button", {
@@ -177,6 +178,7 @@ export class Heatmap {
     if (this.todayKey === cal.todayKey && this.cellsByDay.size) return;
     this.todayKey = cal.todayKey;
     this.cellsByDay.clear();
+    this.scrolled = false;
 
     const months = h("div.hm-months", { "aria-hidden": "true" },
       cal.monthMarks.map(({ col, month }) => h("span.hm-month", {
@@ -204,10 +206,11 @@ export class Heatmap {
           hideTooltip(this.el);
           this.onSelectDay?.(slot.dayStr);
         },
-        onpointerenter: e => this.showCellTip(entry, e.clientX, e.clientY),
-        onpointermove: e => this.showCellTip(entry, e.clientX, e.clientY),
-        onpointerleave: () => hideTooltip(this.el),
+        onpointerenter: e => { if (e.pointerType === "mouse") this.showCellTip(entry, e.clientX, e.clientY); },
+        onpointermove: e => { if (e.pointerType === "mouse") this.showCellTip(entry, e.clientX, e.clientY); },
+        onpointerleave: e => { if (e.pointerType === "mouse") hideTooltip(this.el); },
         onfocus: () => {
+          try { if (!btn.matches(":focus-visible")) return; } catch {}
           const r = btn.getBoundingClientRect();
           if (r.width > 0) this.showCellTip(entry, r.left + r.width / 2, r.top);
         },
@@ -250,6 +253,28 @@ export class Heatmap {
     ], { owner: this.el, preferAbove: true });
   }
 
+  scrollRecent(force = false) {
+    const sc = this.el?.querySelector(".hm-scroll");
+    if (!sc || sc.clientWidth <= 0) return;
+    if (sc.scrollWidth <= sc.clientWidth) {
+      this.scrolled = true;
+      return;
+    }
+    if (!force && this.scrolled) return;
+    const sel = this.selectedDay && this.cellsByDay.get(this.selectedDay)?.el;
+    if (sel) {
+      const left = sel.offsetLeft - sc.clientWidth / 2 + sel.offsetWidth / 2;
+      sc.scrollLeft = Math.max(0, Math.min(sc.scrollWidth - sc.clientWidth, left));
+    } else {
+      sc.scrollLeft = sc.scrollWidth;
+    }
+    this.scrolled = true;
+  }
+
+  ensureScrolled() {
+    requestAnimationFrame(() => this.scrollRecent(false));
+  }
+
   setSelectedDay(dayStr) {
     const next = dayStr || "";
     if (this.selectedDay === next) return;
@@ -266,6 +291,7 @@ export class Heatmap {
       if (cur) {
         cur.el.classList.add("is-selected");
         cur.el.setAttribute("aria-pressed", "true");
+        if (this.scrolled) this.scrollRecent(true);
       }
     }
   }
@@ -359,6 +385,7 @@ export class Heatmap {
       }
       r.staleEl.hidden = !this.error;
     }
+    requestAnimationFrame(() => this.scrollRecent(false));
   }
 
   async load(filters, curRange, signal) {

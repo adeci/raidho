@@ -81,7 +81,7 @@ function trafficSignature(quarters, colors) {
   return `${cSig}#${qSig}`;
 }
 
-function accountTooltip(item, liveRec, t0) {
+function accountTooltip(item, liveRec, t0, touchHint = false) {
   const { a, ws } = item;
   const head = a.plan ? `${a.alias} · ${a.plan}` : a.alias;
   const rows = [];
@@ -128,12 +128,17 @@ function accountTooltip(item, liveRec, t0) {
   } else {
     rows.push(h("div.tip-row", h("span.tip-name.dim", "in flight"), h("span.tip-val.dim", "0")));
   }
-  return [h("div.tip-head", head), ...rows, h("div.tip-hint", "click to view requests")];
+  return [h("div.tip-head", head), ...rows, h("div.tip-hint", touchHint ? "tap again for requests" : "click to view requests")];
 }
 
 function clearHover(st) {
   if (!st) return;
   st.hoveredAlias = null;
+  st.touchAlias = null;
+  if (st.touchedBar) {
+    st.touchedBar.classList.remove("is-hover");
+    st.touchedBar = null;
+  }
   for (const ring of st.ringByAlias.values()) {
     ring.classList.remove("is-hover", "is-dim");
   }
@@ -142,11 +147,16 @@ function clearHover(st) {
   }
 }
 
-function setHover(st, alias, clientX, clientY) {
+function setHover(st, alias, clientX, clientY, isTouch = false) {
   if (!st) return;
   const item = st.itemByAlias.get(alias);
   if (!item) return;
+  if (st.touchedBar) {
+    st.touchedBar.classList.remove("is-hover");
+    st.touchedBar = null;
+  }
   st.hoveredAlias = alias;
+  st.touchAlias = isTouch ? alias : null;
   st.lastX = clientX;
   st.lastY = clientY;
   const onClock = st.ringByAlias.has(alias);
@@ -157,8 +167,9 @@ function setHover(st, alias, clientX, clientY) {
   for (const [k, row] of st.rowByAlias) {
     row.classList.toggle("is-hover", k === alias);
   }
-  showTooltip(clientX, clientY, accountTooltip(item, st.activeMap.get(alias), st.t0), {
+  showTooltip(clientX, clientY, accountTooltip(item, st.activeMap.get(alias), st.t0, isTouch), {
     owner: st.el,
+    isTouch,
     onDismiss: () => clearHover(st),
   });
 }
@@ -203,7 +214,7 @@ function dial() {
 }
 
 // quarters are oldest first; the newest bar sits just left of now.
-function traffic(quarters, colors, el) {
+function traffic(quarters, colors, st) {
   const max = Math.max(0, ...quarters.map(q => Object.values(q.attempts || {}).reduce((a, b) => a + b, 0)));
   const kids = [];
   if (!max) return { kids, max };
@@ -226,7 +237,7 @@ function traffic(quarters, colors, el) {
     const barG = s("g", { class: "clk-bar" },
       s("line", { x1: f2(hx0), y1: f2(hy0), x2: f2(hx1), y2: f2(hy1), stroke: "transparent", "stroke-width": 7.5 }),
       segs);
-    const showBarTip = e => {
+    const showBarTip = (e, isTouch) => {
       barG.classList.add("is-hover");
       showTooltip(e.clientX, e.clientY, [
         h("div.tip-head", windowLbl),
@@ -235,16 +246,37 @@ function traffic(quarters, colors, el) {
           h("span.tip-name", name),
           h("span.tip-val", plural(n, "attempt")))),
         parts.length > 1 ? h("div.tip-total", h("span", "total"), h("span.tip-val", plural(total, "attempt"))) : null,
-      ], { owner: el, onDismiss: () => barG.classList.remove("is-hover") });
+      ], {
+        owner: st.el,
+        isTouch,
+        onDismiss: () => {
+          barG.classList.remove("is-hover");
+          if (st.touchedBar === barG) st.touchedBar = null;
+        },
+      });
     };
     const hideBarTip = () => {
       barG.classList.remove("is-hover");
-      hideTooltip(el);
+      if (st.touchedBar === barG) st.touchedBar = null;
+      hideTooltip(st.el);
     };
-    barG.addEventListener("pointerenter", showBarTip);
-    barG.addEventListener("pointermove", showBarTip);
-    barG.addEventListener("pointerleave", hideBarTip);
-    barG.addEventListener("pointercancel", hideBarTip);
+    const onMouseTip = e => { if (e.pointerType === "mouse") showBarTip(e, false); };
+    const onMouseLeave = e => { if (e.pointerType === "mouse") hideBarTip(); };
+    barG.addEventListener("pointerenter", onMouseTip);
+    barG.addEventListener("pointermove", onMouseTip);
+    barG.addEventListener("pointerleave", onMouseLeave);
+    barG.addEventListener("pointercancel", onMouseLeave);
+    barG.addEventListener("pointerdown", e => {
+      if (e.pointerType === "mouse") return;
+      e.stopPropagation();
+      if (st.touchedBar === barG) {
+        hideBarTip();
+        return;
+      }
+      clearHover(st);
+      st.touchedBar = barG;
+      showBarTip(e, true);
+    });
     kids.push(barG);
   });
   return { kids, max };
@@ -370,8 +402,9 @@ function rings(items, st) {
       "aria-label": `${a.alias}: view requests`,
     }, parts);
 
-    const onMove = e => setHover(st, a.alias, e.clientX, e.clientY);
-    const onLeave = () => {
+    const onMove = e => { if (e.pointerType === "mouse") setHover(st, a.alias, e.clientX, e.clientY, false); };
+    const onLeave = e => {
+      if (e.pointerType !== "mouse") return;
       clearHover(st);
       hideTooltip(st.el);
     };
@@ -379,12 +412,35 @@ function rings(items, st) {
     ringG.addEventListener("pointermove", onMove);
     ringG.addEventListener("pointerleave", onLeave);
     ringG.addEventListener("pointercancel", onLeave);
-    ringG.addEventListener("focus", () => {
-      const r = ringG.getBoundingClientRect();
-      if (r.width > 0) setHover(st, a.alias, r.left + r.width * 0.75, r.top + r.height * 0.35);
+    ringG.addEventListener("pointerdown", e => {
+      if (e.pointerType === "mouse") return;
+      e.stopPropagation();
+      if (st.touchAlias === a.alias) {
+        st.suppressClick = null;
+        return;
+      }
+      st.suppressClick = a.alias;
+      setHover(st, a.alias, e.clientX, e.clientY, true);
     });
-    ringG.addEventListener("blur", onLeave);
-    ringG.addEventListener("click", () => openAccountRequests(st.el, a.alias));
+    ringG.addEventListener("focus", () => {
+      try { if (!ringG.matches(":focus-visible")) return; } catch {}
+      const r = ringG.getBoundingClientRect();
+      if (r.width > 0) setHover(st, a.alias, r.left + r.width * 0.75, r.top + r.height * 0.35, false);
+    });
+    ringG.addEventListener("blur", () => {
+      if (!st.touchAlias) {
+        clearHover(st);
+        hideTooltip(st.el);
+      }
+    });
+    ringG.addEventListener("click", () => {
+      if (st.suppressClick === a.alias) {
+        st.suppressClick = null;
+        return;
+      }
+      clearHover(st);
+      openAccountRequests(st.el, a.alias);
+    });
     ringG.addEventListener("keydown", e => {
       if (e.key === "Enter" || e.key === " ") {
         e.preventDefault();
@@ -458,19 +514,21 @@ function table(items, t0, st) {
         role: "button",
         tabindex: "0",
         "aria-label": `${a.alias}: view requests`,
-        onpointerenter: e => setHover(st, a.alias, e.clientX, e.clientY),
-        onpointermove: e => setHover(st, a.alias, e.clientX, e.clientY),
-        onpointerleave: () => { clearHover(st); hideTooltip(st.el); },
-        onpointercancel: () => { clearHover(st); hideTooltip(st.el); },
+        onpointerenter: e => { if (e.pointerType === "mouse") setHover(st, a.alias, e.clientX, e.clientY, false); },
+        onpointermove: e => { if (e.pointerType === "mouse") setHover(st, a.alias, e.clientX, e.clientY, false); },
+        onpointerleave: e => { if (e.pointerType === "mouse") { clearHover(st); hideTooltip(st.el); } },
+        onpointercancel: e => { if (e.pointerType === "mouse") { clearHover(st); hideTooltip(st.el); } },
         onfocus: e => {
+          try { if (!e.currentTarget.matches(":focus-visible")) return; } catch {}
           const r = e.currentTarget.getBoundingClientRect();
-          if (r.width > 0) setHover(st, a.alias, r.left + r.width * 0.5, r.top);
+          if (r.width > 0) setHover(st, a.alias, r.left + r.width * 0.5, r.top, false);
         },
-        onblur: () => { clearHover(st); hideTooltip(st.el); },
-        onclick: () => openAccountRequests(st.el, a.alias),
+        onblur: () => { if (!st.touchAlias) { clearHover(st); hideTooltip(st.el); } },
+        onclick: () => { clearHover(st); openAccountRequests(st.el, a.alias); },
         onkeydown: e => {
           if (e.key === "Enter" || e.key === " ") {
             e.preventDefault();
+            clearHover(st);
             openAccountRequests(st.el, a.alias);
           }
         },
@@ -642,11 +700,13 @@ export function setPoolLive(el, activeMap) {
     st.hubGroup.classList.toggle("is-waiting", totalLive > 0 && !anyStreaming);
   }
 
-  if (st.hoveredAlias && st.el.matches(":hover")) {
+  if (st.hoveredAlias && (st.touchAlias === st.hoveredAlias || (!st.touchAlias && st.el.matches(":hover")))) {
     const item = st.itemByAlias.get(st.hoveredAlias);
     if (item) {
-      showTooltip(st.lastX, st.lastY, accountTooltip(item, map.get(st.hoveredAlias), st.t0), {
+      const isTouch = st.touchAlias === st.hoveredAlias;
+      showTooltip(st.lastX, st.lastY, accountTooltip(item, map.get(st.hoveredAlias), st.t0, isTouch), {
         owner: st.el,
+        isTouch,
         onDismiss: () => clearHover(st),
       });
     }
@@ -673,7 +733,8 @@ export function drawClock(el, { quarters, colors, accounts, active }) {
     prev.activeMap = active instanceof Map ? active : new Map();
 
     if (tSig !== prev.trafficSig) {
-      const t = traffic(quarters, colors, el);
+      prev.touchedBar = null;
+      const t = traffic(quarters, colors, prev);
       prev.trafficG.replaceChildren(...t.kids);
       prev.trafficMax = t.max;
       prev.trafficSig = tSig;
@@ -713,8 +774,9 @@ export function drawClock(el, { quarters, colors, accounts, active }) {
     : null;
   const focusedAlias = focusedEl?.dataset?.account || null;
   const focusKind = focusedEl ? (focusedEl.tagName.toLowerCase() === "tr" ? "row" : "ring") : null;
-  const keepHover = prev?.hoveredAlias && (el.matches(":hover") || focusedAlias === prev.hoveredAlias)
-    ? { alias: prev.hoveredAlias, x: prev.lastX, y: prev.lastY }
+  const keepTouch = !!(prev?.touchAlias && prev.hoveredAlias === prev.touchAlias);
+  const keepHover = prev?.hoveredAlias && (keepTouch || (!prev.touchAlias && (el.matches(":hover") || focusedAlias === prev.hoveredAlias)))
+    ? { alias: prev.hoveredAlias, x: prev.lastX, y: prev.lastY, isTouch: keepTouch }
     : null;
 
   const st = {
@@ -740,11 +802,14 @@ export function drawClock(el, { quarters, colors, accounts, active }) {
     hubTimer: 0,
     legendEl: null,
     hoveredAlias: null,
+    touchAlias: null,
+    touchedBar: null,
+    suppressClick: null,
     lastX: 0,
     lastY: 0,
   };
 
-  const t = traffic(quarters, colors, el);
+  const t = traffic(quarters, colors, st);
   st.trafficMax = t.max;
   st.trafficG = s("g", { class: "clk-traffic" }, t.kids);
 
@@ -766,6 +831,14 @@ export function drawClock(el, { quarters, colors, accounts, active }) {
     s("line", { x1: C, y1: C - 24, x2: C, y2: 18, style: { stroke: "var(--accent)" }, "stroke-width": 1.5 }),
     label(C, 13, "now", { style: { fill: "var(--accent)" } }),
     hubGroup);
+  svg.addEventListener("pointerdown", e => {
+    if (e.pointerType === "mouse") return;
+    if (e.target.closest?.(".clk-ring, .clk-bar")) return;
+    if (st.touchAlias || st.touchedBar) {
+      clearHover(st);
+      hideTooltip(st.el);
+    }
+  });
   st.svg = svg;
 
   const legendEl = legend(t.max, items, dialed, rest, t0);
@@ -783,7 +856,7 @@ export function drawClock(el, { quarters, colors, accounts, active }) {
     target?.focus?.({ preventScroll: true });
   }
   if (keepHover && st.itemByAlias.has(keepHover.alias)) {
-    setHover(st, keepHover.alias, keepHover.x, keepHover.y);
+    setHover(st, keepHover.alias, keepHover.x, keepHover.y, keepHover.isTouch);
   } else {
     hideTooltip(el);
   }

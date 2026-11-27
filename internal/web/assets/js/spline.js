@@ -216,6 +216,12 @@ let tipOnDismiss = null;
 let tipWired = false;
 const hoveredCtrls = new Set();
 
+function ownerContains(target) {
+  if (!target || !tipOwner) return false;
+  const node = tipOwner instanceof Node ? tipOwner : tipOwner.wrap;
+  return !!(node && node.contains(target));
+}
+
 function ensureTooltip() {
   if (tipEl) return tipEl;
   tipEl = h("div.chart-tip", { role: "tooltip", hidden: true });
@@ -231,11 +237,16 @@ function ensureTooltip() {
     window.addEventListener("scroll", dismiss, { passive: true, capture: true });
     window.addEventListener("blur", dismiss);
     window.addEventListener("resize", dismiss, { passive: true });
+    document.addEventListener("pointerdown", e => {
+      if ((!tipEl || tipEl.hidden) && !hoveredCtrls.size) return;
+      if (ownerContains(e.target)) return;
+      dismiss();
+    }, { passive: true, capture: true });
   }
   return tipEl;
 }
 
-export function showTooltip(clientX, clientY, content, { owner = null, onDismiss = null, offsetX = 14, offsetY = 12, preferAbove = false } = {}) {
+export function showTooltip(clientX, clientY, content, { owner = null, onDismiss = null, offsetX = 14, offsetY = 12, preferAbove = false, isTouch = false } = {}) {
   if (typeof document === "undefined") return;
   const el = ensureTooltip();
   tipOwner = owner;
@@ -243,17 +254,27 @@ export function showTooltip(clientX, clientY, content, { owner = null, onDismiss
   fill(el, content);
   el.hidden = false;
   const pad = 8;
-  const vw = window.innerWidth;
-  const vh = window.innerHeight;
+  const vw = Math.min(window.innerWidth, document.documentElement.clientWidth || window.innerWidth);
+  const vh = Math.min(window.innerHeight, document.documentElement.clientHeight || window.innerHeight);
   const w = el.offsetWidth;
   const hgt = el.offsetHeight;
-  let left = clientX + offsetX;
-  if (left + w > vw - pad) left = clientX - offsetX - w;
-  left = Math.max(pad, Math.min(vw - w - pad, left));
-  let top = preferAbove ? clientY - hgt - offsetY : clientY + offsetY;
-  if (top + hgt > vh - pad) top = clientY - hgt - offsetY;
-  if (top < pad) top = clientY + offsetY;
-  top = Math.max(pad, Math.min(vh - hgt - pad, top));
+  let left;
+  let top;
+  if (isTouch) {
+    left = Math.max(pad, Math.min(vw - w - pad, clientX - w / 2));
+    const gap = 24;
+    top = clientY - hgt - gap;
+    if (top < pad) top = clientY + gap;
+    top = Math.max(pad, Math.min(vh - hgt - pad, top));
+  } else {
+    left = clientX + offsetX;
+    if (left + w > vw - pad) left = clientX - offsetX - w;
+    left = Math.max(pad, Math.min(vw - w - pad, left));
+    top = preferAbove ? clientY - hgt - offsetY : clientY + offsetY;
+    if (top + hgt > vh - pad) top = clientY - hgt - offsetY;
+    if (top < pad) top = clientY + offsetY;
+    top = Math.max(pad, Math.min(vh - hgt - pad, top));
+  }
   el.style.transform = `translate3d(${Math.round(left)}px, ${Math.round(top)}px, 0)`;
 }
 
@@ -280,9 +301,19 @@ function ensureController(wrap, svg) {
   const dots = h("div.spline-dots", { hidden: true, "aria-hidden": "true" });
   wrap.append(yLabels, crosshair, dots);
 
-  c = { wrap, svg, yLabels, crosshair, dots, state: null, hoverIdx: -1, lastClientX: 0, lastClientY: 0 };
+  c = { wrap, svg, yLabels, crosshair, dots, state: null, hoverIdx: -1, lastClientX: 0, lastClientY: 0, touchPinned: false, isTouch: false };
 
-  const renderHover = (idx, clientX, clientY) => {
+  const idxFromClientX = clientX => {
+    const st = c.state;
+    if (!st || !st.n) return -1;
+    const rect = svg.getBoundingClientRect();
+    if (rect.width <= 0) return -1;
+    const relX = (clientX - rect.left) / rect.width;
+    if (relX < 0 || relX > 1) return -1;
+    return Math.min(st.n - 1, Math.max(0, Math.floor(relX * st.n)));
+  };
+
+  const renderHover = (idx, clientX, clientY, isTouch = c.isTouch) => {
     const st = c.state;
     if (!st || idx < 0 || idx >= st.n) {
       clearHover();
@@ -340,12 +371,14 @@ function ensureController(wrap, svg) {
       ...tipRows,
       extra ? h("div.tip-extra", extra) : null,
     ];
-    showTooltip(clientX, clientY, tipContent, { owner: c });
+    showTooltip(clientX, clientY, tipContent, { owner: c, isTouch });
     st.onHover?.(idx);
   };
 
   const clearHover = () => {
     hoveredCtrls.delete(c);
+    c.touchPinned = false;
+    c.isTouch = false;
     if (c.hoverIdx !== -1) {
       c.hoverIdx = -1;
       c.state?.onHover?.(-1);
@@ -355,19 +388,37 @@ function ensureController(wrap, svg) {
     hideTooltip(c);
   };
 
-  wrap.addEventListener("pointermove", e => {
-    const st = c.state;
-    if (!st || !st.n) return;
-    const rect = svg.getBoundingClientRect();
-    if (rect.width <= 0) return;
-    const relX = (e.clientX - rect.left) / rect.width;
-    if (relX < 0 || relX > 1) { clearHover(); return; }
-    const idx = Math.min(st.n - 1, Math.max(0, Math.floor(relX * st.n)));
+  wrap.addEventListener("pointerdown", e => {
+    if (e.pointerType === "mouse") return;
+    const idx = idxFromClientX(e.clientX);
+    if (idx < 0) return;
+    if (c.touchPinned && c.hoverIdx === idx) {
+      clearHover();
+      return;
+    }
+    c.touchPinned = true;
+    c.isTouch = true;
     c.lastClientX = e.clientX;
     c.lastClientY = e.clientY;
-    renderHover(idx, e.clientX, e.clientY);
+    renderHover(idx, e.clientX, e.clientY, true);
   });
-  wrap.addEventListener("pointerleave", clearHover);
+  wrap.addEventListener("pointermove", e => {
+    const isTouch = e.pointerType !== "mouse";
+    if (isTouch && !c.touchPinned) return;
+    const idx = idxFromClientX(e.clientX);
+    if (idx < 0) {
+      if (!isTouch) clearHover();
+      return;
+    }
+    c.isTouch = isTouch;
+    c.lastClientX = e.clientX;
+    c.lastClientY = e.clientY;
+    renderHover(idx, e.clientX, e.clientY, isTouch);
+  });
+  wrap.addEventListener("pointerleave", e => {
+    if (e.pointerType !== "mouse" && c.touchPinned) return;
+    clearHover();
+  });
   wrap.addEventListener("pointercancel", clearHover);
   c.renderHover = renderHover;
   c.clearHover = clearHover;
@@ -602,10 +653,10 @@ export function renderSplineChart(svg, opts) {
     } else {
       fill(ctrl.yLabels, null);
     }
-    if (ctrl.hoverIdx >= 0 && ctrl.hoverIdx < n && wrap.matches(":hover")) {
+    if (ctrl.hoverIdx >= 0 && ctrl.hoverIdx < n && (wrap.matches(":hover") || ctrl.touchPinned)) {
       const r = svg.getBoundingClientRect();
       if (r.width > 0 && r.height > 0 && r.bottom > 0 && r.top < window.innerHeight) {
-        ctrl.renderHover(ctrl.hoverIdx, ctrl.lastClientX, ctrl.lastClientY);
+        ctrl.renderHover(ctrl.hoverIdx, ctrl.lastClientX, ctrl.lastClientY, ctrl.isTouch);
       } else {
         ctrl.clearHover();
       }
