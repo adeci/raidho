@@ -2,6 +2,7 @@ import { s, h, fill, glyph, element } from "./dom.js";
 import { stateSpan, windowNow, windowLevel, windowHours, splitWindows, resetsIn, windowLabel, shortWinTag } from "./tables.js";
 import { now, ms, span, when, pct, int, plural, hm, until, ago } from "./fmt.js";
 import { showTooltip, hideTooltip } from "./spline.js";
+import { morphNumber } from "./morph.js";
 
 // The pool clock is a split-hemisphere dial with now at the top. The left half
 // (−12h … now) shows the past 12 h of traffic. The right half (0% … 100%) shows
@@ -63,6 +64,22 @@ function winTint(a, w, healthy) {
 }
 
 const clockStates = new WeakMap();
+const reducedMotion = () => typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches;
+let clipSeq = 0;
+
+function arcOffset(left) {
+  if (!(left > 0)) return "101";
+  return (100 - Math.max(0.8, Math.min(100, left * 100))).toFixed(2);
+}
+
+function trafficSignature(quarters, colors) {
+  const cSig = [...colors].map(([k, v]) => `${k}=${v}`).join(",");
+  const qSig = quarters.slice(-48).map(q => {
+    const parts = Object.entries(q.attempts || {}).filter(([, n]) => n > 0).map(([k, n]) => `${k}=${n}`).join(",");
+    return `${q.t}:${parts}`;
+  }).join("|");
+  return `${cSig}#${qSig}`;
+}
 
 function accountTooltip(item, liveRec, t0) {
   const { a, ws } = item;
@@ -248,26 +265,77 @@ function ringLabel(a, r, size) {
 function ringBand(r, width, a, w, healthyColor, cls, withGlow = false) {
   const left = leftOf(w);
   const tint = winTint(a, w, healthyColor);
-  const out = [s("path", { class: "clk-track", d: arc(r, 0, 12), fill: "none", style: { stroke: "var(--ring-track)" }, "stroke-width": f2(width) })];
-  if (left > 0) {
-    const d = arc(r, 0, Math.max(0.1, left * 12));
-    if (withGlow) {
-      out.push(s("path", { class: "clk-arc-glow", d, fill: "none", style: { stroke: tint }, "stroke-width": f2(width + 3.6) }));
-    }
-    out.push(s("path", { class: `clk-arc ${cls}`, d, fill: "none", style: { stroke: tint }, "stroke-width": f2(width) }));
-    if (withGlow) {
-      out.push(s("path", {
-        class: "clk-arc-flow",
-        d,
-        pathLength: "100",
-        fill: "none",
-        "stroke-width": f2(Math.max(2, width - 1.4)),
-        "stroke-linecap": "butt",
-        "aria-hidden": "true",
-      }));
+  const fullD = arc(r, 0, 12);
+  const off = arcOffset(left);
+  const vis = left > 0 ? "visible" : "hidden";
+  const track = s("path", { class: "clk-track", d: fullD, fill: "none", style: { stroke: "var(--ring-track)" }, "stroke-width": f2(width) });
+  const glow = withGlow
+    ? s("path", {
+      class: "clk-arc-glow",
+      d: fullD,
+      pathLength: "100",
+      fill: "none",
+      "stroke-dasharray": "100 102",
+      visibility: vis,
+      style: { stroke: tint, strokeDashoffset: off },
+      "stroke-width": f2(width + 3.6),
+    })
+    : null;
+  const main = s("path", {
+    class: `clk-arc ${cls}`,
+    d: fullD,
+    pathLength: "100",
+    fill: "none",
+    "stroke-dasharray": "100 102",
+    visibility: vis,
+    style: { stroke: tint, strokeDashoffset: off },
+    "stroke-width": f2(width),
+  });
+  const flowD = withGlow && left > 0 ? arc(r, 0, Math.max(0.1, left * 12)) : "";
+  const flow = withGlow
+    ? s("path", {
+      class: "clk-arc-flow",
+      d: flowD,
+      pathLength: "100",
+      fill: "none",
+      visibility: vis,
+      "stroke-width": f2(Math.max(2, width - 1.4)),
+      "stroke-linecap": "butt",
+      "aria-hidden": "true",
+    })
+    : null;
+  const nodes = [track, glow, main, flow].filter(Boolean);
+  return { nodes, ref: { r, healthyColor, glow, main, flow, off, tint, vis, flowD } };
+}
+
+function patchRingBand(ref, a, w) {
+  const left = leftOf(w);
+  const tint = winTint(a, w, ref.healthyColor);
+  const off = arcOffset(left);
+  const vis = left > 0 ? "visible" : "hidden";
+  if (off !== ref.off) {
+    ref.main.style.strokeDashoffset = off;
+    if (ref.glow) ref.glow.style.strokeDashoffset = off;
+    ref.off = off;
+  }
+  if (tint !== ref.tint) {
+    ref.main.style.stroke = tint;
+    if (ref.glow) ref.glow.style.stroke = tint;
+    ref.tint = tint;
+  }
+  if (vis !== ref.vis) {
+    ref.main.setAttribute("visibility", vis);
+    ref.glow?.setAttribute("visibility", vis);
+    ref.flow?.setAttribute("visibility", vis);
+    ref.vis = vis;
+  }
+  if (ref.flow) {
+    const flowD = left > 0 ? arc(ref.r, 0, Math.max(0.1, left * 12)) : "";
+    if (flowD !== ref.flowD) {
+      ref.flow.setAttribute("d", flowD);
+      ref.flowD = flowD;
     }
   }
-  return out;
 }
 
 function rings(items, st) {
@@ -283,14 +351,16 @@ function rings(items, st) {
     const rMain = sub ? rMid + pairH / 2 - mainW / 2 : rMid;
     const rSub = rMid - pairH / 2 + subW / 2;
 
+    const mainBand = ringBand(rMain, mainW, a, primary, "var(--ok)", "clk-arc-main", true);
+    const subBand = sub ? ringBand(rSub, subW, a, sub, "var(--accent)", "clk-arc-sub", false) : null;
+    const lbl = ringLabel(a, rMid, size);
+
     const parts = [
       s("path", { class: "clk-hit", d: arc(rMid, 0, 12), fill: "none", stroke: "transparent", "stroke-width": f2(Math.max(pitch, 13)) }),
-      ...ringBand(rMain, mainW, a, primary, "var(--ok)", "clk-arc-main", true),
+      ...mainBand.nodes,
+      ...(subBand ? subBand.nodes : []),
+      lbl,
     ];
-    if (sub) {
-      parts.push(...ringBand(rSub, subW, a, sub, "var(--accent)", "clk-arc-sub", false));
-    }
-    parts.push(ringLabel(a, rMid, size));
 
     const ringG = s("g", {
       class: "clk-ring",
@@ -323,20 +393,44 @@ function rings(items, st) {
     });
 
     st.ringByAlias.set(a.alias, ringG);
+    st.ringRefs.set(a.alias, {
+      mainBand: mainBand.ref,
+      subBand: subBand ? subBand.ref : null,
+      labelEl: lbl,
+      labelFill: a.state === "cooling" ? "var(--warn)" : "var(--ring-label)",
+    });
     kids.push(ringG);
   });
   return kids;
 }
 
-function winLine(w, t0, sub = false) {
+const resetKeyOf = w => (w.reset ? `reset:${w.resets_at || ""}` : `at:${w.resets_at || ""}`);
+
+function patchWinLine(ref, w, t0) {
   const level = windowLevel(w);
-  const pctCls = level === "out" ? "bad" : level === "low" ? "warn" : null;
+  ref.pctEl.classList.toggle("bad", level === "out");
+  ref.pctEl.classList.toggle("warn", level === "low");
+  const left = leftOf(w);
+  morphNumber(ref.pctEl, pct(left), Math.round((left ?? 0) * 100), { duration: 240 });
   const soon = !w.reset && w.resets_at && ms(w.resets_at) - t0 <= 12 * HOUR;
-  const rst = resetsIn(w);
-  return h("div.clk-win", { class: sub ? "clk-sub" : null },
+  ref.rstEl.classList.toggle("soon", !!soon);
+  const rk = resetKeyOf(w);
+  if (ref.rstKey !== rk) {
+    ref.rstKey = rk;
+    fill(ref.rstEl, resetsIn(w) || "");
+  }
+}
+
+function makeWinLine(w, t0, sub = false) {
+  const pctEl = h("span.clk-pct");
+  const rstEl = h("span.clk-rst");
+  const el = h("div.clk-win", { class: sub ? "clk-sub" : null },
     sub ? h("span.clk-tag", shortWinTag(w.name)) : null,
-    h("span.clk-pct", { class: pctCls }, pct(leftOf(w))),
-    h("span.clk-rst", { class: soon ? "soon" : null }, rst || ""));
+    pctEl,
+    rstEl);
+  const ref = { el, pctEl, rstEl, rstKey: null };
+  patchWinLine(ref, w, t0);
+  return ref;
 }
 
 function table(items, t0, st) {
@@ -349,12 +443,14 @@ function table(items, t0, st) {
     h("tbody", items.map(({ a, ws }) => {
       const obsAt = a.quota?.observed_at || a.quota?.polled_at;
       const stale = obsAt && t0 - ms(obsAt) > STALE;
+      const subEl = a.state === "healthy" ? null : h("div.sub", stateSpan(a));
+      const stateKey = a.state === "healthy" ? "healthy" : `${a.state}:${a.cooling_until || ""}`;
       const name = h("td.clk-acct",
         h("div.clk-acct-row",
           glyph(element(a.kind)),
           h("span.clk-alias", a.alias),
           h("i.clk-live-dot", { "aria-hidden": "true" })),
-        a.state === "healthy" ? null : h("div.sub", stateSpan(a)));
+        subEl);
 
       const rowAttrs = {
         class: stale ? "stale click" : "click",
@@ -381,20 +477,100 @@ function table(items, t0, st) {
       };
 
       let tr;
+      let shortRef = null;
+      let longRef = null;
+      let extraRefs = [];
       if (!ws.length) {
         tr = h("tr", rowAttrs, name, h("td.dim.n.clk-q", { colspan: 2 }, "no quota reading"));
       } else {
         const { shortWin, longWin, extraWins } = splitWindows(ws, t0);
+        shortRef = shortWin ? makeWinLine(shortWin, t0, false) : null;
+        longRef = longWin ? makeWinLine(longWin, t0, false) : null;
+        extraRefs = extraWins.map(w => makeWinLine(w, t0, true));
         const cell5h = h("td.n.clk-q.clk-5h",
-          shortWin ? winLine(shortWin, t0, false) : h("div.clk-win.clk-none", h("span.dim", "—")));
+          shortRef ? shortRef.el : h("div.clk-win.clk-none", h("span.dim", "—")));
         const cell7d = h("td.n.clk-q.clk-7d",
-          longWin ? winLine(longWin, t0, false) : (!extraWins.length ? h("div.clk-win.clk-none", h("span.dim", "—")) : null),
-          extraWins.map(w => winLine(w, t0, true)));
+          longRef ? longRef.el : (!extraRefs.length ? h("div.clk-win.clk-none", h("span.dim", "—")) : null),
+          extraRefs.map(r => r.el));
         tr = h("tr", rowAttrs, name, cell5h, cell7d);
       }
       st.rowByAlias.set(a.alias, tr);
+      st.rowRefs.set(a.alias, { tr, nameTd: name, subEl, stateKey, shortRef, longRef, extraRefs });
       return tr;
     })));
+}
+
+function patchTableRow(ref, item, t0) {
+  const { a, ws } = item;
+  const obsAt = a.quota?.observed_at || a.quota?.polled_at;
+  ref.tr.classList.toggle("stale", !!(obsAt && t0 - ms(obsAt) > STALE));
+  const stateKey = a.state === "healthy" ? "healthy" : `${a.state}:${a.cooling_until || ""}`;
+  if (stateKey !== ref.stateKey) {
+    ref.stateKey = stateKey;
+    ref.subEl?.remove();
+    ref.subEl = a.state === "healthy" ? null : h("div.sub", stateSpan(a));
+    if (ref.subEl) ref.nameTd.append(ref.subEl);
+  }
+  if (!ws.length) return;
+  const { shortWin, longWin, extraWins } = splitWindows(ws, t0);
+  if (ref.shortRef && shortWin) patchWinLine(ref.shortRef, shortWin, t0);
+  if (ref.longRef && longWin) patchWinLine(ref.longRef, longWin, t0);
+  extraWins.forEach((w, idx) => {
+    if (ref.extraRefs[idx]) patchWinLine(ref.extraRefs[idx], w, t0);
+  });
+}
+
+function settleHub(st) {
+  if (st.hubTimer) {
+    clearTimeout(st.hubTimer);
+    st.hubTimer = 0;
+  }
+  if (!st.hubNumG) return;
+  st.hubNumG.classList.remove("is-anim");
+  for (const out of st.hubNumG.querySelectorAll(".clk-hub-out")) out.remove();
+  if (st.hubCur) {
+    st.hubCur.style.transform = "";
+    st.hubCur.style.opacity = "";
+  }
+}
+
+function updateHubNum(st, healthy, total) {
+  const text = `${healthy}/${total}`;
+  const aria = `Pool clock: ${healthy} of ${total} accounts ready`;
+  if (st.svg.getAttribute("aria-label") !== aria) st.svg.setAttribute("aria-label", aria);
+  if (text === st.hubText) return;
+  settleHub(st);
+  if (reducedMotion() || document.hidden || !st.hubCur || st.hubHealthy == null) {
+    st.hubCur.textContent = text;
+    st.hubText = text;
+    st.hubHealthy = healthy;
+    return;
+  }
+  const dir = healthy > st.hubHealthy ? 1 : healthy < st.hubHealthy ? -1 : 1;
+  const out = st.hubCur;
+  out.setAttribute("class", "clk-hub-out");
+  out.style.transform = "translateY(0px)";
+  out.style.opacity = "1";
+  const cur = s("text", { class: "clk-hub-cur", x: C, y: C - 1.5, "text-anchor": "middle" }, text);
+  cur.style.transform = `translateY(${dir * 15}px)`;
+  cur.style.opacity = "0";
+  st.hubNumG.append(cur);
+  void st.svg.getBoundingClientRect();
+  st.hubNumG.classList.add("is-anim");
+  out.style.transform = `translateY(${-dir * 15}px)`;
+  out.style.opacity = "0";
+  cur.style.transform = "translateY(0px)";
+  cur.style.opacity = "1";
+  st.hubCur = cur;
+  st.hubText = text;
+  st.hubHealthy = healthy;
+  st.hubTimer = setTimeout(() => settleHub(st), 340);
+}
+
+function itemRowSig(it, t0) {
+  if (!it.ws.length) return `${it.a.alias}:${it.a.kind}:empty`;
+  const { shortWin, longWin, extraWins } = splitWindows(it.ws, t0);
+  return `${it.a.alias}:${it.a.kind}:${shortWin ? 1 : 0}:${longWin ? 1 : 0}:${extraWins.map(w => w.name).join(",")}`;
 }
 
 // legend explains the dial; rest are the accounts it leaves out.
@@ -479,6 +655,59 @@ export function setPoolLive(el, activeMap) {
 
 export function drawClock(el, { quarters, colors, accounts, active }) {
   const prev = clockStates.get(el);
+  const t0 = now();
+  const byTight = ranked(accounts, t0);
+  const able = byTight.filter(onDial);
+  const dialed = able.slice(0, MAX_RINGS).sort(cmpProvider);
+  const rest = able.slice(MAX_RINGS);
+  const items = [...byTight].sort(cmpProvider);
+  const healthy = accounts.filter(a => a.state === "healthy").length;
+
+  const dialedSig = dialed.map(it => `${it.a.alias}:${it.sub ? 1 : 0}`).join("|");
+  const tableSig = items.map(it => itemRowSig(it, t0)).join("|");
+  const tSig = trafficSignature(quarters, colors);
+
+  if (prev && prev.svg?.isConnected && prev.dialedSig === dialedSig && prev.tableSig === tableSig) {
+    prev.t0 = t0;
+    prev.itemByAlias = new Map(items.map(it => [it.a.alias, it]));
+    prev.activeMap = active instanceof Map ? active : new Map();
+
+    if (tSig !== prev.trafficSig) {
+      const t = traffic(quarters, colors, el);
+      prev.trafficG.replaceChildren(...t.kids);
+      prev.trafficMax = t.max;
+      prev.trafficSig = tSig;
+    }
+
+    for (const it of dialed) {
+      const ref = prev.ringRefs.get(it.a.alias);
+      if (!ref) continue;
+      patchRingBand(ref.mainBand, it.a, it.primary);
+      if (ref.subBand && it.sub) patchRingBand(ref.subBand, it.a, it.sub);
+      const fillCol = it.a.state === "cooling" ? "var(--warn)" : "var(--ring-label)";
+      if (fillCol !== ref.labelFill) {
+        ref.labelEl.style.fill = fillCol;
+        ref.labelFill = fillCol;
+      }
+    }
+
+    updateHubNum(prev, healthy, accounts.length);
+
+    for (const it of items) {
+      const rowRef = prev.rowRefs.get(it.a.alias);
+      if (rowRef) patchTableRow(rowRef, it, t0);
+    }
+
+    const nextLegend = legend(prev.trafficMax, items, dialed, rest, t0);
+    prev.legendEl.replaceWith(nextLegend);
+    prev.legendEl = nextLegend;
+
+    setPoolLive(el, prev.activeMap);
+    return;
+  }
+
+  if (prev?.hubTimer) clearTimeout(prev.hubTimer);
+
   const focusedEl = el.contains(document.activeElement)
     ? document.activeElement?.closest?.("[data-account]")
     : null;
@@ -488,44 +717,63 @@ export function drawClock(el, { quarters, colors, accounts, active }) {
     ? { alias: prev.hoveredAlias, x: prev.lastX, y: prev.lastY }
     : null;
 
-  const t0 = now();
-  const byTight = ranked(accounts, t0);
-  const able = byTight.filter(onDial);
-  const dialed = able.slice(0, MAX_RINGS).sort(cmpProvider);
-  const rest = able.slice(MAX_RINGS);
-  const items = [...byTight].sort(cmpProvider);
-  const healthy = accounts.filter(a => a.state === "healthy").length;
-
   const st = {
     el,
     t0,
+    dialedSig,
+    tableSig,
+    trafficSig: tSig,
+    trafficMax: 0,
+    trafficG: null,
+    svg: null,
     ringByAlias: new Map(),
+    ringRefs: new Map(),
     rowByAlias: new Map(),
+    rowRefs: new Map(),
     itemByAlias: new Map(items.map(it => [it.a.alias, it])),
     activeMap: active instanceof Map ? active : new Map(),
     hubGroup: null,
+    hubNumG: null,
+    hubCur: null,
+    hubText: `${healthy}/${accounts.length}`,
+    hubHealthy: healthy,
+    hubTimer: 0,
+    legendEl: null,
     hoveredAlias: null,
     lastX: 0,
     lastY: 0,
   };
 
   const t = traffic(quarters, colors, el);
+  st.trafficMax = t.max;
+  st.trafficG = s("g", { class: "clk-traffic" }, t.kids);
+
+  const clipId = `clk-hub-clip-${++clipSeq}`;
+  const defs = s("defs", null, s("clipPath", { id: clipId }, s("rect", { x: C - 22, y: C - 16, width: 44, height: 19 })));
+  const hubCur = s("text", { class: "clk-hub-cur", x: C, y: C - 1.5, "text-anchor": "middle" }, st.hubText);
+  const hubNumG = s("g", { class: "clk-hub-num", "clip-path": `url(#${clipId})` }, hubCur);
   const hubGroup = s("g", { class: "clk-hub" },
     s("circle", { class: "clk-hub-glow", cx: C, cy: C, r: 26.5, fill: "none" }),
     s("circle", { class: "clk-hub-bg", cx: C, cy: C, r: 24 }),
-    s("text", { x: C, y: C - 1.5, "text-anchor": "middle", style: { fill: "var(--text)" }, "font-size": 14 }, `${healthy}/${accounts.length}`),
+    hubNumG,
     label(C, C + 10.5, "ready", { "font-size": 8.5 }));
   st.hubGroup = hubGroup;
+  st.hubNumG = hubNumG;
+  st.hubCur = hubCur;
 
   const svg = s("svg", { viewBox: "0 0 340 340", role: "img", "aria-label": `Pool clock: ${healthy} of ${accounts.length} accounts ready` },
-    dial(), t.kids, rings(dialed, st),
+    defs, dial(), st.trafficG, rings(dialed, st),
     s("line", { x1: C, y1: C - 24, x2: C, y2: 18, style: { stroke: "var(--accent)" }, "stroke-width": 1.5 }),
     label(C, 13, "now", { style: { fill: "var(--accent)" } }),
     hubGroup);
+  st.svg = svg;
+
+  const legendEl = legend(t.max, items, dialed, rest, t0);
+  st.legendEl = legendEl;
 
   // The table scrolls on its own; a redraw keeps its place.
   const top = el.querySelector(".tbl")?.scrollTop || 0;
-  fill(el, svg, h("div.key", h("div.tbl", table(items, t0, st)), legend(t.max, items, dialed, rest, t0)));
+  fill(el, svg, h("div.key", h("div.tbl", table(items, t0, st)), legendEl));
   el.querySelector(".tbl").scrollTop = top;
   clockStates.set(el, st);
   setPoolLive(el, st.activeMap);

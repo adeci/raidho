@@ -1,7 +1,7 @@
 import { $, h, fill, tick, showView, element } from "./dom.js";
 import { get, post, query, conn, onConn } from "./api.js";
 import { setServerNow, ago, span } from "./fmt.js";
-import { activitySpan, initActivitySpan, initActivityMetric, initUsagePanel, usageSeriesParams, renderOverview, renderUsageSeries, renderSide, setInFlight } from "./overview.js";
+import { activitySpan, initActivitySpan, initActivityMetric, initUsagePanel, usageSeriesParams, renderOverview, renderUsageSeries, renderSide, setInFlight, setFeedLive } from "./overview.js";
 import { accountsTable, modelsTable, keysTable, keyLabels, learn, elOf, formatQuotaRefresh } from "./tables.js";
 import { Feed } from "./feed.js";
 import { UsageView, RequestsView } from "./usage.js";
@@ -225,9 +225,12 @@ async function refresh() {
 // Age goes in the tooltip: a ticking "updated 3s ago" only distracts.
 function connState() {
   const el = $("#conn");
-  el.className = "conn " + (conn.error ? "down" : conn.at ? "ok" : "");
-  el.textContent = conn.error ? "disconnected" : conn.at ? "live" : "connecting";
-  el.title = conn.error || (conn.at ? `updated ${span(Date.now() - conn.at)} ago` : "");
+  const cls = "conn " + (conn.error ? "down" : conn.at ? "ok" : "");
+  const txt = conn.error ? "disconnected" : conn.at ? "live" : "connecting";
+  const tip = conn.error || (conn.at ? `updated ${span(Date.now() - conn.at)} ago` : "");
+  if (el.className !== cls) el.className = cls;
+  if (el.textContent !== txt) el.textContent = txt;
+  if (el.title !== tip) el.title = tip;
 }
 
 onConn(connState);
@@ -246,7 +249,7 @@ initUsagePanel(async () => {
     fill(el, `Could not load usage: ${e.message}`);
   }
 });
-feed = new Feed($("#feed"), $("#feed-em"), setInFlight);
+feed = new Feed($("#feed"), $("#feed-em"), setInFlight, setFeedLive);
 for (const btn of document.querySelectorAll("[data-refresh-quota]")) btn.addEventListener("click", refreshQuotas);
 document.addEventListener("keydown", e => {
   const search = searches[view()];

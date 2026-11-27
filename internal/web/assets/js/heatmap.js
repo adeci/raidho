@@ -2,6 +2,7 @@ import { $, h, fill } from "./dom.js";
 import { get, query } from "./api.js";
 import { int, plural, tok, usd, money, now } from "./fmt.js";
 import { showTooltip, hideTooltip } from "./spline.js";
+import { morphNumber } from "./morph.js";
 
 const METRIC_KEY = "raidho-heatmap-metric";
 const METRICS = [["cost", "$"], ["tokens", "tok"]];
@@ -144,6 +145,7 @@ export class Heatmap {
     this.ctrl = null;
     this.gen = 0;
     this.error = false;
+    this.summaryRefs = null;
 
     if (this.metricEl) {
       fill(this.metricEl, METRICS.map(([val, text]) => h("button", {
@@ -312,16 +314,50 @@ export class Heatmap {
 
     if (this.summaryEl) {
       if (!this.data) {
+        this.summaryRefs = null;
         fill(this.summaryEl, this.error ? h("span.warn", "unavailable") : null);
         return;
       }
-      let summary;
-      if (activeDays === 0) summary = "0 active days";
-      else if (metric === "tokens") summary = `${plural(activeDays, "active day")} · ${tok(totalTokens)} tok`;
-      else if (totalCost > 0) summary = `${plural(activeDays, "active day")} · ${usd(totalCost)} total`;
-      else if (totalUnpriced > 0) summary = `${plural(activeDays, "active day")} · unpriced`;
-      else summary = `${plural(activeDays, "active day")} · $0 total`;
-      fill(this.summaryEl, summary, this.error ? h("span.warn", " · stale") : null);
+      if (!this.summaryRefs || !this.summaryRefs.daysEl.isConnected) {
+        const daysEl = h("span");
+        const daysLbl = document.createTextNode("");
+        const valEl = h("span");
+        const valUnit = document.createTextNode("");
+        const metricWrap = h("span", " · ", valEl, valUnit);
+        const staleEl = h("span.warn", { hidden: true }, " · stale");
+        fill(this.summaryEl, daysEl, daysLbl, metricWrap, staleEl);
+        this.summaryRefs = { daysEl, daysLbl, metricWrap, valEl, valUnit, staleEl };
+      }
+      const r = this.summaryRefs;
+      morphNumber(r.daysEl, int(activeDays), activeDays);
+      const dLbl = activeDays === 1 ? " active day" : " active days";
+      if (r.daysLbl.nodeValue !== dLbl) r.daysLbl.nodeValue = dLbl;
+      r.metricWrap.hidden = activeDays === 0;
+      if (activeDays > 0) {
+        let valTxt;
+        let valNum;
+        let unitTxt;
+        if (metric === "tokens") {
+          valTxt = tok(totalTokens);
+          valNum = totalTokens;
+          unitTxt = " tok";
+        } else if (totalCost > 0) {
+          valTxt = usd(totalCost);
+          valNum = totalCost;
+          unitTxt = " total";
+        } else if (totalUnpriced > 0) {
+          valTxt = "unpriced";
+          valNum = NaN;
+          unitTxt = "";
+        } else {
+          valTxt = "$0";
+          valNum = 0;
+          unitTxt = " total";
+        }
+        morphNumber(r.valEl, valTxt, valNum);
+        if (r.valUnit.nodeValue !== unitTxt) r.valUnit.nodeValue = unitTxt;
+      }
+      r.staleEl.hidden = !this.error;
     }
   }
 

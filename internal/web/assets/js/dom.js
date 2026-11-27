@@ -87,10 +87,15 @@ export function tick(root = document) {
   let done = false;
   for (const el of root.querySelectorAll("[data-until]")) {
     const text = el.dataset.done && ms(el.dataset.until) <= now() ? el.dataset.done : el.dataset.prefix + until(el.dataset.until);
-    if (text === el.dataset.done && el.textContent !== text) done = true;
-    el.textContent = text;
+    if (el.textContent !== text) {
+      if (text === el.dataset.done) done = true;
+      el.textContent = text;
+    }
   }
-  for (const el of root.querySelectorAll("[data-since]")) el.textContent = span(now() - ms(el.dataset.since));
+  for (const el of root.querySelectorAll("[data-since]")) {
+    const text = span(now() - ms(el.dataset.since));
+    if (el.textContent !== text) el.textContent = text;
+  }
   return done;
 }
 

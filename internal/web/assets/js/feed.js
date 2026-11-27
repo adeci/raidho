@@ -11,7 +11,16 @@ const ENSURE_STALE_MS = 20_000;
 const RECONCILE_STALE_MS = 15_000;
 const RETRY_BASE_MS = 1000;
 const RETRY_MAX_MS = 15_000;
+const STALE_GRACE_MS = 3000;
 const OUTCOME_CLASS = { completed: "ok", client_closed: "dim", incomplete: "warn", truncated: "warn" };
+
+function activeSig(map) {
+  if (!map.size) return "";
+  return [...map.entries()]
+    .sort((a, b) => a[0].localeCompare(b[0]))
+    .map(([k, v]) => `${k}:${v.waiting}:${v.streaming}`)
+    .join(";");
+}
 
 // state is waiting or streaming while in flight, then the outcome, led by
 // the status when it is an error and replaced by the error code if any.
@@ -59,22 +68,27 @@ const detail = a => [
 // latest first. onInFlight receives the live count of in-flight attempts on
 // each snapshot, start and end event.
 export class Feed {
-  constructor(body, em, onInFlight) {
+  constructor(body, em, onInFlight, onLiveState) {
     this.body = body;
     this.em = em;
     this.onInFlight = onInFlight;
+    this.onLiveState = onLiveState;
     this.rows = new Map();
     this.es = null;
     this.retryTimer = 0;
     this.watchTimer = 0;
+    this.staleTimer = 0;
     this.retry = RETRY_BASE_MS;
     this.state = "connecting";
+    this.live = false;
     this.lastSeen = 0;
     this.lastEventSeq = 0;
     this.connectedAt = 0;
     this.missedMismatch = 0;
     this.lastAttempts = null;
     this.lastCheckedEventSeq = 0;
+    this.lastCount = null;
+    this.lastActiveSig = null;
     this.closed = false;
     this._onPageHide = () => this.close();
     this._onPageShow = e => {
@@ -89,6 +103,33 @@ export class Feed {
     this.connect();
   }
 
+  isLive() {
+    return this.live;
+  }
+
+  setLive(flag) {
+    const next = !!flag;
+    if (this.live === next) return;
+    this.live = next;
+    this.onLiveState?.(next);
+  }
+
+  clearStaleTimer() {
+    if (!this.staleTimer) return;
+    clearTimeout(this.staleTimer);
+    this.staleTimer = 0;
+  }
+
+  emitInFlight() {
+    const n = this.inFlight();
+    const active = this.activeAccounts();
+    const sig = activeSig(active);
+    if (n === this.lastCount && sig === this.lastActiveSig) return;
+    this.lastCount = n;
+    this.lastActiveSig = sig;
+    this.onInFlight?.(n, active);
+  }
+
   startWatch() {
     if (this.watchTimer) return;
     this.watchTimer = setInterval(() => this.check(), WATCH_MS);
@@ -100,10 +141,18 @@ export class Feed {
     this.retryTimer = 0;
     clearInterval(this.watchTimer);
     this.watchTimer = 0;
+    this.clearStaleTimer();
+    this.setLive(false);
+    this.lastCount = null;
+    this.lastActiveSig = null;
     if (this.es) {
       this.es.close();
       this.es = null;
     }
+  }
+
+  stop() {
+    this.close();
   }
 
   inFlight() {
@@ -141,6 +190,7 @@ export class Feed {
       if (es !== this.es || this.closed) return;
       let snap;
       try { snap = JSON.parse(e.data); } catch { return; }
+      this.clearStaleTimer();
       this.retry = RETRY_BASE_MS;
       this.state = "ok";
       this.lastSeen = Date.now();
@@ -153,7 +203,8 @@ export class Feed {
       // Both lists come oldest first.
       for (const a of [...(snap.in_flight || []), ...(snap.recent || [])]) this.put(a, false);
       this.status();
-      this.onInFlight?.(this.inFlight(), this.activeAccounts());
+      this.setLive(true);
+      this.emitInFlight();
     });
     es.addEventListener("ping", e => {
       if (es !== this.es || this.closed) return;
@@ -170,8 +221,9 @@ export class Feed {
         try { a = JSON.parse(e.data); } catch { return; }
         this.lastSeen = Date.now();
         this.lastEventSeq++;
+        if (type === "start" && this.rows.get(a.id)?.entry.in_flight) return;
         this.put(a, true);
-        this.onInFlight?.(this.inFlight(), this.activeAccounts());
+        this.emitInFlight();
       });
     }
     es.addEventListener("error", () => {
@@ -196,7 +248,16 @@ export class Feed {
     }
     this.state = "reconnecting";
     this.status();
-    this.onInFlight?.(0, new Map());
+    if (!this.staleTimer) {
+      this.staleTimer = setTimeout(() => {
+        this.staleTimer = 0;
+        if (this.closed || this.state === "ok") return;
+        this.setLive(false);
+        this.lastCount = 0;
+        this.lastActiveSig = "";
+        this.onInFlight?.(0, new Map());
+      }, STALE_GRACE_MS);
+    }
     const delay = this.retry;
     this.retry = Math.min(this.retry * 2, RETRY_MAX_MS);
     this.retryTimer = setTimeout(() => {

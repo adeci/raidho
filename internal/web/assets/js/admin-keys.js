@@ -2,6 +2,7 @@ import { $, h, fill, copy } from "./dom.js";
 import { get, post } from "./api.js";
 import { int, plural, stamp, ago } from "./fmt.js";
 import { allowText, costCell, keyCell, revokedDrawer, emptyRow } from "./tables.js";
+import { morphNumber } from "./morph.js";
 
 const path = name => `/api/admin/keys/${encodeURIComponent(name)}`;
 // No rules, or "all", allow every model.
@@ -20,10 +21,14 @@ function fmtBytes(n) {
   return u === 0 ? `${Math.round(v)} B` : `${v >= 100 ? Math.round(v) : v.toFixed(1)} ${units[u]}`;
 }
 
+let capCache = null;
+let scrubCache = null;
+
 function renderCaptureStats(stats) {
   const el = $("#capture-stats");
   if (!el) return;
   if (!stats || typeof stats !== "object" || typeof stats.captures !== "number") {
+    capCache = null;
     el.title = "";
     fill(el);
     return;
@@ -34,21 +39,31 @@ function renderCaptureStats(stats) {
   const db = Number(stats.db_bytes) || 0;
   const dropped = Math.max(0, Math.round(Number(stats.dropped) || 0));
 
-  const parts = ["Captures: ", h("b", int(captures))];
-  if (captures > 0) {
-    const shownBytes = stored > 0 ? stored : db;
-    if (shownBytes > 0) {
-      let sizeTxt = ` · ${fmtBytes(shownBytes)} stored`;
-      if (raw > 0 && stored > 0) {
-        const ratio = raw / stored;
-        if (ratio >= 1.05) sizeTxt += ` (${ratio >= 100 ? Math.round(ratio) : ratio.toFixed(1)}× dedup)`;
-      }
-      parts.push(sizeTxt);
+  if (!capCache || capCache.el !== el || !capCache.countB.isConnected) {
+    const countB = h("b");
+    const bytesEl = h("span");
+    const ratioEl = h("span");
+    const dedupWrap = h("span", { hidden: true }, " (", ratioEl, " dedup)");
+    const sizeWrap = h("span", { hidden: true }, " · ", bytesEl, " stored", dedupWrap);
+    const dropNum = h("span");
+    const dropWrap = h("span", { hidden: true }, " · ", h("span.warn", dropNum, " dropped"));
+    fill(el, "Captures: ", countB, sizeWrap, dropWrap);
+    capCache = { el, countB, sizeWrap, bytesEl, dedupWrap, ratioEl, dropWrap, dropNum };
+  }
+
+  morphNumber(capCache.countB, int(captures), captures);
+  const shownBytes = captures > 0 ? (stored > 0 ? stored : db) : 0;
+  capCache.sizeWrap.hidden = !(shownBytes > 0);
+  if (shownBytes > 0) {
+    morphNumber(capCache.bytesEl, fmtBytes(shownBytes), shownBytes);
+    const ratio = raw > 0 && stored > 0 ? raw / stored : 0;
+    capCache.dedupWrap.hidden = !(ratio >= 1.05);
+    if (ratio >= 1.05) {
+      morphNumber(capCache.ratioEl, `${ratio >= 100 ? Math.round(ratio) : ratio.toFixed(1)}×`, ratio);
     }
   }
-  if (dropped > 0) {
-    parts.push(" · ", h("span.warn", `${int(dropped)} dropped`));
-  }
+  capCache.dropWrap.hidden = !(dropped > 0);
+  if (dropped > 0) morphNumber(capCache.dropNum, int(dropped), dropped);
 
   const tip = [];
   if (Number.isFinite(stats.blobs)) tip.push(`${int(stats.blobs)} blobs`);
@@ -58,14 +73,50 @@ function renderCaptureStats(stats) {
   if (stats.oldest_at) tip.push(`oldest ${stamp(stats.oldest_at)}`);
   if (stats.newest_at) tip.push(`newest ${stamp(stats.newest_at)}`);
   if (dropped > 0) tip.push(`${int(dropped)} dropped`);
-  el.title = tip.join(" · ");
-  fill(el, ...parts);
+  const tipStr = tip.join(" · ");
+  if (el.title !== tipStr) el.title = tipStr;
+}
+
+function makeScrubSummary() {
+  const reqB = h("b");
+  const reqUnit = document.createTextNode("");
+  const hitB = h("b");
+  const hitUnit = document.createTextNode("");
+  const blkNum = h("span");
+  const blkWrap = h("span", { hidden: true }, " · ", h("span.bad", blkNum, " blocked"));
+  const rulesNum = h("span");
+  const rulesWrap = h("span", { hidden: true }, " (", rulesNum, " rules)");
+  const activeWrap = h("span", "Scrubbed: ", reqB, reqUnit, " · ", hitB, hitUnit, blkWrap, rulesWrap);
+  const idleB = h("b");
+  const idleWrap = h("span", { hidden: true }, "Scrub: ", idleB, " rules");
+  return { activeWrap, idleWrap, reqB, reqUnit, hitB, hitUnit, blkWrap, blkNum, rulesWrap, rulesNum, idleB };
+}
+
+function patchScrubSummary(s, reqs, hits, blocked, rulesEnabled, rulesTotal) {
+  const active = reqs > 0 || hits > 0;
+  s.activeWrap.hidden = !active;
+  s.idleWrap.hidden = active;
+  if (active) {
+    morphNumber(s.reqB, int(reqs), reqs);
+    const rTxt = reqs === 1 ? " req" : " reqs";
+    if (s.reqUnit.nodeValue !== rTxt) s.reqUnit.nodeValue = rTxt;
+    morphNumber(s.hitB, int(hits), hits);
+    const hTxt = hits === 1 ? " hit" : " hits";
+    if (s.hitUnit.nodeValue !== hTxt) s.hitUnit.nodeValue = hTxt;
+    s.blkWrap.hidden = !(blocked > 0);
+    if (blocked > 0) morphNumber(s.blkNum, int(blocked), blocked);
+    s.rulesWrap.hidden = !(rulesTotal > 0);
+    if (rulesTotal > 0) morphNumber(s.rulesNum, `${int(rulesEnabled)}/${int(rulesTotal)}`, rulesEnabled);
+  } else {
+    morphNumber(s.idleB, rulesTotal > 0 ? `${int(rulesEnabled)}/${int(rulesTotal)}` : "0", rulesEnabled);
+  }
 }
 
 function renderScrubStats(stats) {
   const el = $("#scrub-stats");
   if (!el) return;
   if (!stats || typeof stats !== "object" || (typeof stats.rules_total !== "number" && typeof stats.month_hits !== "number" && typeof stats.today_hits !== "number")) {
+    scrubCache = null;
     fill(el);
     return;
   }
@@ -82,16 +133,6 @@ function renderScrubStats(stats) {
   const reqs = monthReqs || todayReqs;
   const hits = monthHits || todayHits;
   const blocked = blockedMonth || blockedToday;
-  const parts = reqs > 0 || hits > 0
-    ? [
-      "Scrubbed: ",
-      h("b", int(reqs)), reqs === 1 ? " req" : " reqs",
-      " · ",
-      h("b", int(hits)), hits === 1 ? " hit" : " hits",
-      ...(blocked > 0 ? [" · ", h("span.bad", `${int(blocked)} blocked`)] : []),
-      ...(rulesTotal > 0 ? [` (${int(rulesEnabled)}/${int(rulesTotal)} rules)`] : []),
-    ]
-    : ["Scrub: ", h("b", rulesTotal > 0 ? `${int(rulesEnabled)}/${int(rulesTotal)}` : "0"), " rules"];
 
   const tip = [
     `today: ${plural(todayReqs, "req")}, ${plural(todayHits, "hit")}${blockedToday > 0 ? ` (${int(blockedToday)} blocked)` : ""}`,
@@ -99,33 +140,63 @@ function renderScrubStats(stats) {
     rulesTotal > 0 ? `${int(rulesEnabled)}/${int(rulesTotal)} rules enabled` : null,
   ].filter(Boolean).join(" · ");
 
-  if (!byRule.length) {
-    fill(el, h("span", { title: tip }, ...parts));
-    return;
+  const mode = byRule.length ? "drawer" : "plain";
+  if (!scrubCache || scrubCache.el !== el || scrubCache.mode !== mode || !scrubCache.root.isConnected) {
+    const sum = makeScrubSummary();
+    if (mode === "plain") {
+      const root = h("span", { title: tip }, sum.activeWrap, sum.idleWrap);
+      fill(el, root);
+      scrubCache = { el, mode, root, tipEl: root, sum, tbody: null, ruleSig: "", rows: null };
+    } else {
+      const tipEl = h("summary", { title: tip }, sum.activeWrap, sum.idleWrap);
+      const tbody = h("tbody");
+      const tbl = h("table", h("thead", h("tr", h("th", "rule"), h("th.n", "hits"), h("th.n", "blocked"))), tbody);
+      const root = h("details.scrub-drawer", {
+        open: scrubRulesOpen,
+        ontoggle: e => { scrubRulesOpen = e.currentTarget.open; },
+        onkeydown: e => {
+          if (e.key === "Escape") {
+            e.currentTarget.open = false;
+            scrubRulesOpen = false;
+          }
+        },
+      }, tipEl, h("div.scrub-pop", tbl));
+      fill(el, root);
+      scrubCache = { el, mode, root, tipEl, sum, tbody, ruleSig: "", rows: [] };
+    }
   }
 
+  if (scrubCache.tipEl.title !== tip) scrubCache.tipEl.title = tip;
+  patchScrubSummary(scrubCache.sum, reqs, hits, blocked, rulesEnabled, rulesTotal);
+
+  if (mode !== "drawer") return;
+
   const sorted = [...byRule].sort((a, b) => (Number(b.hits) || 0) - (Number(a.hits) || 0) || (Number(b.blocked) || 0) - (Number(a.blocked) || 0) || a.rule.localeCompare(b.rule));
-  const tbl = h("table",
-    h("thead", h("tr", h("th", "rule"), h("th.n", "hits"), h("th.n", "blocked"))),
-    h("tbody", sorted.map(r => {
+  const ruleSig = sorted.map(r => r.rule).join("\0");
+  if (scrubCache.ruleSig === ruleSig && scrubCache.rows.length === sorted.length) {
+    sorted.forEach((r, i) => {
       const hCnt = Math.max(0, Math.round(Number(r.hits) || 0));
       const bCnt = Math.max(0, Math.round(Number(r.blocked) || 0));
-      return h("tr",
-        h("td.m", r.rule),
-        h("td.n", int(hCnt)),
-        h("td.n", { class: bCnt > 0 ? "bad" : "dim" }, int(bCnt)));
-    })));
-
-  fill(el, h("details.scrub-drawer", {
-    open: scrubRulesOpen,
-    ontoggle: e => { scrubRulesOpen = e.currentTarget.open; },
-    onkeydown: e => {
-      if (e.key === "Escape") {
-        e.currentTarget.open = false;
-        scrubRulesOpen = false;
-      }
-    },
-  }, h("summary", { title: tip }, ...parts), h("div.scrub-pop", tbl)));
+      const row = scrubCache.rows[i];
+      morphNumber(row.hitTd, int(hCnt), hCnt, { duration: 220 });
+      row.blkTd.classList.toggle("bad", bCnt > 0);
+      row.blkTd.classList.toggle("dim", bCnt === 0);
+      morphNumber(row.blkTd, int(bCnt), bCnt, { duration: 220 });
+    });
+  } else {
+    const rows = sorted.map(r => {
+      const hCnt = Math.max(0, Math.round(Number(r.hits) || 0));
+      const bCnt = Math.max(0, Math.round(Number(r.blocked) || 0));
+      const hitTd = h("td.n");
+      const blkTd = h("td.n", { class: bCnt > 0 ? "bad" : "dim" });
+      morphNumber(hitTd, int(hCnt), hCnt, { duration: 220 });
+      morphNumber(blkTd, int(bCnt), bCnt, { duration: 220 });
+      return { tr: h("tr", h("td.m", r.rule), hitTd, blkTd), hitTd, blkTd };
+    });
+    scrubCache.tbody.replaceChildren(...rows.map(r => r.tr));
+    scrubCache.rows = rows;
+    scrubCache.ruleSig = ruleSig;
+  }
 }
 
 function scrubSelect(k, statusEl, act) {

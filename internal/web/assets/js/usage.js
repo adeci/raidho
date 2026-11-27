@@ -1,10 +1,11 @@
 import { $, h, s, fill, seg } from "./dom.js";
 import { get, query } from "./api.js";
-import { stamp } from "./fmt.js";
+import { int, tok, money, stamp } from "./fmt.js";
 import { usageTable, requestsTable } from "./tables.js";
 import { Combo } from "./pop.js";
 import { rangePicker } from "./range.js";
 import { Heatmap, dayRange, selectedDayFromRange } from "./heatmap.js";
+import { morphNumber } from "./morph.js";
 
 const GROUPS = ["key", "model", "account", "day"];
 const PAGE = 50;
@@ -140,10 +141,56 @@ class Filtered {
   }
 }
 
+function patchUsageRow(rec, g, onPick, dur) {
+  rec.item = g;
+  const pickable = !rec.foot && onPick && !g.label.startsWith("(");
+  rec.onPick = pickable ? onPick : null;
+  rec.tr.classList.toggle("click", !!pickable);
+  morphNumber(rec.reqTd, int(g.requests), g.requests, { duration: dur });
+  morphNumber(rec.attTd, int(g.attempts), g.attempts, { duration: dur });
+  morphNumber(rec.sessTd, int(g.sessions), g.sessions, { duration: dur });
+  morphNumber(rec.inTd, tok(g.input), g.input, { duration: dur });
+  morphNumber(rec.crSpan, tok(g.cache_read), g.cache_read, { duration: dur });
+  const cw = (g.cache_write || 0) + (g.cache_write_long || 0);
+  morphNumber(rec.cwSpan, tok(cw), cw, { duration: dur });
+  morphNumber(rec.outTd, tok(g.output), g.output, { duration: dur });
+  rec.failTd.classList.toggle("bad", !!g.failed);
+  rec.failTd.classList.toggle("dim", !g.failed);
+  morphNumber(rec.failTd, int(g.failed), g.failed, { duration: dur });
+  const costText = !g.attempts ? "—" : money(g.cost_micros, g.unpriced);
+  rec.costSpan.classList.toggle("dim", costText === "—");
+  rec.costSpan.classList.toggle("cost", costText !== "—");
+  morphNumber(rec.costSpan, costText, g.attempts ? g.cost_micros : NaN, { duration: dur });
+  rec.unpDiv.hidden = !g.unpriced;
+  if (g.unpriced) morphNumber(rec.unpNum, int(g.unpriced), g.unpriced, { duration: dur });
+}
+
+function makeUsageRow(g, foot, onPick, dur) {
+  const reqTd = h("td.n");
+  const attTd = h("td.n");
+  const sessTd = h("td.n");
+  const inTd = h("td.n");
+  const crSpan = h("span");
+  const cwSpan = h("span");
+  const cacheTd = h("td.n.dim", crSpan, " / ", cwSpan);
+  const outTd = h("td.n");
+  const failTd = h("td.n");
+  const costSpan = h("span");
+  const unpNum = h("span");
+  const unpDiv = h("div.unpriced", { title: "no price; not in the total", hidden: true }, unpNum, " unpriced");
+  const costTd = h("td.n", costSpan, unpDiv);
+  const rec = { tr: null, foot, item: g, onPick: null, reqTd, attTd, sessTd, inTd, crSpan, cwSpan, outTd, failTd, costSpan, unpDiv, unpNum };
+  rec.tr = h("tr", { onclick: () => rec.onPick?.(rec.item) },
+    h("td.m", foot ? "total" : g.label), reqTd, attTd, sessTd, inTd, cacheTd, outTd, failTd, costTd);
+  patchUsageRow(rec, g, onPick, dur);
+  return rec;
+}
+
 export class UsageView extends Filtered {
   constructor(search, refresh) {
     super("usage", "u", search, refresh);
     this.prevRange = null;
+    this.groupsCache = null;
     this.heatmap = new Heatmap(dayStr => this.pickDay(dayStr));
   }
 
@@ -163,6 +210,41 @@ export class UsageView extends Filtered {
     setParams("usage", { since: "", from, to });
   }
 
+  renderGroups(groups, total, by, onPick) {
+    const el = $("#u-groups");
+    if (!groups.length) {
+      this.groupsCache = null;
+      fill(el, usageTable(groups, total, by, onPick));
+      return;
+    }
+    const keySig = `${by}|${groups.map(g => g.label).join("\0")}`;
+    const c = this.groupsCache;
+    if (c && c.table.isConnected) {
+      if (c.byTh.textContent !== by) c.byTh.textContent = by;
+      if (c.keySig === keySig) {
+        groups.forEach((g, i) => patchUsageRow(c.rows[i], g, onPick, 220));
+      } else {
+        c.rows = groups.map(g => makeUsageRow(g, false, onPick, 220));
+        c.tbody.replaceChildren(...c.rows.map(r => r.tr));
+        c.keySig = keySig;
+      }
+      patchUsageRow(c.foot, total, null, 240);
+      return;
+    }
+    const byTh = h("th", by);
+    const rows = groups.map(g => makeUsageRow(g, false, onPick, 220));
+    const foot = makeUsageRow(total, true, null, 240);
+    const tbody = h("tbody", rows.map(r => r.tr));
+    const table = h("table",
+      h("thead", h("tr", byTh, h("th.n", "requests"), h("th.n", { title: "incl. failovers" }, "attempts"),
+        h("th.n", "sessions"), h("th.n", { title: "excl. cache" }, "in"), h("th.n", "cache r / w"),
+        h("th.n", { title: "incl. reasoning" }, "out"), h("th.n", "failed"), h("th.n", "cost"))),
+      tbody,
+      h("tfoot", foot.tr));
+    fill(el, table);
+    this.groupsCache = { table, byTh, tbody, rows, foot, keySig };
+  }
+
   async load(lists, signal) {
     const p = params();
     const by = p.get("by") || "key";
@@ -175,12 +257,12 @@ export class UsageView extends Filtered {
     const u = await get("/api/usage" + query({ ...filterQuery("usage"), by }), { signal });
     if (signal?.aborted) return;
     fill($("#u-title"), `Usage by ${by}`, h("small", `${stamp(u.since)} to ${stamp(u.until)}`));
-    fill($("#u-groups"), usageTable(u.groups, u.total, by, by === "day" ? null : g => {
+    this.renderGroups(u.groups, u.total, by, by === "day" ? null : g => {
       const np = params();
       np.set(by, g.label);
       np.set("by", GROUPS.find(x => x !== by && !np.get(x)) || "day");
       location.hash = `#usage?${np}`;
-    }));
+    });
     await this.pager.load(signal);
     await hmPromise;
   }

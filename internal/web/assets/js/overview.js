@@ -5,6 +5,7 @@ import { palette, drawActivity, legend } from "./chart.js";
 import { drawClock, setPoolLive } from "./clock.js";
 import { Providers } from "./providers.js";
 import { UsagePanel } from "./usage-panel.js";
+import { morphNumber } from "./morph.js";
 
 const SPAN_KEY = "raidho-activity-span";
 const SPANS = ["1h", "6h", "24h", "7d", "30d"];
@@ -13,6 +14,11 @@ const DEFAULT_SPAN = "6h";
 const METRIC_KEY = "raidho-activity-metric";
 const METRICS = ["req", "tok", "$"];
 const DEFAULT_METRIC = "req";
+
+const INFLIGHT_DEBOUNCE_MS = 80;
+const INFLIGHT_MAX_WAIT_MS = 180;
+
+const serverDay = iso => (/^\d{4}-\d\d-\d\d/.exec(String(iso || ""))?.[0] || "");
 
 function loadChoice(key, valid, fallback) {
   try {
@@ -25,6 +31,8 @@ function loadChoice(key, valid, fallback) {
 let curSpan = loadChoice(SPAN_KEY, SPANS, DEFAULT_SPAN);
 let curMetric = loadChoice(METRIC_KEY, METRICS, DEFAULT_METRIC);
 let lastActivity = null;
+let apmMaxRefs = null;
+const capRefs = {};
 
 export const activitySpan = () => curSpan;
 
@@ -46,8 +54,17 @@ export function initActivitySpan(onPick) {
 function redrawActivity() {
   if (!lastActivity) return;
   const { activity, ups, colors } = lastActivity;
-  const { formattedPeak, unit } = drawActivity($("#apm"), $("#strip"), $("#apm-axis"), activity, colors, curMetric);
-  fill($("#apm-max"), "max ", h("b", formattedPeak), ` / ${unit}`);
+  const { peak, formattedPeak, unit } = drawActivity($("#apm"), $("#strip"), $("#apm-axis"), activity, colors, curMetric);
+  const maxEl = $("#apm-max");
+  if (!apmMaxRefs || !apmMaxRefs.numEl.isConnected) {
+    const numEl = h("b");
+    const unitNode = document.createTextNode("");
+    fill(maxEl, "max ", numEl, unitNode);
+    apmMaxRefs = { numEl, unitNode };
+  }
+  morphNumber(apmMaxRefs.numEl, formattedPeak, peak);
+  const uTxt = ` / ${unit}`;
+  if (apmMaxRefs.unitNode.nodeValue !== uTxt) apmMaxRefs.unitNode.nodeValue = uTxt;
   legend($("#apm-legend"), ups, activity.buckets, curMetric);
 }
 
@@ -66,43 +83,134 @@ export function initActivityMetric() {
   }, v)));
 }
 
-const unpriced = n => (n ? h("span.warn", `, ${int(n)} unpriced`) : null);
-const scrubbed = (n, month) => (n > 0 ? h("span.ok", { title: month > 0 ? `${int(month)} scrubbed this month` : null }, ` · ${int(n)} scrubbed`) : null);
-const sub = (...kids) => h("span.sub", ...kids);
-
-const still = matchMedia("(prefers-reduced-motion: reduce)");
-
-// ease runs a headline number to its new value.
-function ease(el, to, format) {
-  cancelAnimationFrame(el.frame);
-  const from = el.shown ?? to;
-  const show = v => {
-    el.shown = v;
-    el.textContent = format(v);
-  };
-  if (from === to || still.matches) return show(to);
-  const t0 = performance.now();
-  const step = t => {
-    const k = Math.min(1, Math.max(0, (t - t0) / 400));
-    show(k < 1 ? from + (to - from) * (1 - (1 - k) ** 3) : to);
-    if (k < 1) el.frame = requestAnimationFrame(step);
-  };
-  el.frame = requestAnimationFrame(step);
-}
-
+let feedLive = false;
 let lastPeak = null;
 let lastActive = new Map();
+let currentInFlight = null;
+let settledInFlight = null;
+let pendingInFlight = null;
+let inflightTimer = 0;
+let inflightSince = 0;
+
+function ensureInFlightCaption() {
+  const el = $("#c-inflight");
+  if (!el) return null;
+  if (capRefs.inflight && capRefs.inflight.el === el && capRefs.inflight.b.isConnected) return capRefs.inflight;
+  el.closest(".fig")?.classList.add("fig-live");
+  const b = h("b");
+  const atNode = document.createTextNode("");
+  fill(el,
+    h("span.fig-lbl", "in flight", h("i.live-dot", { "aria-hidden": "true" })),
+    h("span.sub", "peak ", b, atNode));
+  return (capRefs.inflight = { el, b, atNode });
+}
+
+function patchInFlightCaption(peakInfo) {
+  const ref = ensureInFlightCaption();
+  if (!ref) return;
+  const peak = peakInfo?.peak || 0;
+  morphNumber(ref.b, int(peak), peak);
+  const atTxt = peakInfo?.at ? ` at ${hm(peakInfo.at)}` : "";
+  if (ref.atNode.nodeValue !== atTxt) ref.atNode.nodeValue = atTxt;
+}
+
+function patchRequestsCaption(t, monthScrubbed) {
+  const el = $("#c-requests");
+  if (!el) return;
+  let ref = capRefs.requests;
+  if (!ref || ref.el !== el || !ref.b.isConnected) {
+    const b = h("b");
+    const scrubNum = h("span");
+    const scrubEl = h("span.ok", { hidden: true }, " · ", scrubNum, " scrubbed");
+    fill(el, "requests today", h("span.sub", b, " attempts", scrubEl));
+    ref = capRefs.requests = { el, b, scrubEl, scrubNum };
+  }
+  morphNumber(ref.b, int(t.attempts), t.attempts);
+  const n = t.scrubbed_requests || 0;
+  ref.scrubEl.hidden = !(n > 0);
+  if (n > 0) {
+    morphNumber(ref.scrubNum, int(n), n);
+    const tip = monthScrubbed > 0 ? `${int(monthScrubbed)} scrubbed this month` : "";
+    if (ref.scrubEl.title !== tip) ref.scrubEl.title = tip;
+  }
+}
+
+function patchTokensCaption(t) {
+  const el = $("#c-tokens");
+  if (!el) return;
+  let ref = capRefs.tokens;
+  if (!ref || ref.el !== el || !ref.b.isConnected) {
+    const b = h("b");
+    fill(el, "tokens today", h("span.sub", b, " cached"));
+    ref = capRefs.tokens = { el, b };
+  }
+  const p = prompt(t);
+  const ratio = p ? t.cache_read / p : 0;
+  morphNumber(ref.b, pct(ratio), Math.round(ratio * 100));
+}
+
+function patchCostCaption(o) {
+  const el = $("#c-cost");
+  if (!el) return;
+  let ref = capRefs.cost;
+  if (!ref || ref.el !== el || !ref.b.isConnected) {
+    const b = h("b");
+    const unpNum = h("span");
+    const unpEl = h("span.warn", { hidden: true }, ", ", unpNum, " unpriced");
+    fill(el, "API-equivalent today", h("span.sub", b, " this month", unpEl));
+    ref = capRefs.cost = { el, b, unpEl, unpNum };
+  }
+  morphNumber(ref.b, money(o.month.cost_micros, o.month.unpriced), o.month.cost_micros);
+  const u = o.today.unpriced || 0;
+  ref.unpEl.hidden = !(u > 0);
+  if (u > 0) morphNumber(ref.unpNum, int(u), u);
+}
+
+function applyInFlight(n) {
+  inflightTimer = 0;
+  inflightSince = 0;
+  pendingInFlight = null;
+  settledInFlight = n;
+  const el = $("#f-inflight");
+  morphNumber(el, int(n), n, { duration: 320 });
+  const fig = el?.closest(".fig");
+  if (fig) {
+    fig.classList.add("fig-live");
+    fig.classList.toggle("is-active", n > 0);
+  }
+  if (lastPeak && n > lastPeak.peak) {
+    lastPeak = { day: lastPeak.day, peak: n, at: now() };
+    patchInFlightCaption(lastPeak);
+  }
+}
+
+export function setFeedLive(live) {
+  feedLive = !!live;
+}
 
 export function setInFlight(n, active) {
-  fill($("#f-inflight"), int(n));
-  if (lastPeak && n > lastPeak.peak) {
-    lastPeak = { peak: n, at: now() };
-    fill($("#c-inflight"), "in flight", sub("peak ", h("b", int(lastPeak.peak)), ` at ${hm(lastPeak.at)}`));
-  }
+  currentInFlight = n;
   if (active instanceof Map) {
     lastActive = active;
     setPoolLive($("#clock"), lastActive);
   }
+  if (settledInFlight === null) {
+    clearTimeout(inflightTimer);
+    applyInFlight(n);
+    return;
+  }
+  pendingInFlight = n;
+  const t = performance.now();
+  if (!inflightSince) inflightSince = t;
+  const wait = Math.max(0, Math.min(INFLIGHT_DEBOUNCE_MS, INFLIGHT_MAX_WAIT_MS - (t - inflightSince)));
+  clearTimeout(inflightTimer);
+  if (wait === 0) {
+    applyInFlight(n);
+    return;
+  }
+  inflightTimer = setTimeout(() => {
+    applyInFlight(pendingInFlight);
+  }, wait);
 }
 
 function upstreams(accounts, o, buckets) {
@@ -118,18 +226,40 @@ function upstreams(accounts, o, buckets) {
 
 function headline(o) {
   const t = o.today;
-  fill($("#f-inflight"), int(o.in_flight));
-  fill($("#c-inflight"), "in flight", sub("peak ", h("b", int(o.peak_in_flight)), o.peak_at ? ` at ${hm(o.peak_at)}` : ""));
-  ease($("#f-requests"), t.requests, int);
-  fill($("#c-requests"), "requests today", sub(h("b", int(t.attempts)), " attempts", scrubbed(t.scrubbed_requests, o.month?.scrubbed_requests)));
-  ease($("#f-tokens"), prompt(t) + t.output, tok);
-  fill($("#c-tokens"), "tokens today", sub(h("b", pct(prompt(t) ? t.cache_read / prompt(t) : 0)), " cached"));
-  ease($("#f-cost"), t.cost_micros, v => money(v, t.unpriced));
-  fill($("#c-cost"), "API-equivalent today", sub(h("b", money(o.month.cost_micros, o.month.unpriced)), " this month", unpriced(t.unpriced)));
+  if (!feedLive) {
+    clearTimeout(inflightTimer);
+    applyInFlight(o.in_flight || 0);
+  }
+  patchInFlightCaption(lastPeak);
+  morphNumber($("#f-requests"), int(t.requests), t.requests, { duration: 320 });
+  patchRequestsCaption(t, o.month?.scrubbed_requests);
+  const totalTok = prompt(t) + t.output;
+  morphNumber($("#f-tokens"), tok(totalTok), totalTok, { duration: 320 });
+  patchTokensCaption(t);
+  morphNumber($("#f-cost"), money(t.cost_micros, t.unpriced), t.cost_micros, { duration: 320 });
+  patchCostCaption(o);
 }
 
 export function renderOverview(o, accounts) {
-  lastPeak = { peak: o.peak_in_flight, at: o.peak_at };
+  const oDay = serverDay(o.now);
+  const oPeak = o.peak_in_flight || 0;
+  const curLive = currentInFlight ?? (o.in_flight || 0);
+  if (!lastPeak || (oDay && lastPeak.day && oDay !== lastPeak.day)) {
+    lastPeak = {
+      day: oDay,
+      peak: Math.max(oPeak, curLive),
+      at: oPeak >= curLive ? o.peak_at : now(),
+    };
+  } else {
+    if (!lastPeak.day && oDay) lastPeak.day = oDay;
+    const best = Math.max(lastPeak.peak, oPeak, curLive);
+    if (best > lastPeak.peak) {
+      lastPeak.peak = best;
+      lastPeak.at = oPeak >= best && o.peak_at ? o.peak_at : now();
+    } else if (oPeak === lastPeak.peak && o.peak_at && !lastPeak.at) {
+      lastPeak.at = o.peak_at;
+    }
+  }
   headline(o);
   const activity = o.activity || { span: curSpan, bucket_ms: 180e3, buckets: [] };
   const ups = upstreams(accounts, o, activity.buckets);

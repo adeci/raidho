@@ -3,6 +3,7 @@ import { int, tok, money, pct, stamp } from "./fmt.js";
 import { elOf } from "./tables.js";
 import { palette, elementShade, bucketLabel, axisTicks, formatMetric } from "./chart.js";
 import { renderSplineChart, showTooltip, hideTooltip } from "./spline.js";
+import { morphNumber } from "./morph.js";
 
 const BY_KEY = "raidho-usage-by";
 const METRIC_KEY = "raidho-usage-metric";
@@ -71,6 +72,23 @@ function pct1(f) {
 function cacheRate(item) {
   const prompt = (item.input || 0) + (item.cache_read || 0) + (item.cache_write || 0);
   return prompt > 0 ? pct((item.cache_read || 0) / prompt) : "—";
+}
+
+function cacheNum(item) {
+  const prompt = (item.input || 0) + (item.cache_read || 0) + (item.cache_write || 0);
+  return prompt > 0 ? Math.round(((item.cache_read || 0) / prompt) * 100) : NaN;
+}
+
+function applyBar(td, val, maxVal, color, active) {
+  if (active && maxVal > 0 && val > 0) {
+    td.classList.add("u-bar-cell");
+    td.style.setProperty("--bar-w", `${Math.min(100, (val / maxVal) * 100).toFixed(1)}%`);
+    td.style.setProperty("--bar-c", color);
+  } else {
+    td.classList.remove("u-bar-cell");
+    td.style.removeProperty("--bar-w");
+    td.style.removeProperty("--bar-c");
+  }
 }
 
 function shortModelName(label, upstream) {
@@ -698,113 +716,122 @@ export class UsagePanel {
     this.hasRenderedFlame = true;
   }
 
+  patchTableRow(rec, it, maxVal, color, by, span, metric) {
+    rec.item = it;
+    const focused = this.isItemFocused(it);
+    const dimmed = !!this.focus && !focused;
+    rec.tr.classList.toggle("is-focus", focused);
+    rec.tr.classList.toggle("is-dim", dimmed);
+    rec.tr.setAttribute("aria-pressed", String(focused));
+    if (rec.color !== color) {
+      rec.swatch.style.background = color;
+      rec.color = color;
+    }
+    const drillBy = by === "key" ? "model" : "key";
+    const drillHref = `#usage?by=${drillBy}&since=${span}&${by}=${encodeURIComponent(it.key)}`;
+    if (rec.drillHref !== drillHref) {
+      rec.drillA.setAttribute("href", drillHref);
+      rec.drillHref = drillHref;
+    }
+    applyBar(rec.reqTd, it.requests, maxVal, color, metric === "req");
+    morphNumber(rec.reqTd, int(it.requests), it.requests, { duration: 220 });
+    applyBar(rec.tokTd, it.tokens, maxVal, color, metric === "tok");
+    morphNumber(rec.tokTd, tok(it.tokens), it.tokens, { duration: 220 });
+    morphNumber(rec.cacheTd, cacheRate(it), cacheNum(it), { duration: 220 });
+    const costText = !it.attempts && !it.requests ? "—" : money(it.cost_micros, it.unpriced);
+    rec.costTd.classList.toggle("dim", costText === "—");
+    rec.costTd.classList.toggle("cost", costText !== "—");
+    const costTitle = it.unpriced ? `${int(it.unpriced)} unpriced` : "";
+    if (rec.costTd.title !== costTitle) rec.costTd.title = costTitle;
+    applyBar(rec.costTd, it.cost_micros, maxVal, color, metric === "$");
+    morphNumber(rec.costTd, costText, it.cost_micros, { duration: 220 });
+  }
+
   renderTable(sorted, itemColors) {
     const by = this.data?.by || this.by;
     const span = this.data?.span || this.span;
     const metric = this.metric;
-    const sig = `${by}|${span}|${metric}|${sorted.map(it => `${it.key}:${it.requests}:${it.tokens}:${it.cost_micros}:${it.cache_read}:${it.unpriced}:${it.revoked_at || ""}`).join(";")}`;
+    const maxVal = Math.max(0, ...sorted.map(it => metricVal(it, metric)));
+    const keySig = `${by}|${sorted.map(it => `${it.key}:${it.upstream || ""}:${it.revoked_at || ""}`).join(";")}`;
 
-    if (this.tableCache && this.tableCache.sig === sig && sorted.length) {
+    if (this.tableCache && this.tableCache.keySig === keySig && sorted.length) {
+      const { reqTh, tokTh, costTh, rows } = this.tableCache;
+      reqTh.classList.toggle("is-active", metric === "req");
+      tokTh.classList.toggle("is-active", metric === "tok");
+      costTh.classList.toggle("is-active", metric === "$");
       for (const it of sorted) {
-        const tr = this.tableCache.rows.get(it.key);
-        if (!tr) continue;
-        const focused = this.isItemFocused(it);
-        const dimmed = !!this.focus && !focused;
-        tr.classList.toggle("is-focus", focused);
-        tr.classList.toggle("is-dim", dimmed);
-        tr.setAttribute("aria-pressed", String(focused));
+        const rec = rows.get(it.key);
+        if (rec) this.patchTableRow(rec, it, maxVal, itemColors.get(it.key) || OTHER_COLOR, by, span, metric);
       }
       return;
     }
 
     const prevTop = this.tableEl.scrollTop;
-    const maxVal = Math.max(0, ...sorted.map(it => metricVal(it, metric)));
-
+    const reqTh = h("th.n.u-col-req", { class: metric === "req" ? "is-active" : null }, "req");
+    const tokTh = h("th.n.u-col-tok", { class: metric === "tok" ? "is-active" : null }, "tokens");
+    const costTh = h("th.n.u-col-cost", { class: metric === "$" ? "is-active" : null }, "cost");
     const head = h("thead", h("tr",
       h("th.u-col-name", by === "model" ? "model" : "key"),
-      h("th.n.u-col-req", { class: metric === "req" ? "is-active" : null }, "req"),
-      h("th.n.u-col-tok", { class: metric === "tok" ? "is-active" : null }, "tokens"),
+      reqTh,
+      tokTh,
       h("th.n.u-col-cache", { title: "share of prompt tokens read from cache" }, "cache"),
-      h("th.n.u-col-cost", { class: metric === "$" ? "is-active" : null }, "cost")));
-
-    const barAttrs = (val, color, active) => {
-      if (!active || maxVal <= 0 || val <= 0) return {};
-      const w = Math.min(100, (val / maxVal) * 100);
-      return { class: "u-bar-cell", style: { "--bar-w": `${w.toFixed(1)}%`, "--bar-c": color } };
-    };
+      costTh));
 
     const rowMap = new Map();
     const bodyRows = sorted.length
       ? sorted.map(it => {
         const color = itemColors.get(it.key) || OTHER_COLOR;
-        const focused = this.isItemFocused(it);
-        const dimmed = !!this.focus && !focused;
-        const rowCls = [
-          "click",
-          it.revoked_at ? "gone" : "",
-          focused ? "is-focus" : "",
-          dimmed ? "is-dim" : "",
-        ].filter(Boolean).join(" ");
-
         const drillBy = by === "key" ? "model" : "key";
         const drillHref = `#usage?by=${drillBy}&since=${span}&${by}=${encodeURIComponent(it.key)}`;
-
         const nameTitle = it.revoked_at
           ? `${it.key} · revoked ${stamp(it.revoked_at)}`
           : it.upstream ? `${it.key} (${it.upstream})` : it.key;
 
+        const swatch = h("i.u-swatch", { style: { background: color } });
+        const drillA = h("a.u-drill", {
+          href: drillHref,
+          title: `Inspect ${it.key} history in Usage`,
+          "aria-label": `Inspect ${it.key} history in Usage`,
+          onclick: e => e.stopPropagation(),
+        }, "history ↗");
         const nameCell = h("td.m.u-col-name", { title: nameTitle },
           h("div.u-name",
-            h("i.u-swatch", { style: { background: color } }),
+            swatch,
             by === "model" && it.upstream ? glyph(elOf(it.upstream)) : null,
             h("span.u-label", it.key),
             it.revoked_at ? h("span.tag.revoked", "revoked") : null,
-            h("a.u-drill", {
-              href: drillHref,
-              title: `Inspect ${it.key} history in Usage`,
-              "aria-label": `Inspect ${it.key} history in Usage`,
-              onclick: e => e.stopPropagation(),
-            }, "history ↗")));
+            drillA));
 
-        const costText = !it.attempts && !it.requests ? "—" : money(it.cost_micros, it.unpriced);
-        const costBar = barAttrs(it.cost_micros, color, metric === "$");
-        const costCls = ["n", "u-col-cost", costText === "—" ? "dim" : "cost", costBar.class || ""].filter(Boolean).join(" ");
+        const reqTd = h("td.n.u-col-req");
+        const tokTd = h("td.n.u-col-tok");
+        const cacheTd = h("td.n.dim.u-col-cache");
+        const costTd = h("td.n.u-col-cost");
 
-        const reqBar = barAttrs(it.requests, color, metric === "req");
-        const tokBar = barAttrs(it.tokens, color, metric === "tok");
-
+        const rec = { tr: null, item: it, swatch, color, drillA, drillHref, reqTd, tokTd, cacheTd, costTd };
         const tr = h("tr", {
-          class: rowCls,
+          class: it.revoked_at ? "click gone" : "click",
           role: "button",
           tabindex: "0",
-          "aria-pressed": String(focused),
           "aria-label": `${it.key}: toggle focus`,
-          onclick: () => this.toggleItem(it),
+          onclick: () => this.toggleItem(rec.item),
           onkeydown: e => {
             if (e.target !== e.currentTarget) return;
             if (e.key === "Enter" || e.key === " ") {
               e.preventDefault();
-              this.toggleItem(it);
+              this.toggleItem(rec.item);
             }
           },
-        },
-          nameCell,
-          h("td.n.u-col-req", { class: reqBar.class || null, style: reqBar.style || null }, int(it.requests)),
-          h("td.n.u-col-tok", { class: tokBar.class || null, style: tokBar.style || null }, tok(it.tokens)),
-          h("td.n.dim.u-col-cache", cacheRate(it)),
-          h("td", {
-            class: costCls,
-            style: costBar.style || null,
-            title: it.unpriced ? `${int(it.unpriced)} unpriced` : null,
-          }, costText));
-        rowMap.set(it.key, tr);
+        }, nameCell, reqTd, tokTd, cacheTd, costTd);
+        rec.tr = tr;
+        this.patchTableRow(rec, it, maxVal, color, by, span, metric);
+        rowMap.set(it.key, rec);
         return tr;
       })
       : [h("tr", h("td.empty", { colspan: 5 }, this.data ? `No usage in the last ${span}.` : "Loading…"))];
 
     fill(this.tableEl, h("table.usage-table", head, h("tbody", bodyRows)));
     this.tableEl.scrollTop = prevTop;
-    this.tableCache = sorted.length ? { sig, rows: rowMap } : null;
+    this.tableCache = sorted.length ? { keySig, reqTh, tokTh, costTh, rows: rowMap } : null;
   }
 
   renderChart(sorted, itemColors) {
