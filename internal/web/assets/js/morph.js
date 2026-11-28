@@ -128,7 +128,7 @@ export function morphReset(el) {
 export function morphNumber(el, text, num, opts) {
   if (!el) return;
   const str = text == null ? "" : String(text);
-  const nextNum = typeof num === "number" && Number.isFinite(num) ? num : parseNum(str);
+  const nextNum = num === undefined ? parseNum(str) : (typeof num === "number" && Number.isFinite(num) ? num : NaN);
   const dur = opts && typeof opts.duration === "number" && opts.duration > 0 ? opts.duration : null;
   const reduced = !!reducedMQ?.matches;
 
@@ -169,9 +169,11 @@ export function morphNumber(el, text, num, opts) {
     st.dur = dur;
   }
 
-  const dir = Number.isFinite(nextNum) && Number.isFinite(st.num) && nextNum !== st.num
-    ? (nextNum > st.num ? 1 : -1)
-    : 1;
+  const dir = opts?.dir === 1 || opts?.dir === -1
+    ? opts.dir
+    : Number.isFinite(nextNum) && Number.isFinite(st.num) && nextNum !== st.num
+      ? (nextNum > st.num ? 1 : -1)
+      : 1;
   const fromY = `translate3d(0, ${dir * 105}%, 0)`;
   const toY = `translate3d(0, ${-dir * 105}%, 0)`;
 

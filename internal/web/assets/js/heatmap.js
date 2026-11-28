@@ -158,8 +158,7 @@ export class Heatmap {
           this.metric = val;
           saveMetric(val);
           for (const b of this.metricEl.children) b.setAttribute("aria-pressed", String(b.dataset.val === val));
-          if (this.summaryRefs) morphReset(this.summaryRefs.valEl);
-          this.paint();
+          this.paint(true);
         },
       }, text)));
     }
@@ -297,7 +296,7 @@ export class Heatmap {
     }
   }
 
-  paint() {
+  paint(unitSwitch = false) {
     if (!this.el) return;
     this.mountGrid(this.tz);
 
@@ -381,7 +380,7 @@ export class Heatmap {
           valNum = 0;
           unitTxt = " total";
         }
-        morphNumber(r.valEl, valTxt, valNum);
+        morphNumber(r.valEl, valTxt, valNum, unitSwitch ? { dir: 1 } : undefined);
         if (r.valUnit.nodeValue !== unitTxt) r.valUnit.nodeValue = unitTxt;
       } else {
         morphReset(r.valEl);

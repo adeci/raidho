@@ -1,8 +1,35 @@
 import { h, s, fill } from "./dom.js";
+import { morphNumber, morphReset } from "./morph.js";
 
 const f2 = n => (Math.abs(n) < 1e-6 ? "0" : n.toFixed(2));
+const MAX_UNION_KNOTS = 140;
+const BX_C = 3 * 0.22;
+const BX_B = 3 * (0.36 - 0.22) - BX_C;
+const BX_A = 1 - BX_C - BX_B;
+const BY_C = 3;
+const BY_B = -3;
+const BY_A = 1;
 
-// Fritsch-Carlson monotone cubic Hermite slopes; never overshoots extrema or dips below zero.
+const reducedMQ = typeof window !== "undefined" && typeof window.matchMedia === "function"
+  ? window.matchMedia("(prefers-reduced-motion: reduce)")
+  : null;
+
+// Cubic-bezier(0.22, 1, 0.36, 1) solver.
+function easeOut(t) {
+  if (t <= 0) return 0;
+  if (t >= 1) return 1;
+  let u = t;
+  for (let i = 0; i < 6; i++) {
+    const x = ((BX_A * u + BX_B) * u + BX_C) * u - t;
+    if (Math.abs(x) < 1e-7) break;
+    const dx = (3 * BX_A * u + 2 * BX_B) * u + BX_C;
+    if (Math.abs(dx) < 1e-6) break;
+    u = Math.max(0, Math.min(1, u - x / dx));
+  }
+  return ((BY_A * u + BY_B) * u + BY_C) * u;
+}
+
+// Fritsch-Carlson monotone cubic Hermite slopes.
 function monotoneTangents(xs, ys) {
   const n = xs.length;
   const m = new Array(n).fill(0);
@@ -22,14 +49,12 @@ function monotoneTangents(xs, ys) {
     if (d[i - 1] === 0 || d[i] === 0 || d[i - 1] * d[i] <= 0) {
       m[i] = 0;
     } else {
-      // Fritsch-Butland weighted harmonic mean for non-uniform spacing.
       const w1 = 2 * dx[i] + dx[i - 1];
       const w2 = dx[i] + 2 * dx[i - 1];
       m[i] = (w1 + w2) / (w1 / d[i - 1] + w2 / d[i]);
     }
   }
 
-  // Fritsch-Carlson circle clamp (a^2 + b^2 <= 9) guarantees monotonicity.
   for (let i = 0; i < n - 1; i++) {
     if (d[i] === 0) {
       m[i] = 0;
@@ -49,6 +74,83 @@ function monotoneTangents(xs, ys) {
   }
 
   return m;
+}
+
+function evalHermiteWithDeriv(xs, ys, tangents, x) {
+  const n = xs.length;
+  if (n === 0) return { val: 0, slope: 0 };
+  if (n === 1) return { val: Math.max(0, ys[0]), slope: 0 };
+  if (x <= xs[0]) return { val: Math.max(0, ys[0]), slope: x < xs[0] - 1e-12 ? 0 : tangents[0] };
+  if (x >= xs[n - 1]) return { val: Math.max(0, ys[n - 1]), slope: x > xs[n - 1] + 1e-12 ? 0 : tangents[n - 1] };
+  let lo = 0;
+  let hi = n - 1;
+  while (hi - lo > 1) {
+    const mid = (lo + hi) >> 1;
+    if (xs[mid] <= x) lo = mid;
+    else hi = mid;
+  }
+  const h = xs[hi] - xs[lo];
+  if (h <= 0) return { val: Math.max(0, ys[lo]), slope: 0 };
+  const u = (x - xs[lo]) / h;
+  const u2 = u * u;
+  const u3 = u2 * u;
+  const y0 = ys[lo], y1 = ys[hi];
+  const m0 = tangents[lo], m1 = tangents[hi];
+  const raw = (2 * u3 - 3 * u2 + 1) * y0
+    + (u3 - 2 * u2 + u) * h * m0
+    + (-2 * u3 + 3 * u2) * y1
+    + (u3 - u2) * h * m1;
+  const slope = ((6 * u2 - 6 * u) * (y0 - y1)) / h
+    + (3 * u2 - 4 * u + 1) * m0
+    + (3 * u2 - 2 * u) * m1;
+  return { val: Math.max(0, raw), slope: y0 === 0 && y1 === 0 ? 0 : slope };
+}
+
+function unionPGrid(pA, pB, maxKnots = MAX_UNION_KNOTS) {
+  const merged = [];
+  let i = 0;
+  let j = 0;
+  const push = (p, keep) => {
+    if (merged.length && Math.abs(p - merged[merged.length - 1].p) < 1e-9) {
+      if (keep) merged[merged.length - 1].keep = true;
+      return;
+    }
+    merged.push({ p, keep });
+  };
+  while (i < pA.length || j < pB.length) {
+    if (j >= pB.length || (i < pA.length && pA[i] < pB[j])) push(pA[i++], false);
+    else push(pB[j++], true);
+  }
+  if (merged.length) {
+    merged[0].p = 0;
+    merged[0].keep = true;
+    merged[merged.length - 1].p = 1;
+    merged[merged.length - 1].keep = true;
+  }
+  while (merged.length > maxKnots) {
+    let bestIdx = -1;
+    let bestGap = Infinity;
+    for (let k = 1; k < merged.length - 1; k++) {
+      if (merged[k].keep) continue;
+      const gap = merged[k + 1].p - merged[k - 1].p;
+      if (gap < bestGap) { bestGap = gap; bestIdx = k; }
+    }
+    if (bestIdx < 0) break;
+    merged.splice(bestIdx, 1);
+  }
+  return merged.map(it => it.p);
+}
+
+function sampleCurveOnP(xs, ys, tangents, x0, span, pGrid) {
+  const m = pGrid.length;
+  const vals = new Array(m);
+  const derivs = new Array(m);
+  for (let j = 0; j < m; j++) {
+    const { val, slope } = evalHermiteWithDeriv(xs, ys, tangents, x0 + span * pGrid[j]);
+    vals[j] = val;
+    derivs[j] = slope * span;
+  }
+  return { vals, derivs };
 }
 
 function monotoneSegments(xs, ys, tangents) {
@@ -79,7 +181,7 @@ function segBackward(seg) {
   return `C${f2(seg.cx2)} ${f2(seg.cy2)},${f2(seg.cx1)} ${f2(seg.cy1)},${f2(seg.x0)} ${f2(seg.y0)}`;
 }
 
-// Symmetric mass-preserving binomial filter (reflective ends); linearity keeps stacked curves non-crossing.
+// Reflective binomial filter; linearity preserves non-crossing stacks.
 function smoothSeries(vals, weights = [0.15, 0.70, 0.15]) {
   const n = vals.length;
   const clean = Array.from({ length: n }, (_, i) => Math.max(0, Number(vals[i]) || 0));
@@ -94,15 +196,15 @@ function smoothSeries(vals, weights = [0.15, 0.70, 0.15]) {
   return out;
 }
 
-// Sum per-series values and tangents so Hermite linearity keeps stacked layers non-crossing.
-function buildStackedCurves(xs, valueSeries) {
+// Sum per-series values and tangents so stacked layers never cross.
+function buildStackedCurves(xs, valueSeries, tangentSeries = null) {
   const n = xs.length;
   const cumY = new Array(n).fill(0);
   const cumM = new Array(n).fill(0);
   const layers = [];
-  for (const raw of valueSeries) {
-    const vals = raw.map(v => Math.max(0, Number(v) || 0));
-    const m = monotoneTangents(xs, vals);
+  for (let k = 0; k < valueSeries.length; k++) {
+    const vals = valueSeries[k].map(v => Math.max(0, Number(v) || 0));
+    const m = tangentSeries ? tangentSeries[k] : monotoneTangents(xs, vals);
     const loY = cumY.slice();
     const loM = cumM.slice();
     for (let i = 0; i < n; i++) {
@@ -114,7 +216,25 @@ function buildStackedCurves(xs, valueSeries) {
   return layers;
 }
 
-// Contiguous spans with positive segments; skips flat zero stretches so baselines stay unstroked.
+function computeTopLayer(layers, n, eps = 0, opacities = null) {
+  const topLayer = new Array(Math.max(1, n - 1)).fill(-1);
+  if (n === 1) {
+    for (let k = layers.length - 1; k >= 0; k--) {
+      if (layers[k].vals[0] > eps && (!opacities || opacities[k] >= 0.5)) { topLayer[0] = k; break; }
+    }
+  } else {
+    for (let i = 0; i < n - 1; i++) {
+      for (let k = layers.length - 1; k >= 0; k--) {
+        if ((layers[k].vals[i] > eps || layers[k].vals[i + 1] > eps) && (!opacities || opacities[k] >= 0.5)) {
+          topLayer[i] = k;
+          break;
+        }
+      }
+    }
+  }
+  return topLayer;
+}
+
 function activeRuns(vals) {
   const n = vals.length;
   const runs = [];
@@ -208,8 +328,6 @@ function stackedLayerPaths(xs, layer, layerIdx, topLayer, loY, loM, hiY, hiM) {
   return { area, innerStroke, topStroke };
 }
 
-// Shared fixed-position floating tooltip clamped inside the viewport so it
-// never clips against bounded containers or induces horizontal scrollbars.
 let tipEl = null;
 let tipOwner = null;
 let tipOnDismiss = null;
@@ -288,20 +406,42 @@ export function hideTooltip(owner = null) {
   }
 }
 
-// Per-container hover state so 10s polls refresh data without duplicating
-// pointer listeners or losing hover tracking.
+const activeAnims = new Set();
+let visWired = false;
+
+function ensureVisListener() {
+  if (visWired || typeof document === "undefined") return;
+  visWired = true;
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden) return;
+    for (const anim of [...activeAnims]) anim.finish();
+  });
+}
+
 const controllers = new WeakMap();
 
 function ensureController(wrap, svg) {
   let c = controllers.get(wrap);
   if (c) return c;
   wrap.classList.add("spline-wrap");
-  const yLabels = h("div.spline-ylabels", { "aria-hidden": "true" });
+  const yTop = h("span.spline-ylab", { hidden: true });
+  const yMid = h("span.spline-ylab", { hidden: true });
+  const yLabels = h("div.spline-ylabels", { "aria-hidden": "true" }, yTop, yMid);
   const crosshair = h("div.spline-crosshair", { hidden: true, "aria-hidden": "true" });
   const dots = h("div.spline-dots", { hidden: true, "aria-hidden": "true" });
   wrap.append(yLabels, crosshair, dots);
 
-  c = { wrap, svg, yLabels, crosshair, dots, state: null, hoverIdx: -1, lastClientX: 0, lastClientY: 0, touchPinned: false, isTouch: false };
+  c = {
+    wrap, svg, yLabels, yTop, yMid, crosshair, dots,
+    state: null, hoverIdx: -1, lastClientX: 0, lastClientY: 0,
+    touchPinned: false, isTouch: false,
+    dotByKey: null,
+    anim: null,
+    lastModel: null,
+    overlayCache: null,
+    stackedCache: null,
+    lastUnitKey: null,
+  };
 
   const idxFromClientX = clientX => {
     const st = c.state;
@@ -328,6 +468,7 @@ function ensureController(wrap, svg) {
     c.crosshair.style.bottom = `${(((st.H - st.baseline) / st.H) * 100).toFixed(3)}%`;
 
     const dotNodes = [];
+    const dotByKey = new Map();
     const rows = [];
     let total = 0;
     for (const item of st.hoverSeries) {
@@ -336,14 +477,16 @@ function ensureController(wrap, svg) {
       total += val;
       const yVal = item.dotYs[idx];
       const yPct = (yVal / st.H) * 100;
-      dotNodes.push(h("i.spline-dot", {
+      const dot = h("i.spline-dot", {
         class: item.dimmed ? "dim" : item.focused ? "focus" : null,
         style: {
           left: `${xPct.toFixed(3)}%`,
           top: `${yPct.toFixed(3)}%`,
           background: item.color,
         },
-      }));
+      });
+      dotNodes.push(dot);
+      if (item.key != null) dotByKey.set(item.key, dot);
       rows.push({
         label: item.label,
         color: item.color,
@@ -352,6 +495,7 @@ function ensureController(wrap, svg) {
         focused: item.focused,
       });
     }
+    c.dotByKey = dotByKey;
     c.dots.hidden = dotNodes.length === 0;
     fill(c.dots, dotNodes);
 
@@ -379,6 +523,7 @@ function ensureController(wrap, svg) {
     hoveredCtrls.delete(c);
     c.touchPinned = false;
     c.isTouch = false;
+    c.dotByKey = null;
     if (c.hoverIdx !== -1) {
       c.hoverIdx = -1;
       c.state?.onHover?.(-1);
@@ -420,11 +565,627 @@ function ensureController(wrap, svg) {
     clearHover();
   });
   wrap.addEventListener("pointercancel", clearHover);
+  c.idxFromClientX = idxFromClientX;
   c.renderHover = renderHover;
   c.clearHover = clearHover;
 
   controllers.set(wrap, c);
   return c;
+}
+
+function makeGrid(W, yPeak, yHalf, baseline) {
+  return s("g", { class: "spline-grid" },
+    s("line", { x1: 0, x2: W, y1: f2(yPeak), y2: f2(yPeak), style: { stroke: "var(--grid)" }, "stroke-dasharray": "2 3", "vector-effect": "non-scaling-stroke" }),
+    s("line", { x1: 0, x2: W, y1: f2(yHalf), y2: f2(yHalf), style: { stroke: "var(--grid)" }, "stroke-dasharray": "2 3", "vector-effect": "non-scaling-stroke" }),
+    s("line", { x1: 0, x2: W, y1: f2(baseline), y2: f2(baseline), style: { stroke: "var(--rule)" }, "vector-effect": "non-scaling-stroke" }));
+}
+
+function makeGrad(id, padTop, baseline, color, op0, op1) {
+  return s("linearGradient", {
+    id,
+    gradientUnits: "userSpaceOnUse",
+    x1: 0, y1: f2(padTop), x2: 0, y2: f2(baseline),
+  },
+    s("stop", { offset: "0%", style: { stopColor: color, stopOpacity: op0 } }),
+    s("stop", { offset: "100%", style: { stopColor: color, stopOpacity: op1 } }));
+}
+
+function sameXs(a, b) {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (Math.abs(a[i] - b[i]) > 1e-6) return false;
+  }
+  return true;
+}
+
+function buildModel(mode, n, W, H, padTop, baseline, plotH, xs, scale, peak, active) {
+  const x0 = n > 1 ? xs[0] : n === 1 ? Math.max(0, xs[0] - 4) : 0;
+  const x1 = n > 1 ? xs[n - 1] : n === 1 ? Math.min(W, xs[0] + 4) : W;
+  const spanX = x1 - x0 || 1;
+  const pGrid = n > 1 ? xs.map(x => (x - x0) / spanX) : n === 1 ? [0, 1] : [];
+  if (n > 1) {
+    pGrid[0] = 0;
+    pGrid[n - 1] = 1;
+  }
+  let series;
+  if (mode === "stacked") {
+    series = active.map(sr => {
+      const normVals = sr.plotVals.map(v => Math.max(0, v / scale));
+      return {
+        key: sr.key,
+        label: sr.label,
+        color: sr.color,
+        normVals,
+        tangents: monotoneTangents(xs, normVals),
+        opacity: 1,
+        strokeOpacity: 1,
+        strokeWidth: 1.6,
+      };
+    });
+  } else {
+    series = [];
+    for (let i = active.length - 1; i >= 0; i--) {
+      const sr = active[i];
+      const normVals = sr.plotVals.map(v => Math.max(0, v / scale));
+      series.push({
+        key: sr.key,
+        label: sr.label,
+        color: sr.color,
+        normVals,
+        tangents: monotoneTangents(xs, normVals),
+        opacity: sr.focused ? 1 : sr.dimmed ? 0.12 : 0.56,
+        strokeOpacity: sr.focused ? 1 : sr.dimmed ? 0.18 : 0.88,
+        strokeWidth: sr.focused ? 2.1 : sr.dimmed ? 1.2 : 1.65,
+      });
+    }
+  }
+  return { mode, n, W, H, padTop, baseline, plotH, xs, x0, x1, pGrid, scale, peak, series };
+}
+
+function computeCanonicalHover(model, active) {
+  const { mode, xs, baseline, plotH, series } = model;
+  const hoverSeries = [];
+  if (mode === "stacked") {
+    const layers = buildStackedCurves(xs, series.map(sr => sr.normVals), series.map(sr => sr.tangents));
+    const toY = v => baseline - v * plotH;
+    layers.forEach((layer, idx) => {
+      const sr = active[idx];
+      hoverSeries.push({
+        key: sr.key,
+        label: sr.label,
+        color: sr.color,
+        vals: sr.vals,
+        dotYs: layer.hiY.map(toY),
+        dimmed: false,
+        focused: false,
+      });
+    });
+    return { hoverSeries, layers };
+  }
+  const activeByKey = new Map(active.map(sr => [sr.key, sr]));
+  const ysByKey = new Map();
+  for (const sm of series) {
+    const sr = activeByKey.get(sm.key);
+    const ys = sm.normVals.map(v => baseline - v * plotH);
+    ysByKey.set(sm.key, ys);
+    hoverSeries.push({
+      key: sr.key,
+      label: sr.label,
+      color: sr.color,
+      vals: sr.vals,
+      dotYs: ys,
+      dimmed: !!sr.dimmed,
+      focused: !!sr.focused,
+    });
+  }
+  return { hoverSeries, ysByKey };
+}
+
+function syncCanonicalDots(ctrl) {
+  if (!ctrl || ctrl.hoverIdx < 0 || !ctrl.dotByKey?.size || !ctrl.state) return;
+  const st = ctrl.state;
+  if (ctrl.hoverIdx >= st.n) return;
+  for (const item of st.hoverSeries) {
+    const dot = ctrl.dotByKey.get(item.key);
+    if (dot) dot.style.top = `${((item.dotYs[ctrl.hoverIdx] / st.H) * 100).toFixed(3)}%`;
+  }
+}
+
+function commitCanonical(svg, ctrl, idPrefix, model, dataSig, yPeak, yHalf, pre) {
+  const { mode, n, W, padTop, baseline, plotH, xs, series } = model;
+  svg.classList.remove("spline-morphing");
+  if (ctrl) {
+    ctrl.overlayCache = null;
+    ctrl.stackedCache = null;
+  }
+
+  const defs = s("defs");
+  const grid = makeGrid(W, yPeak, yHalf, baseline);
+  const areaGroup = s("g", { class: "spline-areas" });
+  const innerStrokeGroup = s("g", { class: "spline-strokes-inner" });
+  const strokeGroup = s("g", { class: "spline-strokes" });
+
+  if (mode === "stacked") {
+    const layers = pre?.layers || buildStackedCurves(xs, series.map(sr => sr.normVals), series.map(sr => sr.tangents));
+    const toY = v => baseline - v * plotH;
+    const toM = m => -m * plotH;
+    const topLayer = computeTopLayer(layers, n, 0.5 / plotH);
+    const dotYsByKey = new Map();
+
+    layers.forEach((layer, idx) => {
+      const sr = series[idx];
+      const gradId = `${idPrefix}-g-${idx}`;
+      defs.append(makeGrad(gradId, padTop, baseline, sr.color, 0.34, 0.08));
+      const loY = layer.loY.map(toY);
+      const loM = layer.loM.map(toM);
+      const hiY = layer.hiY.map(toY);
+      const hiM = layer.hiM.map(toM);
+      dotYsByKey.set(sr.key, hiY);
+      const { area, innerStroke, topStroke } = stackedLayerPaths(xs, layer, idx, topLayer, loY, loM, hiY, hiM);
+      if (area) areaGroup.append(s("path", { d: area, fill: `url(#${gradId})` }));
+      if (innerStroke) {
+        innerStrokeGroup.append(s("path", {
+          d: innerStroke,
+          fill: "none",
+          style: { stroke: sr.color, strokeOpacity: 0.55 },
+          "stroke-width": 0.9,
+          "stroke-linecap": "round",
+          "stroke-linejoin": "round",
+          "vector-effect": "non-scaling-stroke",
+        }));
+      }
+      if (topStroke) {
+        strokeGroup.append(s("path", {
+          d: topStroke,
+          fill: "none",
+          style: { stroke: sr.color, strokeOpacity: 0.94 },
+          "stroke-width": 1.6,
+          "stroke-linecap": "round",
+          "stroke-linejoin": "round",
+          "vector-effect": "non-scaling-stroke",
+        }));
+      }
+    });
+    if (ctrl) ctrl.stackedCache = { sig: dataSig, dotYsByKey };
+  } else {
+    const byKey = new Map();
+    series.forEach((sr, idx) => {
+      const gradId = `${idPrefix}-g-${idx}`;
+      defs.append(makeGrad(gradId, padTop, baseline, sr.color, 0.28, 0.025));
+      const ys = pre?.ysByKey?.get(sr.key) || sr.normVals.map(v => baseline - v * plotH);
+      const tangents = sr.tangents.map(m => -m * plotH);
+      const { area, stroke } = bandPaths(xs, sr.normVals, null, null, ys, tangents, baseline);
+      const areaPath = area ? s("path", { d: area, fill: `url(#${gradId})`, style: { opacity: sr.opacity } }) : null;
+      const strokePath = stroke ? s("path", {
+        d: stroke,
+        fill: "none",
+        style: { stroke: sr.color, strokeOpacity: sr.strokeOpacity },
+        "stroke-width": sr.strokeWidth,
+        "stroke-linecap": "round",
+        "stroke-linejoin": "round",
+        "vector-effect": "non-scaling-stroke",
+      }) : null;
+      if (areaPath) areaGroup.append(areaPath);
+      if (strokePath) strokeGroup.append(strokePath);
+      byKey.set(sr.key, { areaPath, strokePath, ys });
+    });
+    if (ctrl) ctrl.overlayCache = { sig: dataSig, byKey };
+  }
+
+  fill(svg, defs, grid, areaGroup, innerStrokeGroup, strokeGroup);
+  if (ctrl) {
+    ctrl.lastModel = model;
+    syncCanonicalDots(ctrl);
+  }
+}
+
+function buildMorphPlan(from, to) {
+  const fromEmpty = from.series.length === 0 || from.n === 0;
+  const toEmpty = to.series.length === 0 || to.n === 0;
+
+  let sameGrid = false;
+  let m;
+  let pGrid;
+  let xsFixed = null;
+  let x0A;
+  let x1A;
+  let x0B;
+  let x1B;
+  let sampleFrom;
+  let sampleTo;
+
+  if (fromEmpty) {
+    sameGrid = true;
+    m = to.n;
+    pGrid = to.pGrid;
+    xsFixed = to.xs;
+    x0A = x0B = to.x0;
+    x1A = x1B = to.x1;
+    const spanB = x1B - x0B || 1;
+    const zeros = new Array(m).fill(0);
+    sampleFrom = () => ({ vals: zeros, derivs: zeros });
+    sampleTo = sr => ({ vals: sr.normVals, derivs: sr.tangents.map(sl => sl * spanB) });
+  } else if (toEmpty) {
+    sameGrid = true;
+    m = from.n;
+    pGrid = from.pGrid;
+    xsFixed = from.xs;
+    x0A = x0B = from.x0;
+    x1A = x1B = from.x1;
+    const spanA = x1A - x0A || 1;
+    const zeros = new Array(m).fill(0);
+    sampleFrom = sr => ({ vals: sr.normVals, derivs: sr.tangents.map(sl => sl * spanA) });
+    sampleTo = () => ({ vals: zeros, derivs: zeros });
+  } else if (from.n === to.n && from.n > 1 && sameXs(from.xs, to.xs)) {
+    sameGrid = true;
+    m = to.n;
+    pGrid = to.pGrid;
+    xsFixed = to.xs;
+    x0A = x0B = to.x0;
+    x1A = x1B = to.x1;
+    const span = x1B - x0B || 1;
+    sampleFrom = sr => ({ vals: sr.normVals, derivs: sr.tangents.map(sl => sl * span) });
+    sampleTo = sr => ({ vals: sr.normVals, derivs: sr.tangents.map(sl => sl * span) });
+  } else {
+    pGrid = unionPGrid(from.pGrid, to.pGrid, MAX_UNION_KNOTS);
+    m = pGrid.length;
+    x0A = from.x0;
+    x1A = from.x1;
+    x0B = to.x0;
+    x1B = to.x1;
+    const spanA = x1A - x0A || 1;
+    const spanB = x1B - x0B || 1;
+    sampleFrom = sr => sampleCurveOnP(from.xs, sr.normVals, sr.tangents, x0A, spanA, pGrid);
+    sampleTo = sr => sampleCurveOnP(to.xs, sr.normVals, sr.tangents, x0B, spanB, pGrid);
+  }
+
+  const fromByKey = new Map(from.series.map(sr => [sr.key, sr]));
+  const toByKey = new Map(to.series.map(sr => [sr.key, sr]));
+  const zeros = new Array(m).fill(0);
+
+  let keys;
+  if (to.mode === "stacked") {
+    keys = to.series.map(sr => sr.key);
+    for (let i = 0; i < from.series.length; i++) {
+      const k = from.series[i].key;
+      if (toByKey.has(k)) continue;
+      let insertAt = keys.length;
+      for (let j = i + 1; j < from.series.length; j++) {
+        const idx = keys.indexOf(from.series[j].key);
+        if (idx >= 0) { insertAt = idx; break; }
+      }
+      keys.splice(insertAt, 0, k);
+    }
+  } else {
+    keys = [];
+    for (const sr of from.series) {
+      if (!toByKey.has(sr.key)) keys.push(sr.key);
+    }
+    for (const sr of to.series) keys.push(sr.key);
+  }
+
+  const items = keys.map(key => {
+    const sf = fromByKey.get(key) || null;
+    const st = toByKey.get(key) || null;
+    const ref = st || sf;
+    const a = sf ? sampleFrom(sf) : { vals: zeros, derivs: zeros };
+    const b = st ? sampleTo(st) : { vals: zeros, derivs: zeros };
+    return {
+      key,
+      label: ref.label,
+      color: ref.color,
+      fromColor: sf ? sf.color : st.color,
+      toColor: st ? st.color : sf.color,
+      colorApplied: false,
+      valsA: a.vals,
+      derivsA: a.derivs,
+      valsB: b.vals,
+      derivsB: b.derivs,
+      fromOp: sf ? sf.opacity : 0,
+      toOp: st ? st.opacity : 0,
+      fromStrokeOp: sf ? sf.strokeOpacity : 0,
+      toStrokeOp: st ? st.strokeOpacity : 0,
+      fromStrokeW: sf ? sf.strokeWidth : st.strokeWidth,
+      toStrokeW: st ? st.strokeWidth : sf.strokeWidth,
+      stops: null,
+      areaPath: null,
+      innerPath: null,
+      strokePath: null,
+    };
+  });
+
+  return { sameGrid, m, pGrid, xsFixed, x0A, x1A, x0B, x1B, items };
+}
+
+function snapshotModel(anim) {
+  const e = anim.lastE;
+  const { m, sameGrid, pGrid, xsFixed, x0A, x1A, x0B, x1B, mode, W, H, padTop, baseline, plotH } = anim;
+  const x0 = x0A + (x0B - x0A) * e;
+  const x1 = x1A + (x1B - x1A) * e;
+  const spanT = x1 - x0 || 1;
+  const invSpanT = 1 / spanT;
+  const xs = sameGrid ? xsFixed.slice() : pGrid.map(p => x0 + spanT * p);
+  const series = [];
+
+  for (const it of anim.items) {
+    const opacity = it.fromOp + (it.toOp - it.fromOp) * e;
+    const strokeOpacity = mode === "overlay"
+      ? it.fromStrokeOp + (it.toStrokeOp - it.fromStrokeOp) * e
+      : opacity;
+    const strokeWidth = mode === "overlay"
+      ? it.fromStrokeW + (it.toStrokeW - it.fromStrokeW) * e
+      : 1.6;
+    const normVals = new Array(m);
+    const tangents = new Array(m);
+    let anyPos = false;
+    for (let j = 0; j < m; j++) {
+      const v = Math.max(0, it.valsA[j] + (it.valsB[j] - it.valsA[j]) * e);
+      normVals[j] = v;
+      tangents[j] = (it.derivsA[j] + (it.derivsB[j] - it.derivsA[j]) * e) * invSpanT;
+      if (v > 0) anyPos = true;
+    }
+    if (!anyPos && opacity < 1e-4 && strokeOpacity < 1e-4) continue;
+    series.push({
+      key: it.key,
+      label: it.label,
+      color: it.color,
+      normVals,
+      tangents,
+      opacity,
+      strokeOpacity,
+      strokeWidth,
+    });
+  }
+
+  return {
+    mode, n: m, W, H, padTop, baseline, plotH,
+    xs, x0, x1, pGrid: pGrid.slice(),
+    scale: anim.toModel.scale,
+    peak: series.length ? Math.max(anim.toModel.peak, 1e-9) : 0,
+    series,
+  };
+}
+
+function startMorph(svg, ctrl, idPrefix, fromModel, toModel, dataSig, focusSig, yPeak, yHalf, pre, duration) {
+  ensureVisListener();
+  const plan = buildMorphPlan(fromModel, toModel);
+  const { mode, W, H, padTop, baseline, plotH } = toModel;
+
+  const defs = s("defs");
+  const grid = makeGrid(W, yPeak, yHalf, baseline);
+  const areaGroup = s("g", { class: "spline-areas" });
+  const innerStrokeGroup = s("g", { class: "spline-strokes-inner" });
+  const strokeGroup = s("g", { class: "spline-strokes" });
+
+  plan.items.forEach((it, idx) => {
+    const gradId = `${idPrefix}-m-${idx}`;
+    if (mode === "stacked") {
+      const grad = makeGrad(gradId, padTop, baseline, it.fromColor, 0.34, 0.08);
+      it.stops = [...grad.children];
+      defs.append(grad);
+      it.areaPath = s("path", { d: "", fill: `url(#${gradId})` });
+      it.innerPath = s("path", {
+        d: "",
+        fill: "none",
+        style: { stroke: it.fromColor, strokeOpacity: 0.55 },
+        "stroke-width": 0.9,
+        "stroke-linecap": "round",
+        "stroke-linejoin": "round",
+        "vector-effect": "non-scaling-stroke",
+      });
+      it.strokePath = s("path", {
+        d: "",
+        fill: "none",
+        style: { stroke: it.fromColor, strokeOpacity: 0.94 },
+        "stroke-width": 1.6,
+        "stroke-linecap": "round",
+        "stroke-linejoin": "round",
+        "vector-effect": "non-scaling-stroke",
+      });
+      areaGroup.append(it.areaPath);
+      innerStrokeGroup.append(it.innerPath);
+      strokeGroup.append(it.strokePath);
+    } else {
+      const grad = makeGrad(gradId, padTop, baseline, it.fromColor, 0.28, 0.025);
+      it.stops = [...grad.children];
+      defs.append(grad);
+      it.areaPath = s("path", { d: "", fill: `url(#${gradId})`, style: { opacity: it.fromOp } });
+      it.strokePath = s("path", {
+        d: "",
+        fill: "none",
+        style: { stroke: it.fromColor, strokeOpacity: it.fromStrokeOp },
+        "stroke-width": it.fromStrokeW,
+        "stroke-linecap": "round",
+        "stroke-linejoin": "round",
+        "vector-effect": "non-scaling-stroke",
+      });
+      areaGroup.append(it.areaPath);
+      strokeGroup.append(it.strokePath);
+    }
+  });
+
+  ctrl.overlayCache = null;
+  ctrl.stackedCache = null;
+  svg.classList.add("spline-morphing");
+  fill(svg, defs, grid, areaGroup, innerStrokeGroup, strokeGroup);
+
+  const m = plan.m;
+  const xsT = plan.sameGrid ? plan.xsFixed : new Array(m);
+  const valsAtT = plan.items.map(() => new Array(m));
+  const tangentsAtT = plan.items.map(() => new Array(m));
+  const opsAtT = new Array(plan.items.length);
+  const topEps = 0.5 / plotH;
+  const toY = v => baseline - v * plotH;
+  const toM = sl => -sl * plotH;
+
+  let anim;
+  const paintFrame = e => {
+    anim.lastE = e;
+    const x0T = plan.x0A + (plan.x0B - plan.x0A) * e;
+    const x1T = plan.x1A + (plan.x1B - plan.x1A) * e;
+    const spanT = x1T - x0T || 1;
+    const invSpanT = 1 / spanT;
+    if (!plan.sameGrid) {
+      for (let j = 0; j < m; j++) xsT[j] = x0T + spanT * plan.pGrid[j];
+    }
+    for (let k = 0; k < plan.items.length; k++) {
+      const it = plan.items[k];
+      if (e > 0 && !it.colorApplied && it.fromColor !== it.toColor) {
+        it.colorApplied = true;
+        if (it.strokePath) it.strokePath.style.stroke = it.toColor;
+        if (it.innerPath) it.innerPath.style.stroke = it.toColor;
+        if (it.stops) for (const stEl of it.stops) stEl.style.stopColor = it.toColor;
+      }
+      const dstV = valsAtT[k];
+      const dstM = tangentsAtT[k];
+      for (let j = 0; j < m; j++) {
+        dstV[j] = Math.max(0, it.valsA[j] + (it.valsB[j] - it.valsA[j]) * e);
+        dstM[j] = (it.derivsA[j] + (it.derivsB[j] - it.derivsA[j]) * e) * invSpanT;
+      }
+      opsAtT[k] = it.fromOp + (it.toOp - it.fromOp) * e;
+    }
+
+    const syncDots = ctrl.hoverIdx >= 0 && ctrl.dotByKey?.size && ctrl.state && ctrl.hoverIdx < ctrl.state.n;
+    const hoverX = syncDots ? ctrl.state.xs[ctrl.hoverIdx] : 0;
+
+    if (mode === "stacked") {
+      const layers = buildStackedCurves(xsT, valsAtT, tangentsAtT);
+      const topLayer = computeTopLayer(layers, m, topEps, opsAtT);
+      for (let k = 0; k < plan.items.length; k++) {
+        const it = plan.items[k];
+        const layer = layers[k];
+        const op = opsAtT[k];
+        const loY = layer.loY.map(toY);
+        const loM = layer.loM.map(toM);
+        const hiY = layer.hiY.map(toY);
+        const hiM = layer.hiM.map(toM);
+        const { area, innerStroke, topStroke } = stackedLayerPaths(xsT, layer, k, topLayer, loY, loM, hiY, hiM);
+        it.areaPath.setAttribute("d", area);
+        it.areaPath.style.opacity = String(op);
+        it.innerPath.setAttribute("d", innerStroke);
+        it.innerPath.style.strokeOpacity = String(0.55 * op);
+        it.strokePath.setAttribute("d", topStroke);
+        it.strokePath.style.strokeOpacity = String(0.94 * op);
+        if (syncDots) {
+          const dot = ctrl.dotByKey.get(it.key);
+          if (dot) {
+            const y = plan.sameGrid && m === ctrl.state.n
+              ? hiY[ctrl.hoverIdx]
+              : baseline - evalHermiteWithDeriv(xsT, layer.hiY, layer.hiM, hoverX).val * plotH;
+            dot.style.top = `${((y / H) * 100).toFixed(3)}%`;
+          }
+        }
+      }
+    } else {
+      for (let k = 0; k < plan.items.length; k++) {
+        const it = plan.items[k];
+        const vals = valsAtT[k];
+        const tangents = tangentsAtT[k];
+        const areaOp = opsAtT[k];
+        const strokeOp = it.fromStrokeOp + (it.toStrokeOp - it.fromStrokeOp) * e;
+        const strokeW = it.fromStrokeW + (it.toStrokeW - it.fromStrokeW) * e;
+        const ys = vals.map(toY);
+        const yTangents = tangents.map(toM);
+        const { area, stroke } = bandPaths(xsT, vals, null, null, ys, yTangents, baseline);
+        it.areaPath.setAttribute("d", area);
+        it.areaPath.style.opacity = String(areaOp);
+        it.strokePath.setAttribute("d", stroke);
+        it.strokePath.style.strokeOpacity = String(strokeOp);
+        it.strokePath.setAttribute("stroke-width", strokeW.toFixed(2));
+        if (syncDots) {
+          const dot = ctrl.dotByKey.get(it.key);
+          if (dot) {
+            const y = plan.sameGrid && m === ctrl.state.n
+              ? ys[ctrl.hoverIdx]
+              : baseline - evalHermiteWithDeriv(xsT, vals, tangents, hoverX).val * plotH;
+            dot.style.top = `${((y / H) * 100).toFixed(3)}%`;
+          }
+        }
+      }
+    }
+  };
+
+  anim = {
+    mode, W, H, padTop, baseline, plotH,
+    m, sameGrid: plan.sameGrid, pGrid: plan.pGrid, xsFixed: plan.xsFixed,
+    x0A: plan.x0A, x1A: plan.x1A, x0B: plan.x0B, x1B: plan.x1B,
+    items: plan.items,
+    dataSig, focusSig, toModel, duration,
+    lastE: 0,
+    start: performance.now(),
+    rafId: 0,
+    paint: paintFrame,
+    finish() {
+      cancelAnimationFrame(anim.rafId);
+      activeAnims.delete(anim);
+      if (ctrl.anim === anim) ctrl.anim = null;
+      if (svg.isConnected) {
+        commitCanonical(svg, ctrl, idPrefix, toModel, dataSig, yPeak, yHalf, pre);
+      } else {
+        ctrl.lastModel = toModel;
+        svg.classList.remove("spline-morphing");
+      }
+    },
+  };
+
+  ctrl.anim = anim;
+  activeAnims.add(anim);
+  paintFrame(0);
+
+  const tick = ts => {
+    if (ctrl.anim !== anim) return;
+    if (!svg.isConnected) {
+      activeAnims.delete(anim);
+      ctrl.anim = null;
+      ctrl.lastModel = toModel;
+      svg.classList.remove("spline-morphing");
+      return;
+    }
+    const rawT = duration > 0 ? Math.max(0, Math.min(1, (ts - anim.start) / duration)) : 1;
+    if (document.hidden || rawT >= 1) {
+      anim.finish();
+      return;
+    }
+    paintFrame(easeOut(rawT));
+    anim.rafId = requestAnimationFrame(tick);
+  };
+
+  anim.rafId = requestAnimationFrame(tick);
+}
+
+function updateYLabels(ctrl, showYLabels, peak, yPeak, yHalf, H, formatValue, duration, unitKey) {
+  const unitChanged = unitKey != null && ctrl.lastUnitKey != null && ctrl.lastUnitKey !== unitKey;
+  if (unitKey != null) ctrl.lastUnitKey = unitKey;
+
+  if (showYLabels && peak > 0) {
+    const topLbl = formatValue(peak);
+    const midLbl = formatValue(peak / 2);
+    const topPct = `${((yPeak / H) * 100).toFixed(2)}%`;
+    const midPct = `${((yHalf / H) * 100).toFixed(2)}%`;
+    const numOpts = { duration: Math.min(duration, 320), ...(unitChanged ? { dir: 1 } : null) };
+
+    if (ctrl.yTop.style.top !== topPct) ctrl.yTop.style.top = topPct;
+    ctrl.yTop.hidden = false;
+    morphNumber(ctrl.yTop, topLbl, peak, numOpts);
+
+    const showMid = midLbl !== topLbl && midLbl !== "0" && midLbl !== "$0";
+    if (showMid) {
+      if (ctrl.yMid.style.top !== midPct) ctrl.yMid.style.top = midPct;
+      ctrl.yMid.hidden = false;
+      morphNumber(ctrl.yMid, midLbl, peak / 2, numOpts);
+    } else {
+      ctrl.yMid.hidden = true;
+      morphReset(ctrl.yMid);
+      ctrl.yMid.textContent = "";
+    }
+  } else {
+    ctrl.yTop.hidden = true;
+    ctrl.yMid.hidden = true;
+    morphReset(ctrl.yTop);
+    morphReset(ctrl.yMid);
+    ctrl.yTop.textContent = "";
+    ctrl.yMid.textContent = "";
+  }
 }
 
 export function renderSplineChart(svg, opts) {
@@ -439,6 +1200,8 @@ export function renderSplineChart(svg, opts) {
     padBottom = 4,
     smooth = true,
     headroom = 1.12,
+    duration = 360,
+    unitKey = null,
     formatValue = v => String(v),
     formatBucket = i => String(i),
     formatExtra = null,
@@ -466,8 +1229,6 @@ export function renderSplineChart(svg, opts) {
     })
     .filter(sr => sr.vals.some(v => v > 0));
 
-  // Peak uses exact unsmoothed bucket values so header readouts and gridlines
-  // remain truthful; headroom (~12%) keeps the tallest wave clear of the ceiling.
   let peak = 0;
   if (mode === "stacked") {
     for (let i = 0; i < n; i++) {
@@ -486,17 +1247,66 @@ export function renderSplineChart(svg, opts) {
 
   const wrap = svg.parentElement;
   const ctrl = wrap ? ensureController(wrap, svg) : null;
+  const prevN = ctrl?.state?.n ?? -1;
+  const dataSig = `${idPrefix}|${mode}|${n}|${W}|${H}|${padTop}|${baseline}|${scale}|${smooth ? 1 : 0}|${active.map(sr => `${sr.key}:${sr.color}:${sr.vals.join(",")}`).join(";")}`;
+  const focusSig = mode === "overlay" ? active.map(sr => (sr.focused ? "2" : sr.dimmed ? "1" : "0")).join("") : "";
 
-  const hoverSeries = [];
-  let patchedOverlay = false;
+  const syncHover = () => {
+    if (!ctrl) return;
+    if (ctrl.hoverIdx >= 0 && (wrap.matches(":hover") || ctrl.touchPinned)) {
+      const r = svg.getBoundingClientRect();
+      if (r.width > 0 && r.height > 0 && r.bottom > 0 && r.top < window.innerHeight) {
+        const idx = prevN >= 0 && prevN !== n ? ctrl.idxFromClientX(ctrl.lastClientX) : ctrl.hoverIdx;
+        if (idx >= 0 && idx < n) {
+          ctrl.renderHover(idx, ctrl.lastClientX, ctrl.lastClientY, ctrl.isTouch);
+        } else {
+          ctrl.clearHover();
+        }
+      } else {
+        ctrl.clearHover();
+      }
+    } else if (ctrl.hoverIdx >= 0) {
+      ctrl.clearHover();
+    }
+  };
 
-  if (mode === "overlay" && ctrl?.overlayCache) {
-    const overlaySig = `${idPrefix}|${n}|${W}|${H}|${scale}|${active.map(sr => `${sr.key}:${sr.color}:${sr.vals.join(",")}`).join(";")}`;
-    if (ctrl.overlayCache.sig === overlaySig) {
-      patchedOverlay = true;
-      for (const sr of active) {
+  // Let an identical in-flight morph finish without restarting ease-out.
+  if (ctrl?.anim && ctrl.anim.dataSig === dataSig && ctrl.anim.focusSig === focusSig) {
+    const running = ctrl.anim;
+    const pre = computeCanonicalHover(running.toModel, active);
+    ctrl.state = {
+      n, xs, W, H, padTop, baseline,
+      hoverSeries: pre.hoverSeries, formatValue, formatBucket, formatExtra, emptyHoverText, onHover,
+    };
+    syncHover();
+    if (ctrl.hoverIdx >= 0 && ctrl.dotByKey?.size) running.paint(running.lastE);
+    updateYLabels(ctrl, showYLabels, peak, yPeak, yHalf, H, formatValue, duration, unitKey);
+    return { peak, scale };
+  }
+
+  let wasAnimating = false;
+  let fromModel = ctrl?.lastModel || null;
+  if (ctrl?.anim) {
+    wasAnimating = true;
+    const prevAnim = ctrl.anim;
+    cancelAnimationFrame(prevAnim.rafId);
+    activeAnims.delete(prevAnim);
+    ctrl.anim = null;
+    fromModel = snapshotModel(prevAnim);
+  }
+
+  let hoverSeries = null;
+  let skippedRebuild = false;
+
+  if (!wasAnimating && ctrl) {
+    if (mode === "overlay" && ctrl.overlayCache?.sig === dataSig) {
+      skippedRebuild = true;
+      hoverSeries = [];
+      const modelByKey = new Map((ctrl.lastModel?.series || []).map(sm => [sm.key, sm]));
+      for (let i = active.length - 1; i >= 0; i--) {
+        const sr = active[i];
         const rec = ctrl.overlayCache.byKey.get(sr.key);
-        if (!rec) { patchedOverlay = false; hoverSeries.length = 0; break; }
+        if (!rec) { skippedRebuild = false; hoverSeries = null; break; }
         const areaOp = sr.focused ? 1 : sr.dimmed ? 0.12 : 0.56;
         const strokeOp = sr.focused ? 1 : sr.dimmed ? 0.18 : 0.88;
         const strokeW = sr.focused ? 2.1 : sr.dimmed ? 1.2 : 1.65;
@@ -505,164 +1315,68 @@ export function renderSplineChart(svg, opts) {
           rec.strokePath.style.strokeOpacity = String(strokeOp);
           rec.strokePath.setAttribute("stroke-width", String(strokeW));
         }
-        hoverSeries.push({ label: sr.label, color: sr.color, vals: sr.vals, dotYs: rec.ys, dimmed: !!sr.dimmed, focused: !!sr.focused });
+        const sm = modelByKey.get(sr.key);
+        if (sm) {
+          sm.opacity = areaOp;
+          sm.strokeOpacity = strokeOp;
+          sm.strokeWidth = strokeW;
+        }
+        hoverSeries.push({ key: sr.key, label: sr.label, color: sr.color, vals: sr.vals, dotYs: rec.ys, dimmed: !!sr.dimmed, focused: !!sr.focused });
+      }
+    } else if (mode === "stacked" && ctrl.stackedCache?.sig === dataSig) {
+      skippedRebuild = true;
+      hoverSeries = [];
+      for (const sr of active) {
+        const dotYs = ctrl.stackedCache.dotYsByKey.get(sr.key);
+        if (!dotYs) { skippedRebuild = false; hoverSeries = null; break; }
+        hoverSeries.push({ key: sr.key, label: sr.label, color: sr.color, vals: sr.vals, dotYs, dimmed: false, focused: false });
       }
     }
   }
 
-  if (!patchedOverlay) {
-    if (ctrl) ctrl.overlayCache = null;
-    const defs = s("defs");
-    const grid = s("g", { class: "spline-grid" });
-    grid.append(
-      s("line", { x1: 0, x2: W, y1: f2(yPeak), y2: f2(yPeak), style: { stroke: "var(--grid)" }, "stroke-dasharray": "2 3", "vector-effect": "non-scaling-stroke" }),
-      s("line", { x1: 0, x2: W, y1: f2(yHalf), y2: f2(yHalf), style: { stroke: "var(--grid)" }, "stroke-dasharray": "2 3", "vector-effect": "non-scaling-stroke" }),
-      s("line", { x1: 0, x2: W, y1: f2(baseline), y2: f2(baseline), style: { stroke: "var(--rule)" }, "vector-effect": "non-scaling-stroke" }),
+  if (!skippedRebuild) {
+    const toModel = buildModel(mode, n, W, H, padTop, baseline, plotH, xs, scale, peak, active);
+    const pre = computeCanonicalHover(toModel, active);
+    hoverSeries = pre.hoverSeries;
+
+    if (ctrl) {
+      ctrl.state = {
+        n, xs, W, H, padTop, baseline,
+        hoverSeries, formatValue, formatBucket, formatExtra, emptyHoverText, onHover,
+      };
+      syncHover();
+    }
+
+    const canAnimate = !!(
+      ctrl
+      && fromModel
+      && fromModel.mode === toModel.mode
+      && fromModel.W === toModel.W
+      && fromModel.H === toModel.H
+      && (fromModel.series.length > 0 || toModel.series.length > 0)
+      && duration > 0
+      && !reducedMQ?.matches
+      && typeof document !== "undefined" && !document.hidden
+      && typeof requestAnimationFrame === "function"
+      && svg.isConnected
+      && svg.getClientRects().length > 0
     );
 
-    const areaGroup = s("g", { class: "spline-areas" });
-    const innerStrokeGroup = s("g", { class: "spline-strokes-inner" });
-    const strokeGroup = s("g", { class: "spline-strokes" });
-
-    if (mode === "stacked") {
-      const layers = buildStackedCurves(xs, active.map(sr => sr.plotVals));
-      const toY = v => baseline - (v / scale) * plotH;
-      const toM = m => -(m / scale) * plotH;
-
-      const topLayer = new Array(Math.max(1, n - 1)).fill(-1);
-      if (n === 1) {
-        for (let k = layers.length - 1; k >= 0; k--) {
-          if (layers[k].vals[0] > 0) { topLayer[0] = k; break; }
-        }
-      } else {
-        for (let i = 0; i < n - 1; i++) {
-          for (let k = layers.length - 1; k >= 0; k--) {
-            if (layers[k].vals[i] > 0 || layers[k].vals[i + 1] > 0) {
-              topLayer[i] = k;
-              break;
-            }
-          }
-        }
-      }
-
-      layers.forEach((layer, idx) => {
-        const sr = active[idx];
-        const gradId = `${idPrefix}-g-${idx}`;
-        defs.append(s("linearGradient", {
-          id: gradId,
-          gradientUnits: "userSpaceOnUse",
-          x1: 0, y1: f2(padTop), x2: 0, y2: f2(baseline),
-        },
-          s("stop", { offset: "0%", style: { stopColor: sr.color, stopOpacity: 0.34 } }),
-          s("stop", { offset: "100%", style: { stopColor: sr.color, stopOpacity: 0.08 } })));
-
-        const loY = layer.loY.map(toY);
-        const loM = layer.loM.map(toM);
-        const hiY = layer.hiY.map(toY);
-        const hiM = layer.hiM.map(toM);
-        const { area, innerStroke, topStroke } = stackedLayerPaths(xs, layer, idx, topLayer, loY, loM, hiY, hiM);
-        if (area) areaGroup.append(s("path", { d: area, fill: `url(#${gradId})` }));
-        if (innerStroke) {
-          innerStrokeGroup.append(s("path", {
-            d: innerStroke,
-            fill: "none",
-            style: { stroke: sr.color, strokeOpacity: 0.55 },
-            "stroke-width": 0.9,
-            "stroke-linecap": "round",
-            "stroke-linejoin": "round",
-            "vector-effect": "non-scaling-stroke",
-          }));
-        }
-        if (topStroke) {
-          strokeGroup.append(s("path", {
-            d: topStroke,
-            fill: "none",
-            style: { stroke: sr.color, strokeOpacity: 0.94 },
-            "stroke-width": 1.6,
-            "stroke-linecap": "round",
-            "stroke-linejoin": "round",
-            "vector-effect": "non-scaling-stroke",
-          }));
-        }
-        // Preserve exact unsmoothed bucket values in hover readouts while
-        // snapping the dot onto the rendered wave.
-        hoverSeries.push({ label: sr.label, color: sr.color, vals: sr.vals, dotYs: hiY, dimmed: false, focused: false });
-      });
+    if (canAnimate) {
+      startMorph(svg, ctrl, idPrefix, fromModel, toModel, dataSig, focusSig, yPeak, yHalf, pre, duration);
     } else {
-      // Draw highest-ranked series last (on top) with stable DOM order so
-      // focusing/dimming animates opacity cleanly in place.
-      const ordered = active
-        .map((sr, origIdx) => ({ sr, origIdx }))
-        .sort((a, b) => b.origIdx - a.origIdx);
-
-      const byKey = new Map();
-      for (const { sr, origIdx } of ordered) {
-        const gradId = `${idPrefix}-g-${origIdx}`;
-        const areaOp = sr.focused ? 1 : sr.dimmed ? 0.12 : 0.56;
-        const strokeOp = sr.focused ? 1 : sr.dimmed ? 0.18 : 0.88;
-        const strokeW = sr.focused ? 2.1 : sr.dimmed ? 1.2 : 1.65;
-
-        defs.append(s("linearGradient", {
-          id: gradId,
-          gradientUnits: "userSpaceOnUse",
-          x1: 0, y1: f2(padTop), x2: 0, y2: f2(baseline),
-        },
-          s("stop", { offset: "0%", style: { stopColor: sr.color, stopOpacity: 0.28 } }),
-          s("stop", { offset: "100%", style: { stopColor: sr.color, stopOpacity: 0.025 } })));
-
-        const ys = sr.plotVals.map(v => baseline - (v / scale) * plotH);
-        const tangents = monotoneTangents(xs, ys);
-        const { area, stroke } = bandPaths(xs, sr.plotVals, null, null, ys, tangents, baseline);
-        const areaPath = area ? s("path", { d: area, fill: `url(#${gradId})`, style: { opacity: areaOp } }) : null;
-        const strokePath = stroke ? s("path", {
-          d: stroke,
-          fill: "none",
-          style: { stroke: sr.color, strokeOpacity: strokeOp },
-          "stroke-width": strokeW,
-          "stroke-linecap": "round",
-          "stroke-linejoin": "round",
-          "vector-effect": "non-scaling-stroke",
-        }) : null;
-        if (areaPath) areaGroup.append(areaPath);
-        if (strokePath) strokeGroup.append(strokePath);
-        byKey.set(sr.key, { areaPath, strokePath, ys });
-        hoverSeries.push({ label: sr.label, color: sr.color, vals: sr.vals, dotYs: ys, dimmed: !!sr.dimmed, focused: !!sr.focused });
-      }
-      if (ctrl) {
-        const overlaySig = `${idPrefix}|${n}|${W}|${H}|${scale}|${active.map(sr => `${sr.key}:${sr.color}:${sr.vals.join(",")}`).join(";")}`;
-        ctrl.overlayCache = { sig: overlaySig, byKey };
-      }
+      commitCanonical(svg, ctrl, idPrefix, toModel, dataSig, yPeak, yHalf, pre);
     }
-
-    fill(svg, defs, grid, areaGroup, innerStrokeGroup, strokeGroup);
-  }
-
-  if (ctrl) {
+  } else if (ctrl) {
     ctrl.state = {
       n, xs, W, H, padTop, baseline,
       hoverSeries, formatValue, formatBucket, formatExtra, emptyHoverText, onHover,
     };
-    if (showYLabels && peak > 0) {
-      const topLbl = formatValue(peak);
-      const midLbl = formatValue(peak / 2);
-      fill(ctrl.yLabels,
-        h("span.spline-ylab", { style: { top: `${((yPeak / H) * 100).toFixed(2)}%` } }, topLbl),
-        midLbl !== topLbl && midLbl !== "0" && midLbl !== "$0"
-          ? h("span.spline-ylab", { style: { top: `${((yHalf / H) * 100).toFixed(2)}%` } }, midLbl)
-          : null);
-    } else {
-      fill(ctrl.yLabels, null);
-    }
-    if (ctrl.hoverIdx >= 0 && ctrl.hoverIdx < n && (wrap.matches(":hover") || ctrl.touchPinned)) {
-      const r = svg.getBoundingClientRect();
-      if (r.width > 0 && r.height > 0 && r.bottom > 0 && r.top < window.innerHeight) {
-        ctrl.renderHover(ctrl.hoverIdx, ctrl.lastClientX, ctrl.lastClientY, ctrl.isTouch);
-      } else {
-        ctrl.clearHover();
-      }
-    } else if (ctrl.hoverIdx >= 0) {
-      ctrl.clearHover();
-    }
+    syncHover();
+  }
+
+  if (ctrl) {
+    updateYLabels(ctrl, showYLabels, peak, yPeak, yHalf, H, formatValue, duration, unitKey);
   }
 
   return { peak, scale };

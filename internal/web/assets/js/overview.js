@@ -31,6 +31,8 @@ function loadChoice(key, valid, fallback) {
 let curSpan = loadChoice(SPAN_KEY, SPANS, DEFAULT_SPAN);
 let curMetric = loadChoice(METRIC_KEY, METRICS, DEFAULT_METRIC);
 let lastActivity = null;
+let lastActivitySpan = null;
+let pendingSpanSwitch = false;
 let apmMaxRefs = null;
 const capRefs = {};
 
@@ -44,6 +46,7 @@ export function initActivitySpan(onPick) {
     onclick: () => {
       if (curSpan === v) return;
       curSpan = v;
+      pendingSpanSwitch = true;
       try { localStorage.setItem(SPAN_KEY, v); } catch {}
       for (const b of el.children) b.setAttribute("aria-pressed", String(b.textContent === v));
       onPick(v);
@@ -51,10 +54,14 @@ export function initActivitySpan(onPick) {
   }, v)));
 }
 
-function redrawActivity() {
+function redrawActivity({ metricSwitch = false } = {}) {
   if (!lastActivity) return;
   const { activity, ups, colors } = lastActivity;
-  const { peak, formattedPeak, unit } = drawActivity($("#apm"), $("#strip"), $("#apm-axis"), activity, colors, curMetric);
+  const isSwitch = metricSwitch || pendingSpanSwitch || (lastActivitySpan != null && lastActivitySpan !== activity.span);
+  if (!metricSwitch) pendingSpanSwitch = false;
+  lastActivitySpan = activity.span;
+  const duration = isSwitch ? 360 : 280;
+  const { peak, formattedPeak, unit } = drawActivity($("#apm"), $("#strip"), $("#apm-axis"), activity, colors, curMetric, { duration });
   const maxEl = $("#apm-max");
   if (!apmMaxRefs || !apmMaxRefs.numEl.isConnected) {
     const numEl = h("b");
@@ -62,7 +69,7 @@ function redrawActivity() {
     fill(maxEl, "max ", numEl, unitNode);
     apmMaxRefs = { numEl, unitNode };
   }
-  morphNumber(apmMaxRefs.numEl, formattedPeak, peak);
+  morphNumber(apmMaxRefs.numEl, formattedPeak, peak, { duration: isSwitch ? 320 : 280, ...(metricSwitch ? { dir: 1 } : null) });
   const uTxt = ` / ${unit}`;
   if (apmMaxRefs.unitNode.nodeValue !== uTxt) apmMaxRefs.unitNode.nodeValue = uTxt;
   legend($("#apm-legend"), ups, activity.buckets, curMetric);
@@ -78,8 +85,7 @@ export function initActivityMetric() {
       curMetric = v;
       try { localStorage.setItem(METRIC_KEY, v); } catch {}
       for (const b of el.children) b.setAttribute("aria-pressed", String(b.textContent === v));
-      if (apmMaxRefs) morphReset(apmMaxRefs.numEl);
-      redrawActivity();
+      redrawActivity({ metricSwitch: true });
     },
   }, v)));
 }

@@ -1,7 +1,7 @@
 import { $, h, s, fill, glyph } from "./dom.js";
 import { int, tok, money, pct, stamp } from "./fmt.js";
 import { elOf } from "./tables.js";
-import { palette, elementShade, bucketLabel, axisTicks, formatMetric } from "./chart.js";
+import { palette, elementShade, bucketLabel, axisTicks, renderAxisTicks, spanDir, formatMetric } from "./chart.js";
 import { renderSplineChart, showTooltip, hideTooltip } from "./spline.js";
 import { morphNumber } from "./morph.js";
 
@@ -80,15 +80,9 @@ function cacheNum(item) {
 }
 
 function applyBar(td, val, maxVal, color, active) {
-  if (active && maxVal > 0 && val > 0) {
-    td.classList.add("u-bar-cell");
-    td.style.setProperty("--bar-w", `${Math.min(100, (val / maxVal) * 100).toFixed(1)}%`);
-    td.style.setProperty("--bar-c", color);
-  } else {
-    td.classList.remove("u-bar-cell");
-    td.style.removeProperty("--bar-w");
-    td.style.removeProperty("--bar-c");
-  }
+  td.style.setProperty("--bar-c", color);
+  const w = active && maxVal > 0 && val > 0 ? Math.min(100, (val / maxVal) * 100) : 0;
+  td.style.setProperty("--bar-w", `${w.toFixed(1)}%`);
 }
 
 function shortModelName(label, upstream) {
@@ -154,6 +148,9 @@ export class UsagePanel {
     this.hasRenderedFlame = false;
     this.tableCache = null;
     this.legendCache = null;
+    this.pendingSwitch = false;
+    this.lastChartSpan = null;
+    this.lastChartBy = null;
 
     // Build stable chart scaffolding once so hover listeners persist across polls.
     this.legendEl = h("div.usage-legend", { "aria-label": "Plotted series" });
@@ -165,6 +162,7 @@ export class UsagePanel {
     initSeg(this.byEl, BY_OPTS, this.by, v => {
       if (this.by === v) return;
       this.by = v;
+      this.pendingSwitch = true;
       saveChoice(BY_KEY, v);
       syncSeg(this.byEl, v);
       this.focus = null;
@@ -179,12 +177,13 @@ export class UsagePanel {
       saveChoice(METRIC_KEY, v);
       syncSeg(this.metricEl, v);
       this.pruneFocus();
-      this.redraw();
+      this.redraw(360);
     });
 
     initSeg(this.spanEl, SPAN_OPTS, this.span, v => {
       if (this.span === v) return;
       this.span = v;
+      this.pendingSwitch = true;
       saveChoice(SPAN_KEY, v);
       syncSeg(this.spanEl, v);
       this.updateMoreLink();
@@ -295,9 +294,13 @@ export class UsagePanel {
   }
 
   render(data) {
+    const userSwitch = this.pendingSwitch
+      || (this.lastChartSpan != null && data?.span && data.span !== this.lastChartSpan)
+      || (this.lastChartBy != null && data?.by && data.by !== this.lastChartBy);
+    this.pendingSwitch = false;
     this.data = data;
     this.pruneFocus();
-    this.redraw();
+    this.redraw(userSwitch ? 360 : 280);
   }
 
   sortedItems() {
@@ -342,13 +345,13 @@ export class UsagePanel {
     return (f.kind === "item" && f.key === item.key) || (f.kind === "provider" && item.upstream === f.provider);
   }
 
-  redraw() {
+  redraw(duration = 360) {
     this.renderFocusPill();
     const sorted = this.sortedItems();
     const colors = this.colorMap(sorted);
     this.renderFlame(sorted, colors);
     this.renderTable(sorted, colors);
-    this.renderChart(sorted, colors);
+    this.renderChart(sorted, colors, duration);
   }
 
   renderFocusPill() {
@@ -484,7 +487,7 @@ export class UsagePanel {
       return { g, children };
     });
 
-    const sig = `${by}|${span}|${groupData.map(({ g, children }) => `${g.label}:${children.map(c => c.label).join(",")}`).join(";")}`;
+    const sig = `${by}|${groupData.map(({ g, children }) => `${g.label}:${children.map(c => c.label).join(",")}`).join(";")}`;
 
     const showTip = (e, tip) => {
       if (!tip) return;
@@ -576,8 +579,7 @@ export class UsagePanel {
     }
 
     const { track, recs } = this.flameCache;
-    // Enable smooth flex-grow/gap/opacity transitions ONLY on in-place updates
-    // (zoom/unzoom and metric morph), never on initial mount or by/span swaps.
+    // Smooth flex-grow/gap/opacity transitions on in-place updates (zoom, metric, matching-label span swaps).
     if (!rebuilt && !reducedMotion() && !track.classList.contains("flame-anim")) {
       track.classList.remove("flame-swap");
       track.classList.add("flame-anim");
@@ -802,10 +804,10 @@ export class UsagePanel {
             it.revoked_at ? h("span.tag.revoked", "revoked") : null,
             drillA));
 
-        const reqTd = h("td.n.u-col-req");
-        const tokTd = h("td.n.u-col-tok");
+        const reqTd = h("td.n.u-col-req.u-bar-cell");
+        const tokTd = h("td.n.u-col-tok.u-bar-cell");
         const cacheTd = h("td.n.dim.u-col-cache");
-        const costTd = h("td.n.u-col-cost");
+        const costTd = h("td.n.u-col-cost.u-bar-cell");
 
         const rec = { tr: null, item: it, swatch, color, drillA, drillHref, reqTd, tokTd, cacheTd, costTd };
         const tr = h("tr", {
@@ -834,12 +836,13 @@ export class UsagePanel {
     this.tableCache = sorted.length ? { keySig, reqTh, tokTh, costTh, rows: rowMap } : null;
   }
 
-  renderChart(sorted, itemColors) {
+  renderChart(sorted, itemColors, duration = 360) {
     const span = this.data?.span || this.span;
     const by = this.data?.by || this.by;
     const metric = this.metric;
     const buckets = Array.isArray(this.data?.buckets) ? this.data.buckets : [];
     const bucketMS = this.data?.bucket_ms || (span === "24h" ? 1800e3 : span === "30d" ? 86400e3 : 10800e3);
+    const dir = buckets.length ? spanDir(this.lastChartSpan, span) : 0;
 
     // Plot top 6, swapping in an out-of-top-6 focused item so its curve still renders.
     let plotted = sorted.slice(0, TOP_N);
@@ -909,6 +912,8 @@ export class UsagePanel {
       padBottom: 4,
       smooth: true,
       headroom: 1.12,
+      duration,
+      unitKey: metric,
       formatValue: fmt,
       formatBucket: idx => bucketLabel(buckets[idx], bucketMS),
       emptyHoverText: metric === "tok" ? "no tokens" : metric === "req" ? "no requests" : "no cost",
@@ -917,6 +922,10 @@ export class UsagePanel {
 
     const metricName = metric === "tok" ? "tokens" : metric === "req" ? "requests" : "cost";
     this.svgEl.setAttribute("aria-label", `Usage ${metricName} by ${by} over the last ${span}`);
-    fill(this.axisEl, buckets.length ? axisTicks(span, buckets).map(t => h("span", t)) : []);
+    renderAxisTicks(this.axisEl, buckets.length ? axisTicks(span, buckets) : [], dir);
+    if (this.data) {
+      this.lastChartSpan = span;
+      this.lastChartBy = by;
+    }
   }
 }
