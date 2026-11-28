@@ -20,11 +20,23 @@ const SERIES_PALETTE = [
   "var(--s4)",
   "var(--s5)",
   "var(--s6)",
+  "var(--s7)",
+  "var(--s8)",
 ];
 const OTHER_COLOR = "var(--s-other)";
 const TOP_N = 6;
 
 const reducedMotion = () => typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches;
+const cmpStr = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
+
+function fnv1a(str) {
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < str.length; i++) {
+    hash ^= str.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193);
+  }
+  return hash >>> 0;
+}
 
 function loadChoice(key, valid, fallback) {
   try {
@@ -69,6 +81,10 @@ function pct1(f) {
   return `${p.toFixed(1)}%`;
 }
 
+function pctCell(f) {
+  return f > 0 && f < 0.01 ? pct1(f) : pct(f);
+}
+
 function cacheRate(item) {
   const prompt = (item.input || 0) + (item.cache_read || 0) + (item.cache_write || 0);
   return prompt > 0 ? pct((item.cache_read || 0) / prompt) : "—";
@@ -93,12 +109,16 @@ function shortModelName(label, upstream) {
 }
 
 const shortLeafLabel = leaf => shortModelName(leaf.label, leaf.upstream);
+const modelShade = (leaf, fallbackUpstream) => elementShade(elOf(leaf.upstream || fallbackUpstream), fnv1a(leaf.label) % 3);
+const modelTint = label => `tint-${(fnv1a(label) >>> 8) % 3}`;
 
 function sameFocus(a, b) {
   if (!a || !b || a.kind !== b.kind) return false;
   if (a.kind === "item") return a.key === b.key;
   if (a.kind === "provider") return a.provider === b.provider;
   if (a.kind === "leaf") return a.parent === b.parent && a.model === b.model;
+  if (a.kind === "other") return true;
+  if (a.kind === "childOther") return a.parent === b.parent;
   return false;
 }
 
@@ -107,7 +127,180 @@ function focusLabel(f) {
   if (f.kind === "item") return f.key;
   if (f.kind === "provider") return f.provider;
   if (f.kind === "leaf") return `${f.parent} › ${f.model}`;
+  if (f.kind === "other") return "other";
+  if (f.kind === "childOther") return `${f.parent} › other models`;
   return "";
+}
+
+function normalizeVisualWeights(rawShares, floors) {
+  const n = rawShares.length;
+  if (n === 0) return [];
+  if (n === 1) return [1];
+  const floorSum = floors.reduce((a, b) => a + b, 0);
+  if (floorSum >= 1) {
+    return floors.map(f => f / floorSum);
+  }
+  const locked = new Array(n).fill(false);
+  const out = rawShares.slice();
+  for (let iter = 0; iter < n; iter++) {
+    let lockedFloor = 0;
+    let freeRaw = 0;
+    let freeCount = 0;
+    for (let i = 0; i < n; i++) {
+      if (locked[i]) lockedFloor += floors[i];
+      else {
+        freeRaw += rawShares[i];
+        freeCount++;
+      }
+    }
+    const rem = Math.max(0, 1 - lockedFloor);
+    let changed = false;
+    for (let i = 0; i < n; i++) {
+      if (locked[i]) {
+        out[i] = floors[i];
+      } else {
+        const v = freeRaw > 0 ? (rawShares[i] / freeRaw) * rem : (freeCount > 0 ? rem / freeCount : 0);
+        if (v < floors[i]) {
+          locked[i] = true;
+          out[i] = floors[i];
+          changed = true;
+        } else {
+          out[i] = v;
+        }
+      }
+    }
+    if (!changed) break;
+  }
+  const sum = out.reduce((a, b) => a + b, 0);
+  return sum > 0 ? out.map(v => v / sum) : rawShares;
+}
+
+function foldTier1(groups, total, metric, trackW) {
+  if (groups.length < 3 || !total) return { head: groups, tail: [] };
+  const isTiny = g => {
+    const sh = metricVal(g, metric) / total;
+    return sh < 0.03 || sh * trackW < 28;
+  };
+  let split = groups.length;
+  while (split > 0 && isTiny(groups[split - 1])) split--;
+  if (split === 0) split = Math.max(1, Math.min(4, groups.length - 2));
+  if (groups.length - split < 2) return { head: groups, tail: [] };
+  return { head: groups.slice(0, split), tail: groups.slice(split) };
+}
+
+function foldOtherResidual(members, otherTotal, metric, pinLabel = null) {
+  if (members.length <= 8 || !otherTotal) return { head: members, more: [] };
+  let split = members.length;
+  while (split > 0 && metricVal(members[split - 1], metric) / otherTotal < 0.02) split--;
+  if (split === 0) split = Math.max(1, Math.min(8, members.length - 2));
+  if (members.length - split < 2) return { head: members, more: [] };
+  let head = members.slice(0, split);
+  let more = members.slice(split);
+  if (pinLabel && !head.some(g => g.label === pinLabel)) {
+    const idx = more.findIndex(g => g.label === pinLabel);
+    if (idx >= 0) {
+      head = [...head, more[idx]];
+      more = more.filter((_, i) => i !== idx);
+      if (more.length === 1) {
+        head = [...head, more[0]];
+        more = [];
+      }
+    }
+  }
+  return { head, more };
+}
+
+function foldTier2Unzoomed(children, childSum, metric, parentPx) {
+  if (children.length < 2 || !childSum) return { mode: "items", head: children, tail: [] };
+  if (children.every(c => (metricVal(c, metric) / childSum) * parentPx < 22)) {
+    return { mode: "summary", head: [], tail: children };
+  }
+  const isTiny = c => {
+    const sp = metricVal(c, metric) / childSum;
+    return sp < 0.04 || sp * parentPx < 22;
+  };
+  let split = children.length;
+  while (split > 0 && isTiny(children[split - 1])) split--;
+  if (split === 0) split = Math.max(1, Math.min(4, children.length - 2));
+  if (children.length - split < 2) return { mode: "items", head: children, tail: [] };
+  return { mode: "items", head: children.slice(0, split), tail: children.slice(split) };
+}
+
+function foldTier2Zoomed(children, childSum, metric, trackW) {
+  if (children.length < 2 || !childSum) return { head: children, tail: [] };
+  const isTiny = c => {
+    const sp = metricVal(c, metric) / childSum;
+    return sp < 0.025 || sp * trackW < 24;
+  };
+  let split = children.length;
+  while (split > 0 && isTiny(children[split - 1])) split--;
+  if (split === 0) split = Math.max(1, Math.min(4, children.length - 2));
+  if (children.length - split < 2) return { head: children, tail: [] };
+  return { head: children.slice(0, split), tail: children.slice(split) };
+}
+
+function aggregateGroups(members, label, metric) {
+  let requests = 0;
+  let tokens = 0;
+  let cost_micros = 0;
+  let unpriced = 0;
+  const childMap = new Map();
+  for (const g of members) {
+    requests += g.requests || 0;
+    tokens += g.tokens || 0;
+    cost_micros += g.cost_micros || 0;
+    unpriced += g.unpriced || 0;
+    for (const c of (g.children || [])) {
+      if (metricVal(c, metric) <= 0) continue;
+      let acc = childMap.get(c.label);
+      if (!acc) {
+        acc = { label: c.label, upstream: c.upstream || g.upstream || "", requests: 0, tokens: 0, cost_micros: 0, unpriced: 0 };
+        childMap.set(c.label, acc);
+      }
+      acc.requests += c.requests || 0;
+      acc.tokens += c.tokens || 0;
+      acc.cost_micros += c.cost_micros || 0;
+      acc.unpriced += c.unpriced || 0;
+    }
+  }
+  const children = [...childMap.values()].sort((a, b) => cmpMetric(a, b, metric, "label"));
+  return { label, requests, tokens, cost_micros, unpriced, children, members };
+}
+
+function aggregateChildren(members, label) {
+  let requests = 0;
+  let tokens = 0;
+  let cost_micros = 0;
+  let unpriced = 0;
+  for (const c of members) {
+    requests += c.requests || 0;
+    tokens += c.tokens || 0;
+    cost_micros += c.cost_micros || 0;
+    unpriced += c.unpriced || 0;
+  }
+  return { label, requests, tokens, cost_micros, unpriced, members };
+}
+
+function makeFlameCell(isTier1, attrs) {
+  const dotEl = isTier1 ? h("i.fl-dot") : null;
+  const nameEl = h("span.fl-name");
+  const pctEl = h("span.fl-pct");
+  const inner = h("span.fl-in",
+    dotEl,
+    nameEl,
+    h("span.fl-meta", h("span.fl-sep", "·"), pctEl));
+  const btn = h(isTier1 ? "button.flame-cell.tier1" : "button.flame-cell.tier2", attrs, inner);
+  return { btn, dotEl, nameEl, pctEl, dotColor: "" };
+}
+
+function patchFlameCell(cell, name, pctText, fit, dotColor = null) {
+  if (cell.nameEl.textContent !== name) cell.nameEl.textContent = name;
+  if (cell.pctEl.textContent !== pctText) cell.pctEl.textContent = pctText;
+  if (cell.btn.dataset.fit !== fit) cell.btn.dataset.fit = fit;
+  if (cell.dotEl && dotColor != null && cell.dotColor !== dotColor) {
+    cell.dotEl.style.background = dotColor;
+    cell.dotColor = dotColor;
+  }
 }
 
 function initSeg(el, opts, current, onPick) {
@@ -144,8 +337,20 @@ export class UsagePanel {
     this.zoom = null;
     this.data = null;
 
+    this.colorRegistry = {
+      key: { map: new Map(), counts: new Array(SERIES_PALETTE.length).fill(0) },
+      model: { map: new Map(), counts: new Array(SERIES_PALETTE.length).fill(0) },
+    };
+
     this.flameCache = null;
     this.hasRenderedFlame = false;
+    this.pendingFlameSwap = false;
+    this.pendingChildOtherSwap = false;
+    this.scrollTableToFocus = false;
+    this.flameW = Math.round(this.flameEl.clientWidth || 0);
+    this.flameResizeRaf = 0;
+    this.lastPlan = null;
+
     this.tableCache = null;
     this.legendCache = null;
     this.pendingSwitch = false;
@@ -163,6 +368,7 @@ export class UsagePanel {
       if (this.by === v) return;
       this.by = v;
       this.pendingSwitch = true;
+      this.pendingFlameSwap = true;
       saveChoice(BY_KEY, v);
       syncSeg(this.byEl, v);
       this.focus = null;
@@ -176,7 +382,6 @@ export class UsagePanel {
       this.metric = v;
       saveChoice(METRIC_KEY, v);
       syncSeg(this.metricEl, v);
-      this.pruneFocus();
       this.redraw(360);
     });
 
@@ -184,6 +389,7 @@ export class UsagePanel {
       if (this.span === v) return;
       this.span = v;
       this.pendingSwitch = true;
+      this.pendingFlameSwap = true;
       saveChoice(SPAN_KEY, v);
       syncSeg(this.spanEl, v);
       this.updateMoreLink();
@@ -196,19 +402,23 @@ export class UsagePanel {
       if (e.key !== "Escape" || (!this.focus && !this.zoom)) return;
       if ($('[data-view="overview"]')?.hidden) return;
       if (e.target?.closest?.("input, textarea, select")) return;
-      this.clearAll();
+      this.stepBack();
     });
 
-    // Re-fit inline labels as groups resize during zoom transitions or viewport changes.
-    this.groupRO = typeof ResizeObserver !== "undefined"
+    this.flameRO = typeof ResizeObserver !== "undefined"
       ? new ResizeObserver(entries => {
-        if (!this.flameCache) return;
-        for (const entry of entries) {
-          const rec = this.flameCache.byEl.get(entry.target);
-          if (rec) this.syncGroupLabels(rec, entry.contentRect.width);
-        }
+        const w = Math.round(entries[0]?.contentRect?.width ?? this.flameEl.clientWidth ?? 0);
+        if (!w || w === this.flameW) return;
+        this.flameW = w;
+        if (this.flameResizeRaf) return;
+        this.flameResizeRaf = requestAnimationFrame(() => {
+          this.flameResizeRaf = 0;
+          if (!this.data) return;
+          this.handleFlameResize();
+        });
       })
       : null;
+    this.flameRO?.observe(this.flameEl);
 
     this.redraw();
   }
@@ -222,75 +432,156 @@ export class UsagePanel {
     fill(this.moreEl, h("a.more", { href }, "more"));
   }
 
+  trackWidth() {
+    const w = Math.round(this.flameEl.clientWidth || this.flameW || 0);
+    if (w > 0) this.flameW = w;
+    return Math.max(240, (w || 1000) - 2);
+  }
+
+  viewModeOf(z = this.zoom) {
+    return z && (z.kind === "other" || (z.kind === "group" && z.fromOther)) ? "other" : "root";
+  }
+
+  parentFocus(label) {
+    const by = this.data?.by || this.by;
+    return by === "key" ? { kind: "item", key: label } : { kind: "provider", provider: label };
+  }
+
   hasFlameGroup(label) {
     const flame = this.data?.flame || [];
     return flame.some(g => g.label === label && metricVal(g, this.metric) > 0);
   }
 
-  clearAll() {
-    this.zoom = null;
-    this.focus = null;
-    this.redraw();
-  }
-
-  clearLeafOnly() {
-    if (!this.zoom) return this.clearAll();
-    const by = this.data?.by || this.by;
-    this.focus = by === "key" ? { kind: "item", key: this.zoom } : { kind: "provider", provider: this.zoom };
-    this.redraw();
-  }
-
-  toggleParent(label) {
-    const by = this.data?.by || this.by;
-    const target = by === "key" ? { kind: "item", key: label } : { kind: "provider", provider: label };
-    if (this.zoom === label) {
-      this.zoom = null;
-      this.focus = null;
-    } else {
-      this.zoom = this.hasFlameGroup(label) ? label : null;
-      this.focus = target;
+  setZoomAndFocus(nextZoom, nextFocus, { swapChildOther = false, scrollTable = false } = {}) {
+    if (this.viewModeOf(this.zoom) !== this.viewModeOf(nextZoom)) {
+      this.pendingFlameSwap = true;
     }
+    if (swapChildOther) this.pendingChildOtherSwap = true;
+    if (scrollTable) this.scrollTableToFocus = true;
+    this.zoom = nextZoom;
+    this.focus = nextFocus;
     this.redraw();
+  }
+
+  clearAll() {
+    this.setZoomAndFocus(null, null);
+  }
+
+  zoomToOther() {
+    this.setZoomAndFocus({ kind: "other" }, { kind: "other" }, { scrollTable: true });
+  }
+
+  zoomToChildOther(parent) {
+    const by = this.data?.by || this.by;
+    this.setZoomAndFocus(
+      { kind: "group", label: parent, fromOther: !!this.zoom?.fromOther, childOther: true },
+      { kind: "childOther", parent },
+      { swapChildOther: true, scrollTable: by === "model" },
+    );
+  }
+
+  exitChildOther() {
+    if (this.zoom?.kind !== "group" || !this.zoom.childOther) return;
+    this.setZoomAndFocus(
+      { kind: "group", label: this.zoom.label, fromOther: !!this.zoom.fromOther },
+      this.parentFocus(this.zoom.label),
+      { swapChildOther: true },
+    );
+  }
+
+  stepBack() {
+    const z = this.zoom;
+    const f = this.focus;
+    const by = this.data?.by || this.by;
+    if (z?.kind === "group") {
+      if (z.childOther) {
+        const isChildFocus = (by === "key" && f?.kind === "leaf") || (by === "model" && f?.kind === "item");
+        if (isChildFocus) {
+          this.setZoomAndFocus(z, { kind: "childOther", parent: z.label });
+        } else {
+          this.exitChildOther();
+        }
+        return;
+      }
+      const isChildFocus = (by === "key" && f?.kind === "leaf") || (by === "model" && f?.kind === "item");
+      if (isChildFocus) {
+        this.setZoomAndFocus(z, this.parentFocus(z.label));
+      } else if (z.fromOther) {
+        this.zoomToOther();
+      } else {
+        this.clearAll();
+      }
+      return;
+    }
+    if (z?.kind === "other") {
+      this.clearAll();
+      return;
+    }
+    if (f) this.clearAll();
+  }
+
+  toggleParent(label, fromOther = false) {
+    if (this.zoom?.kind === "group" && this.zoom.label === label) {
+      if (this.zoom.childOther) return this.exitChildOther();
+      if (this.zoom.fromOther) return this.zoomToOther();
+      return this.clearAll();
+    }
+    const nextZoom = this.hasFlameGroup(label) ? { kind: "group", label, fromOther } : null;
+    this.setZoomAndFocus(nextZoom, this.parentFocus(label));
   }
 
   toggleItem(item) {
     const by = this.data?.by || this.by;
+    const plan = this.lastPlan || this.computePlan();
     if (by === "key") {
-      if (this.zoom === item.key || (this.focus?.kind === "item" && this.focus.key === item.key)) {
-        this.zoom = null;
-        this.focus = null;
+      const exactKey = this.focus?.kind === "item" && this.focus.key === item.key;
+      if (exactKey && (!this.zoom || (this.zoom.kind === "group" && this.zoom.label === item.key && !this.zoom.childOther))) {
+        this.clearAll();
       } else {
-        this.zoom = this.hasFlameGroup(item.key) ? item.key : null;
-        this.focus = { kind: "item", key: item.key };
+        const hasG = this.hasFlameGroup(item.key);
+        const inOther = hasG && plan.rootOtherLabels.has(item.key);
+        this.setZoomAndFocus(
+          hasG ? { kind: "group", label: item.key, fromOther: inOther } : null,
+          { kind: "item", key: item.key },
+        );
       }
     } else {
       const target = { kind: "item", key: item.key };
       if (sameFocus(this.focus, target)) {
-        this.zoom = null;
-        this.focus = null;
+        this.clearAll();
       } else {
-        this.focus = target;
-        this.zoom = item.upstream && this.hasFlameGroup(item.upstream) ? item.upstream : null;
+        const up = item.upstream;
+        const hasG = !!(up && this.hasFlameGroup(up));
+        const inOther = hasG && plan.rootOtherLabels.has(up);
+        const childOther = hasG && plan.zoomedChildOtherFor(up).labels.has(item.key);
+        const swapChildOther = !!(hasG && this.zoom?.kind === "group" && this.zoom.label === up && !!this.zoom.childOther !== childOther);
+        this.setZoomAndFocus(
+          hasG ? { kind: "group", label: up, fromOther: inOther, childOther } : null,
+          target,
+          { swapChildOther },
+        );
       }
     }
-    this.redraw();
   }
 
-  toggleLeaf(parent, model) {
+  toggleLeaf(parent, model, fromOther = false) {
     const by = this.data?.by || this.by;
     const target = by === "key" ? { kind: "leaf", parent, model } : { kind: "item", key: model };
-    const parentFocus = by === "key" ? { kind: "item", key: parent } : { kind: "provider", provider: parent };
+    const inChildOther = !!(this.zoom?.kind === "group" && this.zoom.label === parent && this.zoom.childOther);
     if (sameFocus(this.focus, target)) {
-      if (this.zoom === parent) {
-        this.focus = parentFocus;
+      if (inChildOther) {
+        this.setZoomAndFocus(this.zoom, { kind: "childOther", parent });
+      } else if (this.zoom?.kind === "group" && this.zoom.label === parent) {
+        this.setZoomAndFocus(this.zoom, this.parentFocus(parent));
       } else {
-        this.focus = null;
+        this.setZoomAndFocus(this.zoom, null);
       }
     } else {
-      if (this.hasFlameGroup(parent)) this.zoom = parent;
-      this.focus = target;
+      const nextZoom = this.hasFlameGroup(parent)
+        ? { kind: "group", label: parent, fromOther, childOther: inChildOther }
+        : this.zoom;
+      this.setZoomAndFocus(nextZoom, target);
     }
-    this.redraw();
   }
 
   render(data) {
@@ -298,9 +589,42 @@ export class UsagePanel {
       || (this.lastChartSpan != null && data?.span && data.span !== this.lastChartSpan)
       || (this.lastChartBy != null && data?.by && data.by !== this.lastChartBy);
     this.pendingSwitch = false;
+    if (userSwitch) this.pendingFlameSwap = true;
     this.data = data;
-    this.pruneFocus();
-    this.redraw(userSwitch ? 360 : 280);
+    this.redraw(userSwitch ? 360 : 280, { fromPoll: !userSwitch });
+  }
+
+  handleFlameResize() {
+    const prevPlan = this.lastPlan;
+    const sorted = this.sortedItems();
+    const colors = this.colorMap(sorted);
+    const plan = this.computePlan();
+    const prevZoom = this.zoom;
+    const prevFocus = this.focus;
+    this.pruneFocus(plan);
+    this.finalizePlan(plan);
+    this.lastPlan = plan;
+    this.renderFlame(sorted, colors, plan, { fromResize: true });
+
+    const otherAffected = this.focus?.kind === "other"
+      || this.focus?.kind === "childOther"
+      || this.zoom?.kind === "other"
+      || this.zoom?.fromOther
+      || this.zoom?.childOther
+      || prevZoom !== this.zoom
+      || prevFocus !== this.focus;
+    if (otherAffected) {
+      const sameSet = (a, b) => a && b && a.size === b.size && [...a].every(k => b.has(k));
+      const changed = prevZoom !== this.zoom
+        || prevFocus !== this.focus
+        || !sameSet(prevPlan?.rootOtherLabels, plan.rootOtherLabels)
+        || !sameSet(prevPlan?.zoomedChildOtherLabels, plan.zoomedChildOtherLabels);
+      if (changed) {
+        this.renderFocusPill(plan);
+        this.renderTable(sorted, colors, plan);
+        this.renderChart(sorted, colors, 0, plan);
+      }
+    }
   }
 
   sortedItems() {
@@ -309,52 +633,205 @@ export class UsagePanel {
   }
 
   colorMap(sorted) {
-    const map = new Map();
-    sorted.forEach((it, idx) => {
-      map.set(it.key, idx < TOP_N ? SERIES_PALETTE[idx] : OTHER_COLOR);
-    });
-    return map;
+    const by = this.data?.by || this.by;
+    const reg = this.colorRegistry[by] || this.colorRegistry.key;
+    const unseen = [];
+    const seenBatch = new Set();
+    for (const it of sorted) {
+      if (!reg.map.has(it.key) && !seenBatch.has(it.key)) {
+        seenBatch.add(it.key);
+        unseen.push(it.key);
+      }
+    }
+    if (by === "key" && Array.isArray(this.data?.flame)) {
+      for (const g of this.data.flame) {
+        if (!reg.map.has(g.label) && !seenBatch.has(g.label)) {
+          seenBatch.add(g.label);
+          unseen.push(g.label);
+        }
+      }
+    }
+    if (unseen.length) {
+      unseen.sort(cmpStr);
+      for (const name of unseen) {
+        let minCount = reg.counts[0];
+        for (let i = 1; i < reg.counts.length; i++) {
+          if (reg.counts[i] < minCount) minCount = reg.counts[i];
+        }
+        let slot = fnv1a(name) % SERIES_PALETTE.length;
+        while (reg.counts[slot] !== minCount) {
+          slot = (slot + 1) % SERIES_PALETTE.length;
+        }
+        reg.counts[slot]++;
+        reg.map.set(name, SERIES_PALETTE[slot]);
+      }
+    }
+    return reg.map;
   }
 
-  pruneFocus() {
-    if (!this.data) return;
-    const items = this.data.items || [];
-    const flame = this.data.flame || [];
-    if (this.zoom && !this.hasFlameGroup(this.zoom)) {
-      this.zoom = null;
+  computePlan() {
+    const metric = this.metric;
+    const rawFlame = Array.isArray(this.data?.flame) ? this.data.flame : [];
+    const trackW = this.trackWidth();
+    const groups = rawFlame
+      .filter(g => metricVal(g, metric) > 0)
+      .sort((a, b) => cmpMetric(a, b, metric, "label"));
+    const total = groups.reduce((acc, g) => acc + metricVal(g, metric), 0);
+    const groupByLabel = new Map();
+    const childrenByLabel = new Map();
+    for (const g of groups) {
+      groupByLabel.set(g.label, g);
+      const kids = (g.children || [])
+        .filter(c => metricVal(c, metric) > 0)
+        .sort((a, b) => cmpMetric(a, b, metric, "label"));
+      childrenByLabel.set(g.label, kids);
     }
+
+    const { head: rootHead, tail: rootOther } = foldTier1(groups, total, metric, trackW);
+    const rootOtherLabels = new Set(rootOther.map(g => g.label));
+    const rootOtherChildModels = new Set();
+    for (const g of rootOther) {
+      for (const c of (childrenByLabel.get(g.label) || [])) rootOtherChildModels.add(c.label);
+    }
+    const rootOtherTotal = rootOther.reduce((acc, g) => acc + metricVal(g, metric), 0);
+
+    const childOtherCache = new Map();
+    const zoomedChildOtherFor = label => {
+      if (childOtherCache.has(label)) return childOtherCache.get(label);
+      const kids = childrenByLabel.get(label) || [];
+      const sum = kids.reduce((acc, c) => acc + metricVal(c, metric), 0);
+      const { head, tail } = foldTier2Zoomed(kids, sum, metric, trackW);
+      const res = { kids, sum, head, tail, labels: new Set(tail.map(c => c.label)) };
+      childOtherCache.set(label, res);
+      return res;
+    };
+
+    const by = this.data?.by || this.by;
+    const inRootOtherItem = item => (by === "key"
+      ? rootOtherLabels.has(item.key)
+      : rootOtherLabels.has(item.upstream) || rootOtherChildModels.has(item.key));
+
+    return {
+      rawFlame,
+      groups,
+      total,
+      trackW,
+      groupByLabel,
+      childrenByLabel,
+      rootHead,
+      rootOther,
+      rootOtherLabels,
+      rootOtherChildModels,
+      rootOtherTotal,
+      zoomedChildOtherFor,
+      inRootOtherItem,
+      viewMode: "root",
+      zoomedChildOther: [],
+      zoomedChildOtherLabels: new Set(),
+      zoomedChildOtherSum: 0,
+    };
+  }
+
+  pruneFocus(plan) {
+    if (!this.data) return;
+    const by = this.data?.by || this.by;
+    const items = this.data.items || [];
+    const rawFlame = plan.rawFlame;
+
+    if (this.zoom?.kind === "other") {
+      if (plan.rootOther.length < 2) {
+        this.zoom = null;
+        if (this.focus?.kind === "other") this.focus = null;
+      }
+    } else if (this.zoom?.kind === "group") {
+      const grp = plan.groupByLabel.get(this.zoom.label);
+      if (!grp) {
+        if (this.zoom.fromOther && plan.rootOther.length >= 2) {
+          this.zoom = { kind: "other" };
+          this.focus = { kind: "other" };
+        } else {
+          this.zoom = null;
+        }
+      } else {
+        const inOther = plan.rootOtherLabels.has(this.zoom.label);
+        let childOther = !!this.zoom.childOther;
+        if (childOther) {
+          const co = plan.zoomedChildOtherFor(this.zoom.label);
+          if (co.tail.length < 2) {
+            childOther = false;
+            if (this.focus?.kind === "childOther") {
+              this.focus = this.parentFocus(this.zoom.label);
+            }
+          }
+        }
+        if (inOther !== !!this.zoom.fromOther || childOther !== !!this.zoom.childOther) {
+          this.zoom = { kind: "group", label: this.zoom.label, fromOther: inOther, childOther };
+        }
+      }
+    }
+
     const f = this.focus;
     if (!f) return;
-    if (f.kind === "item") {
+    if (f.kind === "other") {
+      if (plan.rootOther.length < 2) this.focus = null;
+    } else if (f.kind === "childOther") {
+      if (!(this.zoom?.kind === "group" && this.zoom.label === f.parent && this.zoom.childOther)) {
+        this.focus = this.zoom?.kind === "group" ? this.parentFocus(this.zoom.label) : null;
+      }
+    } else if (f.kind === "item") {
       if (!items.some(it => it.key === f.key)) this.focus = null;
     } else if (f.kind === "provider") {
-      if (!flame.some(g => g.label === f.provider)) this.focus = null;
+      if (!rawFlame.some(g => g.label === f.provider)) this.focus = null;
     } else if (f.kind === "leaf") {
-      const grp = flame.find(g => g.label === f.parent);
+      const grp = rawFlame.find(g => g.label === f.parent);
       if (!grp || !(grp.children || []).some(c => c.label === f.model)) this.focus = null;
+    } else if (by && !f.kind) {
+      this.focus = null;
     }
   }
 
-  isItemFocused(item) {
+  finalizePlan(plan) {
+    plan.viewMode = this.viewModeOf(this.zoom);
+    if (this.zoom?.kind === "group" && this.zoom.childOther) {
+      const co = plan.zoomedChildOtherFor(this.zoom.label);
+      plan.zoomedChildOther = co.tail;
+      plan.zoomedChildOtherLabels = co.labels;
+      plan.zoomedChildOtherSum = co.tail.reduce((acc, c) => acc + metricVal(c, this.metric), 0);
+    } else {
+      plan.zoomedChildOther = [];
+      plan.zoomedChildOtherLabels = new Set();
+      plan.zoomedChildOtherSum = 0;
+    }
+  }
+
+  isItemFocused(item, plan = this.lastPlan) {
     const f = this.focus;
     if (!f) return false;
     const by = this.data?.by || this.by;
+    if (f.kind === "other") return !!plan?.inRootOtherItem(item);
+    if (f.kind === "childOther") {
+      return by === "model" ? !!plan?.zoomedChildOtherLabels.has(item.key) : item.key === f.parent;
+    }
     if (by === "key") {
       return (f.kind === "item" && f.key === item.key) || (f.kind === "leaf" && f.parent === item.key);
     }
     return (f.kind === "item" && f.key === item.key) || (f.kind === "provider" && item.upstream === f.provider);
   }
 
-  redraw(duration = 360) {
-    this.renderFocusPill();
+  redraw(duration = 360, opts = {}) {
     const sorted = this.sortedItems();
     const colors = this.colorMap(sorted);
-    this.renderFlame(sorted, colors);
-    this.renderTable(sorted, colors);
-    this.renderChart(sorted, colors, duration);
+    const plan = this.computePlan();
+    this.pruneFocus(plan);
+    this.finalizePlan(plan);
+    this.lastPlan = plan;
+    this.renderFocusPill(plan);
+    this.renderFlame(sorted, colors, plan, opts);
+    this.renderTable(sorted, colors, plan);
+    this.renderChart(sorted, colors, duration, plan);
   }
 
-  renderFocusPill() {
+  renderFocusPill(plan) {
     if (!this.focus && !this.zoom) {
       this.focusEl.hidden = true;
       fill(this.focusEl, null);
@@ -362,114 +839,92 @@ export class UsagePanel {
     }
     this.focusEl.hidden = false;
     const by = this.data?.by || this.by;
+    const z = this.zoom;
+    const f = this.focus;
     const nodes = [];
-    if (this.zoom) {
+
+    if (z?.kind === "other") {
+      const n = plan?.rootOther.length || 0;
       nodes.push(h("button.focus-pill.zoom-back", {
         type: "button",
         title: "Zoom out to all (Esc)",
         onclick: () => this.clearAll(),
       }, "← all"));
-      const hasChildFocus = (by === "key" && this.focus?.kind === "leaf")
-        || (by === "model" && this.focus?.kind === "item");
-      const pillLabel = hasChildFocus ? focusLabel(this.focus) : this.zoom;
       nodes.push(h("button.focus-pill", {
         type: "button",
-        title: hasChildFocus
-          ? `Focused: ${pillLabel} — click to clear model focus, Esc to zoom out`
-          : `Zoomed: ${this.zoom} — click or press Esc to zoom out`,
-        onclick: () => (hasChildFocus ? this.clearLeafOnly() : this.clearAll()),
-      }, h("span.fp-txt", pillLabel), h("span.fp-x", { "aria-hidden": "true" }, "×")));
+        title: `Zoomed: other (${n}) — click or press Esc to zoom out`,
+        onclick: () => this.stepBack(),
+      }, h("span.fp-txt", `other (${n})`), h("span.fp-x", { "aria-hidden": "true" }, "×")));
+    } else if (z?.kind === "group") {
+      nodes.push(h("button.focus-pill.zoom-back", {
+        type: "button",
+        title: "Zoom out to all",
+        onclick: () => this.clearAll(),
+      }, "← all"));
+      if (z.fromOther) {
+        nodes.push(h("button.focus-pill.zoom-back", {
+          type: "button",
+          title: "Back to other",
+          onclick: () => this.zoomToOther(),
+        }, "← other"));
+      }
+      const hasChildFocus = (by === "key" && f?.kind === "leaf")
+        || (by === "model" && f?.kind === "item");
+      if (z.childOther) {
+        nodes.push(h("button.focus-pill.zoom-back", {
+          type: "button",
+          title: `Back to ${z.label}`,
+          onclick: () => this.exitChildOther(),
+        }, `← ${z.label}`));
+        const m = plan?.zoomedChildOther.length || 0;
+        const pillLabel = hasChildFocus ? focusLabel(f) : `other models (${m})`;
+        nodes.push(h("button.focus-pill", {
+          type: "button",
+          title: hasChildFocus
+            ? `Focused: ${pillLabel} — click or press Esc to return to other models`
+            : `Expanded: other models (${m}) — click or press Esc to go back`,
+          onclick: () => this.stepBack(),
+        }, h("span.fp-txt", pillLabel), h("span.fp-x", { "aria-hidden": "true" }, "×")));
+      } else {
+        const pillLabel = hasChildFocus ? focusLabel(f) : z.label;
+        nodes.push(h("button.focus-pill", {
+          type: "button",
+          title: hasChildFocus
+            ? `Focused: ${pillLabel} — click or press Esc to clear model focus`
+            : `Zoomed: ${z.label} — click or press Esc to go back`,
+          onclick: () => this.stepBack(),
+        }, h("span.fp-txt", pillLabel), h("span.fp-x", { "aria-hidden": "true" }, "×")));
+      }
     } else {
-      const label = focusLabel(this.focus);
+      const label = focusLabel(f);
       nodes.push(h("button.focus-pill", {
         type: "button",
         title: `Focused: ${label} — click or press Esc to clear`,
         onclick: () => this.clearAll(),
       }, h("span.fp-txt", label), h("span.fp-x", { "aria-hidden": "true" }, "×")));
     }
+
     fill(this.focusEl, nodes);
   }
 
-  syncGroupLabels(rec, groupPx) {
-    // Keep existing text while a collapsed sibling fades out instead of popping on frame 0.
-    if (rec.isCollapsed) return;
-    const px = Math.max(0, groupPx || 0);
-    let t1Sig = "none";
-    let t1Kids = null;
-    if (rec.isZoomedTarget && px >= 230) {
-      const text = `100% of selection (${pct1(rec.share)} of total)`;
-      t1Sig = `zoom:${rec.label}:${text}:${rec.color}`;
-      t1Kids = [
-        h("i.fl-dot", { style: { background: rec.color } }),
-        h("span.fl-name", rec.label),
-        h("span.fl-sep", "·"),
-        h("span.fl-pct", text),
-      ];
-    } else if (px >= 112) {
-      const pTxt = pct(rec.share);
-      t1Sig = `full:${rec.label}:${pTxt}:${rec.color}`;
-      t1Kids = [
-        h("i.fl-dot", { style: { background: rec.color } }),
-        h("span.fl-name", rec.label),
-        h("span.fl-sep", "·"),
-        h("span.fl-pct", pTxt),
-      ];
-    } else if (px >= 48) {
-      t1Sig = `short:${rec.label}:${rec.color}`;
-      t1Kids = [
-        h("i.fl-dot", { style: { background: rec.color } }),
-        h("span.fl-name", rec.label),
-      ];
-    }
-    if (rec.t1Sig !== t1Sig) {
-      rec.t1Sig = t1Sig;
-      fill(rec.t1Btn, t1Kids);
-    }
-
-    const nChildren = rec.children.length;
-    if (!nChildren) return;
-    const gapTotal = rec.tight ? 0 : Math.max(0, nChildren - 1) * 2;
-    const childTrackPx = Math.max(0, px - gapTotal);
-    for (const cRec of rec.children) {
-      const cPx = cRec.shareParent * childTrackPx;
-      let cSig = "none";
-      let cKids = null;
-      const pTxt = rec.isZoomedTarget ? pct(cRec.shareParent) : pct(cRec.shareTotal);
-      if (cPx >= 108) {
-        cSig = `full:${cRec.short}:${pTxt}`;
-        cKids = [h("span.fl-name", cRec.short), h("span.fl-sep", "·"), h("span.fl-pct", pTxt)];
-      } else if (cPx >= 44) {
-        cSig = `short:${cRec.short}`;
-        cKids = [h("span.fl-name", cRec.short)];
-      }
-      if (cRec.sig !== cSig) {
-        cRec.sig = cSig;
-        fill(cRec.btn, cKids);
-      }
-    }
-  }
-
-  renderFlame(sorted, itemColors) {
-    hideTooltip(this.flameEl);
+  renderFlame(sorted, itemColors, plan, opts = {}) {
     const span = this.data?.span || this.span;
     const by = this.data?.by || this.by;
     const metric = this.metric;
-    const rawFlame = Array.isArray(this.data?.flame) ? this.data.flame : [];
+    const shouldSwap = this.pendingFlameSwap && !opts.fromPoll && !opts.fromResize;
+    const shouldSwapChildOther = this.pendingChildOtherSwap && !opts.fromPoll && !opts.fromResize;
+    this.pendingFlameSwap = false;
+    this.pendingChildOtherSwap = false;
 
     if (!this.data) {
-      this.groupRO?.disconnect();
+      hideTooltip(this.flameEl);
       this.flameCache = null;
       fill(this.flameEl, h("div.flame-empty", "Loading usage…"));
       return;
     }
 
-    const groups = rawFlame
-      .filter(g => metricVal(g, metric) > 0)
-      .sort((a, b) => cmpMetric(a, b, metric, "label"));
-    const total = groups.reduce((acc, g) => acc + metricVal(g, metric), 0);
-
-    if (!total) {
-      this.groupRO?.disconnect();
+    if (!plan.total) {
+      hideTooltip(this.flameEl);
       this.flameCache = null;
       this.hasRenderedFlame = true;
       const msg = sorted.length > 0 && metric === "$"
@@ -479,248 +934,569 @@ export class UsagePanel {
       return;
     }
 
-    const activeZoom = this.zoom && groups.some(g => g.label === this.zoom) ? this.zoom : null;
-    const groupData = groups.map(g => {
-      const children = (g.children || [])
-        .filter(c => metricVal(c, metric) > 0)
-        .sort((a, b) => cmpMetric(a, b, metric, "label"));
-      return { g, children };
-    });
+    const { total, trackW, viewMode } = plan;
+    const inOtherView = viewMode === "other";
+    const activeGroupLabel = this.zoom?.kind === "group" ? this.zoom.label : null;
+    const viewTotal = inOtherView ? plan.rootOtherTotal : total;
 
-    const sig = `${by}|${groupData.map(({ g, children }) => `${g.label}:${children.map(c => c.label).join(",")}`).join(";")}`;
+    const providerColors = by === "model"
+      ? palette([...plan.rawFlame]
+        .sort((a, b) => cmpStr(a.label, b.label))
+        .map(g => ({ name: g.label, el: elOf(g.upstream || g.label) })))
+      : null;
+
+    const groupColorOf = g => (by === "key"
+      ? (itemColors.get(g.label) || SERIES_PALETTE[fnv1a(g.label) % SERIES_PALETTE.length])
+      : (providerColors.get(g.label) || elementShade(elOf(g.upstream || g.label), 0)));
+
+    // Build Tier 1 entries for the active viewMode ("root" or "other").
+    const entries = [];
+    if (inOtherView) {
+      const { head, more } = foldOtherResidual(plan.rootOther, plan.rootOtherTotal, metric, activeGroupLabel);
+      for (const g of head) {
+        entries.push({
+          key: `g:${g.label}`,
+          kind: "group",
+          g,
+          children: plan.childrenByLabel.get(g.label) || [],
+          isOther: false,
+          isPassive: false,
+        });
+      }
+      if (more.length) {
+        const agg = aggregateGroups(more, `more (${more.length})`, metric);
+        entries.push({
+          key: "more",
+          kind: "more",
+          g: agg,
+          children: agg.children,
+          isOther: true,
+          isPassive: true,
+        });
+      }
+    } else {
+      for (const g of plan.rootHead) {
+        entries.push({
+          key: `g:${g.label}`,
+          kind: "group",
+          g,
+          children: plan.childrenByLabel.get(g.label) || [],
+          isOther: false,
+          isPassive: false,
+        });
+      }
+      if (plan.rootOther.length) {
+        const agg = aggregateGroups(plan.rootOther, `other (${plan.rootOther.length})`, metric);
+        entries.push({
+          key: "other",
+          kind: "other",
+          g: agg,
+          children: agg.children,
+          isOther: true,
+          isPassive: false,
+        });
+      }
+    }
+
+    const sig = `${by}|${viewMode}|${entries.map(e => e.key).join(";")}`;
+    const wasRendered = this.hasRenderedFlame;
+    const rebuilt = !this.flameCache || this.flameCache.sig !== sig;
+    if (rebuilt || !opts.fromPoll) hideTooltip(this.flameEl);
 
     const showTip = (e, tip) => {
       if (!tip) return;
-      showTooltip(e.clientX, e.clientY, [
+      const parts = [
         h("div.tip-head", tip.title),
         ...tip.rows.map(([k, v, cls]) => h("div.tip-row",
           h("span.tip-name.dim", k),
           h("span.tip-val", { class: cls || null }, v))),
-        h("div.tip-hint", tip.hint),
-      ], { owner: this.flameEl });
+      ];
+      if (tip.members?.length) {
+        parts.push(h("div.tip-extra",
+          ...tip.members.map(m => h("div.tip-row",
+            m.color ? h("i.tip-dot", { style: { background: m.color } }) : null,
+            h("span.tip-name", m.name),
+            h("span.tip-val.dim", m.val))),
+          tip.moreCount > 0 ? h("div.tip-row.dim", h("span.tip-name", `+ ${tip.moreCount} more`)) : null));
+      }
+      if (tip.hint) parts.push(h("div.tip-hint", tip.hint));
+      showTooltip(e.clientX, e.clientY, parts, { owner: this.flameEl });
     };
     const clearTip = () => hideTooltip(this.flameEl);
 
-    const trackW = Math.max(320, (this.flameEl.clientWidth || 1000) - 4 - (activeZoom ? 0 : Math.max(0, groups.length - 1) * 2));
-    const wasRendered = this.hasRenderedFlame;
-    const rebuilt = !this.flameCache || this.flameCache.sig !== sig;
     if (rebuilt) {
-      this.groupRO?.disconnect();
-      const byEl = new WeakMap();
       const recs = [];
-      const groupNodes = groupData.map(({ g, children }) => {
+      const groupNodes = entries.map(entry => {
         const rec = {
-          label: g.label,
+          key: entry.key,
           groupEl: null,
-          t1Btn: null,
+          t1: null,
           childrenEl: null,
+          childrenSig: "",
           children: [],
           tip: null,
-          t1Sig: "",
-          share: 0,
-          color: OTHER_COLOR,
-          isZoomedTarget: false,
+          onClick: null,
           isCollapsed: false,
-          tight: false,
-          targetPx: 0,
         };
-
-        const t1Btn = h("button.flame-cell.tier1", {
+        const t1 = makeFlameCell(true, {
           type: "button",
-          onclick: () => this.toggleParent(g.label),
+          class: entry.isOther ? (entry.isPassive ? "is-other is-passive" : "is-other") : null,
+          "aria-disabled": entry.isPassive ? "true" : null,
+          onclick: () => rec.onClick?.(),
           onpointerenter: e => { if (e.pointerType === "mouse") showTip(e, rec.tip); },
           onpointermove: e => { if (e.pointerType === "mouse") showTip(e, rec.tip); },
-          onpointerleave: e => { if (e.pointerType === "mouse") clearTip(); },
+          onpointerleave: () => clearTip(),
         });
-        rec.t1Btn = t1Btn;
-
-        const childNodes = children.length
-          ? children.map((c, ci) => {
-            const cRec = {
-              label: c.label,
-              short: shortLeafLabel(c),
-              btn: null,
-              tip: null,
-              sig: "",
-              shareTotal: 0,
-              shareParent: 0,
-            };
-            const btn = h("button.flame-cell.tier2", {
-              type: "button",
-              class: `tint-${ci % 3}`,
-              onclick: () => this.toggleLeaf(g.label, c.label),
-              onpointerenter: e => { if (e.pointerType === "mouse") showTip(e, cRec.tip); },
-              onpointermove: e => { if (e.pointerType === "mouse") showTip(e, cRec.tip); },
-              onpointerleave: e => { if (e.pointerType === "mouse") clearTip(); },
-            });
-            cRec.btn = btn;
-            rec.children.push(cRec);
-            return btn;
-          })
-          : [h("div.flame-empty-sub", { "aria-hidden": "true" })];
-
-        const childrenEl = h("div.flame-children", childNodes);
-        const groupEl = h("div.flame-group", t1Btn, childrenEl);
-        groupEl.addEventListener("transitionend", e => {
-          if (e.target === groupEl && e.propertyName === "flex-grow") {
-            const w = groupEl.getBoundingClientRect().width;
-            this.syncGroupLabels(rec, w > 0 ? w : rec.targetPx);
-          }
-        });
+        const childrenEl = h("div.flame-children");
+        const groupEl = h("div.flame-group", t1.btn, childrenEl);
+        rec.t1 = t1;
         rec.childrenEl = childrenEl;
         rec.groupEl = groupEl;
-        byEl.set(groupEl, rec);
         recs.push(rec);
         return groupEl;
       });
-
-      const track = h("div.flame-track", { class: wasRendered && !reducedMotion() ? "flame-swap" : null }, groupNodes);
-      this.flameCache = { sig, track, recs, byEl };
+      const swapCls = wasRendered && shouldSwap && !reducedMotion() ? "flame-swap" : null;
+      const track = h("div.flame-track", { class: swapCls }, groupNodes);
+      this.flameCache = { sig, track, recs };
     }
 
     const { track, recs } = this.flameCache;
-    // Smooth flex-grow/gap/opacity transitions on in-place updates (zoom, metric, matching-label span swaps).
     if (!rebuilt && !reducedMotion() && !track.classList.contains("flame-anim")) {
       track.classList.remove("flame-swap");
       track.classList.add("flame-anim");
       void track.offsetWidth;
     }
-    track.classList.toggle("zoomed", !!activeZoom);
 
-    const providerColors = by === "model"
-      ? palette(groups.map(g => ({ name: g.label, el: elOf(g.upstream || g.label) })))
-      : null;
-
+    const innerTrackW = Math.max(1, trackW - entries.length * 2);
+    const rawViewShares = entries.map(e => (viewTotal > 0 ? metricVal(e.g, metric) / viewTotal : 0));
+    const t1Floors = entries.map(e => (e.isOther ? 36 / innerTrackW : 14 / innerTrackW));
+    const visWeights = normalizeVisualWeights(rawViewShares, t1Floors);
     const f = this.focus;
-    const instant = rebuilt || reducedMotion();
 
-    groupData.forEach(({ g, children }, idx) => {
+    entries.forEach((entry, idx) => {
       const rec = recs[idx];
+      const { g, children, isOther, isPassive, kind } = entry;
       const gVal = metricVal(g, metric);
-      const gShare = gVal / total;
-      const gColor = by === "key"
-        ? (itemColors.get(g.label) || OTHER_COLOR)
-        : (providerColors.get(g.label) || elementShade(elOf(g.upstream || g.label), 0));
+      const rawShareTotal = gVal / total;
+      const rawShareView = rawViewShares[idx];
+      const visWeight = visWeights[idx];
+      const gColor = isOther ? OTHER_COLOR : groupColorOf(g);
 
-      const isZoomedTarget = activeZoom === g.label;
-      const isCollapsed = !!activeZoom && !isZoomedTarget;
-      const targetGroupPx = isZoomedTarget ? trackW : isCollapsed ? 0 : gShare * trackW;
+      const isZoomedTarget = activeGroupLabel !== null && kind === "group" && g.label === activeGroupLabel;
+      const isCollapsed = activeGroupLabel !== null && !isZoomedTarget;
+      const targetGroupPx = isZoomedTarget
+        ? Math.max(0, trackW - 2)
+        : isCollapsed ? 0 : visWeight * innerTrackW;
+      const inChildOther = isZoomedTarget && !!this.zoom?.childOther;
 
-      const gFocused = by === "key"
-        ? (f?.kind === "item" && f.key === g.label)
-        : (f?.kind === "provider" && f.provider === g.label);
-      const gRelated = by === "key"
-        ? (f?.kind === "leaf" && f.parent === g.label)
-        : (f?.kind === "item" && children.some(c => c.label === f.key));
-      const gDim = !activeZoom && !!f && !gFocused && !gRelated;
-
-      rec.share = gShare;
-      rec.color = gColor;
-      rec.isZoomedTarget = isZoomedTarget;
       rec.isCollapsed = isCollapsed;
-      rec.targetPx = targetGroupPx;
-
-      // Normalized flex-grow keeps the sum of sibling flex-grow === 1.0 at
-      // every intermediate frame of zoom-in and zoom-out transitions.
-      rec.groupEl.style.flexGrow = isCollapsed ? "0" : isZoomedTarget ? "1" : String(gShare);
+      rec.groupEl.style.flexGrow = isCollapsed ? "0" : isZoomedTarget ? "1" : String(visWeight);
       rec.groupEl.classList.toggle("is-collapsed", isCollapsed);
+
+      const gFocused = kind === "other"
+        ? f?.kind === "other"
+        : kind === "group" && (by === "key"
+          ? (f?.kind === "item" && f.key === g.label)
+          : (f?.kind === "provider" && f.provider === g.label));
+      const gRelated = kind === "group" && (
+        (by === "key" && f?.kind === "leaf" && f.parent === g.label)
+        || (by === "model" && f?.kind === "item" && children.some(c => c.label === f.key))
+        || inChildOther
+      );
+      const gDim = !activeGroupLabel && !inOtherView && !!f && !gFocused && !gRelated;
+
+      rec.onClick = isPassive
+        ? null
+        : kind === "other"
+          ? () => this.zoomToOther()
+          : () => this.toggleParent(g.label, inOtherView);
 
       const gCost = money(g.cost_micros, g.unpriced);
       const gRows = [
         ["cost", gCost, gCost === "—" ? "dim" : "cost"],
         ["tokens", tok(g.tokens)],
         ["requests", int(g.requests)],
-        ["share", pct1(gShare)],
       ];
+      if (inOtherView) gRows.push(["of other", pct1(rawShareView)]);
+      gRows.push(["share", pct1(rawShareTotal)]);
       if (g.unpriced) gRows.push(["unpriced", int(g.unpriced), "warn"]);
       if (g.revoked_at) gRows.push(["status", `revoked ${stamp(g.revoked_at)}`, "dim"]);
+
+      let tipMembers = null;
+      let moreCount = 0;
+      if (kind === "other" || kind === "more") {
+        const limit = kind === "more" ? 8 : 6;
+        const denom = kind === "more" ? viewTotal : total;
+        tipMembers = g.members.slice(0, limit).map(m => ({
+          name: m.label,
+          color: groupColorOf(m),
+          val: pct1(denom > 0 ? metricVal(m, metric) / denom : 0),
+        }));
+        moreCount = Math.max(0, g.members.length - limit);
+      }
+
       rec.tip = {
         title: g.label,
         rows: gRows,
-        hint: isZoomedTarget ? "click or press Esc to zoom out" : "click to zoom in",
+        members: tipMembers,
+        moreCount,
+        hint: isPassive
+          ? "listed in usage table"
+          : kind === "other"
+            ? `click to expand ${g.members.length} items`
+            : inChildOther
+              ? `click to show all models of ${g.label}`
+              : isZoomedTarget
+                ? (inOtherView ? "click or press Esc to return to other" : "click or press Esc to zoom out")
+                : "click to zoom in",
       };
 
-      const t1 = rec.t1Btn;
-      t1.style.setProperty("--fc", gColor);
-      t1.classList.toggle("is-focus", gFocused || (isZoomedTarget && !gRelated));
-      t1.classList.toggle("is-rel", gRelated);
-      t1.classList.toggle("is-dim", gDim);
-      t1.classList.toggle("is-zoom", isZoomedTarget);
-      t1.setAttribute("aria-pressed", String(isZoomedTarget || gFocused));
-      t1.setAttribute("aria-label", `${g.label}: ${formatMetric(metric, gVal)} (${pct1(gShare)})`);
-      if (isCollapsed) t1.setAttribute("tabindex", "-1");
-      else t1.removeAttribute("tabindex");
+      const t1Btn = rec.t1.btn;
+      t1Btn.style.setProperty("--fc", gColor);
+      t1Btn.classList.toggle("is-focus", gFocused || (isZoomedTarget && !gRelated));
+      t1Btn.classList.toggle("is-rel", gRelated);
+      t1Btn.classList.toggle("is-dim", gDim);
+      t1Btn.classList.toggle("is-zoom", isZoomedTarget);
+      t1Btn.setAttribute("aria-pressed", String(isZoomedTarget || gFocused));
+      t1Btn.setAttribute("aria-label", `${g.label}: ${formatMetric(metric, gVal)} (${pct1(rawShareTotal)})`);
+      if (isCollapsed) t1Btn.setAttribute("tabindex", "-1");
+      else t1Btn.removeAttribute("tabindex");
 
-      const childSum = children.reduce((acc, c) => acc + metricVal(c, metric), 0);
-      const tightChildren = children.length > 1 && targetGroupPx < children.length * 6;
-      rec.tight = tightChildren;
-      rec.childrenEl.classList.toggle("tight", tightChildren);
+      if (isCollapsed) {
+        if (rebuilt) patchFlameCell(rec.t1, g.label, "", "none", gColor);
+        for (const cRec of rec.children) cRec.cell.btn.setAttribute("tabindex", "-1");
+        return;
+      }
 
-      const seenEl = {};
-      children.forEach((c, ci) => {
-        const cRec = rec.children[ci];
-        const cVal = metricVal(c, metric);
-        const cShareTotal = cVal / total;
-        const cShareParent = childSum > 0 ? cVal / childSum : 0;
-        const el = elOf(c.upstream || g.upstream || g.label);
-        const shadeIdx = (seenEl[el] = (seenEl[el] ?? -1) + 1);
-        const cColor = elementShade(el, shadeIdx);
+      let t1Fit = "none";
+      let t1Pct = pctCell(rawShareView);
+      if (isZoomedTarget && targetGroupPx >= 230) {
+        t1Fit = "full";
+        if (inChildOther) {
+          const m = plan.zoomedChildOther.length;
+          const coShare = gVal > 0 ? plan.zoomedChildOtherSum / gVal : 0;
+          t1Pct = `other models (${m}) · ${pct1(coShare)} of ${g.label}`;
+        } else {
+          t1Pct = `100% of selection (${pct1(rawShareTotal)} of total)`;
+        }
+      } else if (targetGroupPx >= 112) {
+        t1Fit = "full";
+        if (inChildOther) t1Pct = `other (${plan.zoomedChildOther.length})`;
+      } else if (targetGroupPx >= 48) {
+        t1Fit = "short";
+      }
+      patchFlameCell(rec.t1, g.label, t1Pct, t1Fit, gColor);
 
-        const cTarget = by === "key"
-          ? { kind: "leaf", parent: g.label, model: c.label }
-          : { kind: "item", key: c.label };
-        const cDirect = sameFocus(f, cTarget);
-        const cParentOnly = (by === "key" && f?.kind === "item" && f.key === g.label)
-          || (by === "model" && f?.kind === "provider" && f.provider === g.label);
-        const cFocused = cDirect || (!isZoomedTarget && cParentOnly);
-        const cDim = isZoomedTarget
-          ? (!!f && !cParentOnly && !cDirect)
-          : (!!f && !cFocused);
-
-        const cCost = money(c.cost_micros, c.unpriced);
-        const cRows = [
-          ["cost", cCost, cCost === "—" ? "dim" : "cost"],
-          ["tokens", tok(c.tokens)],
-          ["requests", int(c.requests)],
-          ["of total", pct1(cShareTotal)],
-          [`of ${g.label}`, pct1(cShareParent)],
-        ];
-        if (c.unpriced) cRows.push(["unpriced", int(c.unpriced), "warn"]);
-        cRec.shareTotal = cShareTotal;
-        cRec.shareParent = cShareParent;
-        cRec.tip = {
-          title: `${g.label} › ${c.label}`,
-          rows: cRows,
-          hint: cDirect ? "click to clear model focus" : "click to focus model",
-        };
-
-        const btn = cRec.btn;
-        btn.style.flexGrow = String(cShareParent);
-        btn.style.setProperty("--fc", cColor);
-        btn.classList.toggle("is-focus", cDirect || (!isZoomedTarget && cFocused));
-        btn.classList.toggle("is-dim", cDim);
-        btn.setAttribute("aria-pressed", String(cDirect));
-        btn.setAttribute("aria-label", `${g.label} › ${c.label}: ${formatMetric(metric, cVal)} (${pct1(cShareTotal)})`);
-        if (isCollapsed) btn.setAttribute("tabindex", "-1");
-        else btn.removeAttribute("tabindex");
+      this.renderGroupChildren(rec, entry, {
+        by,
+        metric,
+        total,
+        trackW,
+        targetGroupPx,
+        isZoomedTarget,
+        inOtherView,
+        inChildOther,
+        plan,
+        showTip,
+        clearTip,
+        shouldSwapChildOther,
       });
-
-      const curPx = rebuilt ? 0 : rec.groupEl.getBoundingClientRect().width;
-      this.syncGroupLabels(rec, instant || curPx <= 0 ? targetGroupPx : curPx);
     });
 
     if (rebuilt) {
       fill(this.flameEl, track);
-      if (this.groupRO) {
-        for (const rec of recs) this.groupRO.observe(rec.groupEl);
-      }
     }
     this.hasRenderedFlame = true;
   }
 
-  patchTableRow(rec, it, maxVal, color, by, span, metric) {
+  renderGroupChildren(rec, entry, ctx) {
+    const { g, children, kind: gKind, isPassive } = entry;
+    const {
+      by, metric, total, trackW, targetGroupPx,
+      isZoomedTarget, inOtherView, inChildOther,
+      plan, showTip, clearTip, shouldSwapChildOther,
+    } = ctx;
+
+    const childSum = children.reduce((acc, c) => acc + metricVal(c, metric), 0);
+    const childSpecs = [];
+
+    if (!children.length || !childSum) {
+      if (rec.childrenSig !== "empty") {
+        rec.childrenSig = "empty";
+        rec.children = [];
+        fill(rec.childrenEl, h("div.flame-empty-sub", { "aria-hidden": "true" }));
+      }
+      rec.childrenEl.classList.remove("tight");
+      return;
+    }
+
+    if (inChildOther) {
+      const tail = plan.zoomedChildOther;
+      const tailSum = plan.zoomedChildOtherSum;
+      for (const c of tail) {
+        const cVal = metricVal(c, metric);
+        childSpecs.push({
+          key: `co:${c.label}`,
+          kind: "model",
+          c,
+          name: shortLeafLabel(c),
+          rawShareView: tailSum > 0 ? cVal / tailSum : 0,
+          rawShareParent: cVal / childSum,
+          rawShareTotal: cVal / total,
+          isOther: false,
+          isPassive: false,
+        });
+      }
+    } else if (isZoomedTarget) {
+      const { head, tail } = plan.zoomedChildOtherFor(g.label);
+      for (const c of head) {
+        const cVal = metricVal(c, metric);
+        childSpecs.push({
+          key: `m:${c.label}`,
+          kind: "model",
+          c,
+          name: shortLeafLabel(c),
+          rawShareView: cVal / childSum,
+          rawShareParent: cVal / childSum,
+          rawShareTotal: cVal / total,
+          isOther: false,
+          isPassive: false,
+        });
+      }
+      if (tail.length) {
+        const agg = aggregateChildren(tail, `other (${tail.length})`);
+        const oVal = metricVal(agg, metric);
+        childSpecs.push({
+          key: `other:${tail.length}`,
+          kind: "childOther",
+          c: agg,
+          name: agg.label,
+          rawShareView: oVal / childSum,
+          rawShareParent: oVal / childSum,
+          rawShareTotal: oVal / total,
+          isOther: true,
+          isPassive: false,
+        });
+      }
+    } else if (isPassive) {
+      const agg = aggregateChildren(children, `${children.length} models`);
+      const oVal = metricVal(agg, metric);
+      childSpecs.push({
+        key: `ps:${children.length}`,
+        kind: "summary",
+        c: agg,
+        name: agg.label,
+        rawShareView: 1,
+        rawShareParent: 1,
+        rawShareTotal: oVal / total,
+        isOther: true,
+        isPassive: true,
+      });
+    } else {
+      const folded = foldTier2Unzoomed(children, childSum, metric, targetGroupPx);
+      if (folded.mode === "summary") {
+        const agg = aggregateChildren(folded.tail, `${folded.tail.length} models`);
+        const oVal = metricVal(agg, metric);
+        childSpecs.push({
+          key: `sum:${folded.tail.length}`,
+          kind: "summary",
+          c: agg,
+          name: agg.label,
+          rawShareView: 1,
+          rawShareParent: 1,
+          rawShareTotal: oVal / total,
+          isOther: true,
+          isPassive: false,
+        });
+      } else {
+        for (const c of folded.head) {
+          const cVal = metricVal(c, metric);
+          childSpecs.push({
+            key: `m:${c.label}`,
+            kind: "model",
+            c,
+            name: shortLeafLabel(c),
+            rawShareView: cVal / childSum,
+            rawShareParent: cVal / childSum,
+            rawShareTotal: cVal / total,
+            isOther: false,
+            isPassive: false,
+          });
+        }
+        if (folded.tail.length) {
+          const agg = aggregateChildren(folded.tail, `other (${folded.tail.length})`);
+          const oVal = metricVal(agg, metric);
+          childSpecs.push({
+            key: `other:${folded.tail.length}`,
+            kind: "unzoomedOther",
+            c: agg,
+            name: agg.label,
+            rawShareView: oVal / childSum,
+            rawShareParent: oVal / childSum,
+            rawShareTotal: oVal / total,
+            isOther: true,
+            isPassive: false,
+          });
+        }
+      }
+    }
+
+    const childSig = childSpecs.map(sp => sp.key).join(",");
+    const rebuiltChildren = rec.childrenSig !== childSig;
+    if (rebuiltChildren) {
+      rec.childrenSig = childSig;
+      rec.children = [];
+      const childNodes = childSpecs.map(sp => {
+        const cRec = { cell: null, tip: null, onClick: null };
+        const cls = sp.isOther
+          ? (sp.isPassive ? "is-other is-passive" : "is-other")
+          : modelTint(sp.c.label);
+        const cell = makeFlameCell(false, {
+          type: "button",
+          class: cls,
+          "aria-disabled": sp.isPassive ? "true" : null,
+          onclick: () => cRec.onClick?.(),
+          onpointerenter: e => { if (e.pointerType === "mouse") showTip(e, cRec.tip); },
+          onpointermove: e => { if (e.pointerType === "mouse") showTip(e, cRec.tip); },
+          onpointerleave: () => clearTip(),
+        });
+        cRec.cell = cell;
+        rec.children.push(cRec);
+        return cell.btn;
+      });
+      fill(rec.childrenEl, childNodes);
+      if (shouldSwapChildOther && isZoomedTarget && !reducedMotion()) {
+        rec.childrenEl.classList.remove("flame-swap");
+        void rec.childrenEl.offsetWidth;
+        rec.childrenEl.classList.add("flame-swap");
+      } else {
+        rec.childrenEl.classList.remove("flame-swap");
+      }
+    }
+
+    const nChildren = childSpecs.length;
+    const tightChildren = nChildren > 1 && targetGroupPx < nChildren * 6;
+    rec.childrenEl.classList.toggle("tight", tightChildren);
+    const childTrackPx = Math.max(1, targetGroupPx - (tightChildren ? 0 : Math.max(0, nChildren - 1) * 2));
+    const cFloors = childSpecs.map(sp => (sp.isOther ? 32 / childTrackPx : 10 / childTrackPx));
+    const cWeights = normalizeVisualWeights(childSpecs.map(sp => sp.rawShareView), cFloors);
+    const f = this.focus;
+    const cParentOnly = (by === "key" && f?.kind === "item" && f.key === g.label)
+      || (by === "model" && f?.kind === "provider" && f.provider === g.label);
+    const cAllChildOther = inChildOther && f?.kind === "childOther" && f.parent === g.label;
+
+    childSpecs.forEach((sp, ci) => {
+      const cRec = rec.children[ci];
+      const { c, kind: cKind, name, rawShareView, rawShareParent, rawShareTotal, isOther } = sp;
+      const cVal = metricVal(c, metric);
+      const cWeight = cWeights[ci];
+      const cPx = cWeight * childTrackPx;
+      const cColor = isOther ? OTHER_COLOR : modelShade(c, g.upstream || g.label);
+
+      let cDirect = false;
+      let cFocused = false;
+      let cDim = false;
+      if (gKind === "other") {
+        cFocused = f?.kind === "other";
+        cDim = !!f && !cFocused;
+      } else if (inOtherView && !isZoomedTarget) {
+        cFocused = false;
+        cDim = false;
+      } else if (cKind === "model") {
+        const cTarget = by === "key"
+          ? { kind: "leaf", parent: g.label, model: c.label }
+          : { kind: "item", key: c.label };
+        cDirect = sameFocus(f, cTarget);
+        cFocused = cDirect || (!isZoomedTarget && cParentOnly);
+        cDim = inChildOther
+          ? (!!f && !cAllChildOther && !cDirect)
+          : isZoomedTarget
+            ? (!!f && !cParentOnly && !cDirect)
+            : (!!f && !cFocused);
+      } else if (cKind === "childOther") {
+        cDim = !!f && !cParentOnly;
+      } else {
+        cFocused = !isZoomedTarget && cParentOnly;
+        cDim = !isZoomedTarget && !!f && !cFocused;
+      }
+
+      if (sp.isPassive) {
+        cRec.onClick = null;
+      } else if (gKind === "other") {
+        cRec.onClick = () => this.zoomToOther();
+      } else if (cKind === "childOther") {
+        cRec.onClick = () => this.zoomToChildOther(g.label);
+      } else if (cKind === "summary" || cKind === "unzoomedOther") {
+        cRec.onClick = () => this.toggleParent(g.label, inOtherView);
+      } else {
+        cRec.onClick = () => this.toggleLeaf(g.label, c.label, inOtherView);
+      }
+
+      const cCost = money(c.cost_micros, c.unpriced);
+      const cRows = [
+        ["cost", cCost, cCost === "—" ? "dim" : "cost"],
+        ["tokens", tok(c.tokens)],
+        ["requests", int(c.requests)],
+      ];
+      if (inChildOther) cRows.push(["of other", pct1(rawShareView)]);
+      cRows.push(["of total", pct1(rawShareTotal)]);
+      if (cKind !== "summary") cRows.push([`of ${g.label}`, pct1(rawShareParent)]);
+      if (c.unpriced) cRows.push(["unpriced", int(c.unpriced), "warn"]);
+
+      let tipMembers = null;
+      let moreCount = 0;
+      if (cKind === "summary" || cKind === "unzoomedOther" || cKind === "childOther") {
+        const limit = cKind === "childOther" ? 8 : 6;
+        tipMembers = c.members.slice(0, limit).map(m => ({
+          name: shortLeafLabel(m),
+          color: modelShade(m, g.upstream || g.label),
+          val: pct1(childSum > 0 ? metricVal(m, metric) / childSum : 0),
+        }));
+        moreCount = Math.max(0, c.members.length - limit);
+      }
+
+      cRec.tip = {
+        title: cKind === "summary" ? `${g.label} · ${name}` : `${g.label} › ${c.label}`,
+        rows: cRows,
+        members: tipMembers,
+        moreCount,
+        hint: sp.isPassive
+          ? "listed in usage table"
+          : gKind === "other"
+            ? `click to expand ${g.members.length} items`
+            : cKind === "childOther"
+              ? `click to expand ${c.members.length} models`
+              : cKind === "summary" || cKind === "unzoomedOther"
+                ? `click to zoom into ${g.label}`
+                : cDirect
+                  ? "click to clear model focus"
+                  : "click to focus model",
+      };
+
+      const btn = cRec.cell.btn;
+      btn.style.flexGrow = String(cWeight);
+      btn.style.setProperty("--fc", cColor);
+      btn.classList.toggle("is-focus", cDirect || (!isZoomedTarget && cFocused));
+      btn.classList.toggle("is-dim", cDim);
+      btn.setAttribute("aria-pressed", String(cDirect));
+      btn.setAttribute("aria-label", `${g.label} › ${c.label}: ${formatMetric(metric, cVal)} (${pct1(rawShareTotal)})`);
+      btn.removeAttribute("tabindex");
+
+      const pctText = cKind === "summary"
+        ? ""
+        : inChildOther
+          ? pctCell(rawShareView)
+          : (isZoomedTarget || inOtherView ? pctCell(rawShareParent) : pctCell(rawShareTotal));
+      const cFit = cKind === "summary"
+        ? (cPx >= 44 ? "short" : "none")
+        : cPx >= 108 ? "full" : cPx >= 44 ? "short" : "none";
+      patchFlameCell(cRec.cell, name, pctText, cFit);
+    });
+  }
+
+  patchTableRow(rec, it, maxVal, color, by, span, metric, plan) {
     rec.item = it;
-    const focused = this.isItemFocused(it);
+    const focused = this.isItemFocused(it, plan);
     const dimmed = !!this.focus && !focused;
     rec.tr.classList.toggle("is-focus", focused);
     rec.tr.classList.toggle("is-dim", dimmed);
@@ -749,7 +1525,27 @@ export class UsagePanel {
     morphNumber(rec.costTd, costText, it.cost_micros, { duration: 220 });
   }
 
-  renderTable(sorted, itemColors) {
+  scrollFirstFocusedRow(sorted, rows, plan) {
+    if (!this.scrollTableToFocus) return;
+    this.scrollTableToFocus = false;
+    const first = sorted.find(it => this.isItemFocused(it, plan));
+    const tr = first ? rows.get(first.key)?.tr : null;
+    if (!tr || !this.tableEl) return;
+    const boxRect = this.tableEl.getBoundingClientRect();
+    const rowRect = tr.getBoundingClientRect();
+    if (!boxRect.height || !rowRect.height) return;
+    const theadH = this.tableEl.querySelector("thead")?.getBoundingClientRect().height || 0;
+    if (rowRect.top >= boxRect.top + theadH && rowRect.bottom <= boxRect.bottom) return;
+    const relTop = rowRect.top - boxRect.top + this.tableEl.scrollTop;
+    const top = Math.max(0, relTop - theadH - 4);
+    if (typeof this.tableEl.scrollTo === "function") {
+      this.tableEl.scrollTo({ top, behavior: reducedMotion() ? "auto" : "smooth" });
+    } else {
+      this.tableEl.scrollTop = top;
+    }
+  }
+
+  renderTable(sorted, itemColors, plan) {
     const by = this.data?.by || this.by;
     const span = this.data?.span || this.span;
     const metric = this.metric;
@@ -763,8 +1559,9 @@ export class UsagePanel {
       costTh.classList.toggle("is-active", metric === "$");
       for (const it of sorted) {
         const rec = rows.get(it.key);
-        if (rec) this.patchTableRow(rec, it, maxVal, itemColors.get(it.key) || OTHER_COLOR, by, span, metric);
+        if (rec) this.patchTableRow(rec, it, maxVal, itemColors.get(it.key) || SERIES_PALETTE[fnv1a(it.key) % SERIES_PALETTE.length], by, span, metric, plan);
       }
+      this.scrollFirstFocusedRow(sorted, rows, plan);
       return;
     }
 
@@ -782,7 +1579,7 @@ export class UsagePanel {
     const rowMap = new Map();
     const bodyRows = sorted.length
       ? sorted.map(it => {
-        const color = itemColors.get(it.key) || OTHER_COLOR;
+        const color = itemColors.get(it.key) || SERIES_PALETTE[fnv1a(it.key) % SERIES_PALETTE.length];
         const drillBy = by === "key" ? "model" : "key";
         const drillHref = `#usage?by=${drillBy}&since=${span}&${by}=${encodeURIComponent(it.key)}`;
         const nameTitle = it.revoked_at
@@ -825,7 +1622,7 @@ export class UsagePanel {
           },
         }, nameCell, reqTd, tokTd, cacheTd, costTd);
         rec.tr = tr;
-        this.patchTableRow(rec, it, maxVal, color, by, span, metric);
+        this.patchTableRow(rec, it, maxVal, color, by, span, metric, plan);
         rowMap.set(it.key, rec);
         return tr;
       })
@@ -834,9 +1631,11 @@ export class UsagePanel {
     fill(this.tableEl, h("table.usage-table", head, h("tbody", bodyRows)));
     this.tableEl.scrollTop = prevTop;
     this.tableCache = sorted.length ? { keySig, reqTh, tokTh, costTh, rows: rowMap } : null;
+    if (sorted.length) this.scrollFirstFocusedRow(sorted, rowMap, plan);
+    else this.scrollTableToFocus = false;
   }
 
-  renderChart(sorted, itemColors, duration = 360) {
+  renderChart(sorted, itemColors, duration = 360, plan) {
     const span = this.data?.span || this.span;
     const by = this.data?.by || this.by;
     const metric = this.metric;
@@ -844,27 +1643,43 @@ export class UsagePanel {
     const bucketMS = this.data?.bucket_ms || (span === "24h" ? 1800e3 : span === "30d" ? 86400e3 : 10800e3);
     const dir = buckets.length ? spanDir(this.lastChartSpan, span) : 0;
 
-    // Plot top 6, swapping in an out-of-top-6 focused item so its curve still renders.
-    let plotted = sorted.slice(0, TOP_N);
-    if (this.focus && !plotted.some(it => this.isItemFocused(it))) {
-      const extra = sorted.slice(TOP_N).find(it => this.isItemFocused(it));
+    const inChildOtherCohort = by === "model" && !!this.zoom?.childOther && !!plan?.zoomedChildOtherLabels.size;
+    const inOtherCohort = !inChildOtherCohort && (
+      this.focus?.kind === "other"
+      || this.zoom?.kind === "other"
+      || (this.zoom?.kind === "group" && !!this.zoom.fromOther)
+    );
+    const cohort = inChildOtherCohort
+      ? sorted.filter(it => plan.zoomedChildOtherLabels.has(it.key))
+      : inOtherCohort
+        ? sorted.filter(it => plan.inRootOtherItem(it))
+        : sorted;
+    const pool = cohort.length ? cohort : sorted;
+
+    const isCohortOverview = (inOtherCohort && this.focus?.kind === "other")
+      || (inChildOtherCohort && this.focus?.kind === "childOther");
+
+    // Plot top 6 of the active pool, swapping in an out-of-top-6 focused item so its curve still renders.
+    let plotted = pool.slice(0, TOP_N);
+    if (this.focus && !isCohortOverview && !plotted.some(it => this.isItemFocused(it, plan))) {
+      const extra = pool.slice(TOP_N).find(it => this.isItemFocused(it, plan));
       if (extra) plotted = [...plotted.slice(0, TOP_N - 1), extra];
     }
 
     const fmt = v => formatMetric(metric, v);
-    const hasFocus = !!this.focus;
+    const hasSpecificFocus = !!this.focus && !isCohortOverview;
 
     const series = plotted.map(it => {
-      const focused = this.isItemFocused(it);
+      const focused = hasSpecificFocus && this.isItemFocused(it, plan);
       return {
         item: it,
         key: it.key,
         label: it.key,
         upstream: it.upstream,
-        color: itemColors.get(it.key) || "var(--accent)",
+        color: itemColors.get(it.key) || SERIES_PALETTE[fnv1a(it.key) % SERIES_PALETTE.length],
         values: seriesOf(it, metric),
         focused,
-        dimmed: hasFocus && !focused,
+        dimmed: hasSpecificFocus && !focused,
       };
     });
 
