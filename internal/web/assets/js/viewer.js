@@ -1,7 +1,7 @@
 import { $, h, fill, tick, showView, element } from "./dom.js";
 import { get, post, query, conn, onConn } from "./api.js";
 import { setServerNow, ago, span } from "./fmt.js";
-import { activitySpan, initActivitySpan, initActivityMetric, initUsagePanel, usageSeriesParams, renderOverview, renderUsageSeries, renderSide, setInFlight, setFeedLive } from "./overview.js";
+import { activitySpan, initActivitySpan, initActivityMetric, initUsagePanel, usageSeriesParams, renderOverview, renderUsageSeries, renderSide, setInFlight, setFeedLive, setLiveTotals } from "./overview.js";
 import { accountsTable, modelsTable, keysTable, keyLabels, learn, elOf, formatQuotaRefresh } from "./tables.js";
 import { Feed } from "./feed.js";
 import { UsageView, RequestsView } from "./usage.js";
@@ -249,7 +249,7 @@ initUsagePanel(async () => {
     fill(el, `Could not load usage: ${e.message}`);
   }
 });
-feed = new Feed($("#feed"), $("#feed-em"), setInFlight, setFeedLive);
+feed = new Feed($("#feed"), $("#feed-em"), setInFlight, setFeedLive, setLiveTotals);
 for (const btn of document.querySelectorAll("[data-refresh-quota]")) btn.addEventListener("click", refreshQuotas);
 document.addEventListener("keydown", e => {
   const search = searches[view()];

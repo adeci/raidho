@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -1479,5 +1480,173 @@ func TestScrubLedgerStatsAndFilter(t *testing.T) {
 	}
 	if !strings.Contains(plan.String(), "attempts_scrubbed") {
 		t.Fatalf("query plan did not use attempts_scrubbed:\n%s", plan.String())
+	}
+}
+
+func TestHeadlineCacheAndInvalidation(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, filepath.Join(t.TempDir(), "router.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	var clockMu sync.Mutex
+	cur := time.Date(2026, 11, 22, 10, 0, 0, 0, time.UTC)
+	getNow := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return cur
+	}
+	advance := func(d time.Duration) {
+		clockMu.Lock()
+		cur = cur.Add(d)
+		clockMu.Unlock()
+	}
+
+	led := New(st.DB(), getNow)
+
+	h1, err := led.Headline(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if h1.Seq != 1 || h1.Today.Requests != 0 || h1.Month.Requests != 0 || !h1.Now.Equal(getNow()) {
+		t.Fatalf("initial headline = %+v", h1)
+	}
+
+	advance(5 * time.Minute)
+	h2, err := led.Headline(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if h2.Seq != h1.Seq || !h2.Now.Equal(getNow()) {
+		t.Fatalf("cache hit headline = %+v, want seq=%d now=%v", h2, h1.Seq, getNow())
+	}
+
+	ov, err := led.OverviewSpan(ctx, "1h")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ov.TotalsSeq != h1.Seq {
+		t.Fatalf("overview seq = %d, want %d", ov.TotalsSeq, h1.Seq)
+	}
+
+	if err := led.Insert(ctx, Row{
+		RequestID: "r1", TS: getNow(), Route: upstream.RouteMessages,
+		Upstream: "claude", Model: "claude-x", Status: 200, Outcome: usage.Completed,
+		Tokens: tokens(100, 50, 0, 20), ScrubHits: 1, ScrubRules: map[string]int{"r": 1},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	h3, err := led.Headline(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if h3.Seq != 2 || h3.Today.Requests != 1 || h3.Today.Attempts != 1 ||
+		h3.Today.Input != 100 || h3.Today.CacheRead != 50 || h3.Today.Output != 20 ||
+		h3.Today.Unpriced != 1 || h3.Today.ScrubbedRequests != 1 {
+		t.Fatalf("after insert headline = %+v", h3)
+	}
+
+	// Retry attempt on same request_id keeps Requests=1 while Attempts=2.
+	if err := led.Insert(ctx, Row{
+		RequestID: "r1", TS: getNow(), Route: upstream.RouteMessages,
+		Upstream: "claude", Model: "claude-x", Status: 503, Outcome: usage.Failed,
+		ErrorCode: "overloaded_error", ScrubHits: 1, ScrubRules: map[string]int{"r": 1},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	h4, err := led.Headline(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if h4.Seq != 3 || h4.Today.Requests != 1 || h4.Today.Attempts != 2 ||
+		h4.Today.ScrubbedRequests != 1 || h4.TodayEvents.Overloaded != 1 {
+		t.Fatalf("after retry insert headline = %+v", h4)
+	}
+
+	ov, err = led.OverviewSpan(ctx, "6h")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ov.TotalsSeq != h4.Seq || ov.Today != h4.Today || ov.Month != h4.Month || ov.TodayEvents != h4.TodayEvents {
+		t.Fatalf("overview mismatch: ov=%+v headline=%+v", ov, h4)
+	}
+
+	n, err := led.Reprice(ctx, func(string, string, upstream.Route, string, usage.Tokens) *int64 {
+		return new(int64(1234))
+	})
+	if err != nil || n != 1 {
+		t.Fatalf("reprice = %d, %v", n, err)
+	}
+	h5, err := led.Headline(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if h5.Seq != 4 || h5.Today.Unpriced != 0 || h5.Today.CostMicros != 1234 || h5.Month.CostMicros != 1234 {
+		t.Fatalf("after reprice headline = %+v", h5)
+	}
+
+	// No-op reprice preserves cache and seq.
+	n, err = led.Reprice(ctx, func(string, string, upstream.Route, string, usage.Tokens) *int64 {
+		return new(int64(9999))
+	})
+	if err != nil || n != 0 {
+		t.Fatalf("noop reprice = %d, %v", n, err)
+	}
+	h5b, err := led.Headline(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if h5b.Seq != h5.Seq {
+		t.Fatalf("noop reprice bumped seq: %d != %d", h5b.Seq, h5.Seq)
+	}
+
+	// Raw SQL insert bypasses Ledger.Insert; MAX(id) invalidates cache.
+	if _, err := st.DB().ExecContext(ctx, `
+		INSERT INTO attempts (request_id, ts, route, upstream, model, status, outcome, duration_ms, input, output, cost_micros)
+		VALUES ('raw-1', ?, 'messages', 'claude', 'claude-x', 200, 'completed', 10, 40, 10, 500)`,
+		getNow().UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+	h6, err := led.Headline(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if h6.Seq != 5 || h6.Today.Requests != 2 || h6.Today.Attempts != 3 || h6.Today.CostMicros != 1734 {
+		t.Fatalf("after raw sql insert headline = %+v", h6)
+	}
+
+	// Midnight rollover resets today while keeping month intact.
+	advance(14 * time.Hour)
+	h7, err := led.Headline(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if h7.Seq != 6 || h7.Today.Requests != 0 || h7.Today.Attempts != 0 || h7.TodayEvents != (Events{}) ||
+		h7.Month.Requests != 2 || h7.Month.Attempts != 3 || h7.Month.CostMicros != 1734 {
+		t.Fatalf("after midnight rollover headline = %+v", h7)
+	}
+
+	var wg sync.WaitGroup
+	errs := make(chan error, 8)
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			h, err := led.Headline(ctx)
+			if err != nil {
+				errs <- err
+				return
+			}
+			if h.Seq != h7.Seq || h.Month.Requests != 2 {
+				errs <- context.DeadlineExceeded
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatalf("concurrent headline error: %v", err)
 	}
 }

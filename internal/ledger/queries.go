@@ -144,6 +144,67 @@ func (l *Ledger) totals(ctx context.Context, f Filter) (Totals, error) {
 	return t, nil
 }
 
+type Headline struct {
+	Now         time.Time `json:"now"`
+	Today       Totals    `json:"today"`
+	TodayEvents Events    `json:"-"`
+	Month       Totals    `json:"month"`
+	Seq         int64     `json:"totals_seq"`
+}
+
+func (l *Ledger) Headline(ctx context.Context) (Headline, error) {
+	l.headMu.Lock()
+	defer l.headMu.Unlock()
+
+	now := l.now()
+	day := StartOfDay(now)
+	rev := l.rev.Load()
+	var maxID int64
+	if err := l.db.QueryRowContext(ctx, `SELECT COALESCE(MAX(id), 0) FROM attempts`).Scan(&maxID); err != nil {
+		return Headline{}, fmt.Errorf("headline max id: %w", err)
+	}
+	if l.head.valid && l.head.rev == rev && l.head.maxID == maxID && l.head.day.Equal(day) {
+		return Headline{
+			Now:         now,
+			Today:       l.head.today,
+			TodayEvents: l.head.todayEvents,
+			Month:       l.head.month,
+			Seq:         l.head.seq,
+		}, nil
+	}
+
+	var today Totals
+	var events Events
+	where, args := Filter{Since: day, Until: day.AddDate(0, 0, 1)}.where()
+	if err := l.db.QueryRowContext(ctx, `SELECT `+totalsCols+`, `+eventCols+` FROM attempts a`+where, args...).
+		Scan(append(today.dest(), events.dest()...)...); err != nil {
+		return Headline{}, fmt.Errorf("today: %w", err)
+	}
+	monthStart := StartOfMonth(now)
+	month, err := l.totals(ctx, Filter{Since: monthStart, Until: monthStart.AddDate(0, 1, 0)})
+	if err != nil {
+		return Headline{}, err
+	}
+
+	l.head = headlineCache{
+		valid:       true,
+		rev:         rev,
+		maxID:       maxID,
+		day:         day,
+		seq:         l.head.seq + 1,
+		today:       today,
+		todayEvents: events,
+		month:       month,
+	}
+	return Headline{
+		Now:         now,
+		Today:       today,
+		TodayEvents: events,
+		Month:       month,
+		Seq:         l.head.seq,
+	}, nil
+}
+
 type Overview struct {
 	Today       Totals `json:"today"`
 	TodayEvents Events `json:"today_events"`
@@ -152,8 +213,9 @@ type Overview struct {
 	// Activity covers the requested timeframe (default 1h) in uniform buckets,
 	// oldest first. Quarters cover the last 12 hours in 15-minute buckets,
 	// oldest first.
-	Activity Activity  `json:"activity"`
-	Quarters []Quarter `json:"quarters"`
+	Activity  Activity  `json:"activity"`
+	Quarters  []Quarter `json:"quarters"`
+	TotalsSeq int64     `json:"totals_seq,omitempty"`
 }
 
 // Activity is a time-bucketed activity series for the overview chart.
@@ -200,17 +262,16 @@ func (l *Ledger) OverviewSpan(ctx context.Context, span string) (Overview, error
 	if !ValidActivitySpan(span) {
 		return Overview{}, fmt.Errorf("activity span %q: want 1h, 6h, 24h, 7d or 30d", span)
 	}
-	now := l.now()
-	day, month := StartOfDay(now), StartOfMonth(now)
-	var o Overview
-	var err error
-	where, args := Filter{Since: day, Until: day.AddDate(0, 0, 1)}.where()
-	if err := l.db.QueryRowContext(ctx, `SELECT `+totalsCols+`, `+eventCols+` FROM attempts a`+where, args...).
-		Scan(append(o.Today.dest(), o.TodayEvents.dest()...)...); err != nil {
-		return o, fmt.Errorf("today: %w", err)
+	h, err := l.Headline(ctx)
+	if err != nil {
+		return Overview{}, err
 	}
-	if o.Month, err = l.totals(ctx, Filter{Since: month, Until: month.AddDate(0, 1, 0)}); err != nil {
-		return o, err
+	now := h.Now
+	o := Overview{
+		Today:       h.Today,
+		TodayEvents: h.TodayEvents,
+		Month:       h.Month,
+		TotalsSeq:   h.Seq,
 	}
 	if o.Last60s, err = l.totals(ctx, Filter{Since: now.Add(-time.Minute)}); err != nil {
 		return o, err

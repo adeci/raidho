@@ -73,11 +73,12 @@ function cells(a) {
 // latest first. onInFlight receives the live count of in-flight attempts on
 // each snapshot, start and end event.
 export class Feed {
-  constructor(body, em, onInFlight, onLiveState) {
+  constructor(body, em, onInFlight, onLiveState, onTotals) {
     this.body = body;
     this.em = em;
     this.onInFlight = onInFlight;
     this.onLiveState = onLiveState;
+    this.onTotals = onTotals;
     this.rows = new Map();
     this.es = null;
     this.retryTimer = 0;
@@ -222,6 +223,15 @@ export class Feed {
       this.status();
       this.setLive(true);
       this.emitInFlight();
+      if (snap.today && snap.month) this.onTotals?.(snap, true);
+    });
+    es.addEventListener("totals", e => {
+      if (es !== this.es || this.closed) return;
+      let msg;
+      try { msg = JSON.parse(e.data); } catch { return; }
+      this.lastSeen = Date.now();
+      if (msg?.now) setServerNow(msg.now);
+      this.onTotals?.(msg, false);
     });
     es.addEventListener("ping", e => {
       if (es !== this.es || this.closed) return;

@@ -15,6 +15,7 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -1697,4 +1698,410 @@ func TestScrubAPIAndVisibility(t *testing.T) {
 		len(st.ByRule) != 1 || st.ByRule[0] != (ledger.RuleStat{Rule: "aws_access_key_id", Hits: 2, Blocked: 1}) {
 		t.Fatalf("admin scrub stats = %+v", st)
 	}
+}
+
+func TestLiveTotals(t *testing.T) {
+	e := newEnv(t)
+	ctx := context.Background()
+	if err := e.server.Ledger.Insert(ctx, ledger.Row{
+		RequestID: "seed", TS: e.clock.Now(), Route: upstream.RouteChat,
+		Upstream: "local", Model: "local/qwen3", Status: 200, Outcome: usage.Completed,
+		Tokens:     usage.Tokens{Input: new(int64(50)), Output: new(int64(10))},
+		CostMicros: new(int64(1000)),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	ov0 := decode[OverviewResponse](t, e.do(call{method: "GET", path: "/api/overview"}))
+
+	srv := httptest.NewServer(e.site)
+	defer srv.Close()
+
+	reqCtx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	req, _ := http.NewRequestWithContext(reqCtx, "GET", srv.URL+"/api/live", nil)
+	req.Host = "localhost"
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+
+	lines := bufio.NewScanner(resp.Body)
+	next := func() (string, string) {
+		t.Helper()
+		var event, data string
+		for lines.Scan() {
+			line := lines.Text()
+			switch {
+			case strings.HasPrefix(line, "event: "):
+				event = strings.TrimPrefix(line, "event: ")
+			case strings.HasPrefix(line, "data: "):
+				data = strings.TrimPrefix(line, "data: ")
+			case line == "" && event != "":
+				return event, data
+			}
+		}
+		t.Fatalf("stream ended (err=%v)", lines.Err())
+		return "", ""
+	}
+
+	ev, data := next()
+	if ev != "snapshot" {
+		t.Fatalf("first event = %q, want snapshot", ev)
+	}
+	var snap LiveSnapshot
+	if err := json.Unmarshal([]byte(data), &snap); err != nil {
+		t.Fatalf("decode snapshot: %v", err)
+	}
+	if snap.Today == nil || snap.Month == nil || snap.TotalsSeq != ov0.TotalsSeq ||
+		snap.Today.Requests != 1 || snap.Today.Input != 50 || snap.Today.Output != 10 || snap.Today.CostMicros != 1000 {
+		t.Fatalf("snapshot totals = %+v (overview seq=%d)", snap, ov0.TotalsSeq)
+	}
+
+	// Insert + End immediately pushes event: totals with authoritative counts.
+	if err := e.server.Ledger.Insert(ctx, ledger.Row{
+		RequestID: "r2", TS: e.clock.Now(), Route: upstream.RouteChat,
+		Upstream: "local", Model: "local/qwen3", Status: 200, Outcome: usage.Completed,
+		Tokens:     usage.Tokens{Input: new(int64(100)), CacheRead: new(int64(300)), Output: new(int64(40))},
+		CostMicros: new(int64(1500)), ScrubHits: 2, ScrubRules: map[string]int{"r": 2},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	e.server.Live.End(live.Entry{RequestID: "r2", Model: "local/qwen3", Status: 200, Outcome: usage.Completed})
+
+	if ev, _ := next(); ev != "end" {
+		t.Fatalf("got %q, want end", ev)
+	}
+	ev, data = next()
+	if ev != "totals" {
+		t.Fatalf("got %q, want totals", ev)
+	}
+	var tot LiveTotals
+	if err := json.Unmarshal([]byte(data), &tot); err != nil {
+		t.Fatalf("decode totals: %v", err)
+	}
+	ov1 := decode[OverviewResponse](t, e.do(call{method: "GET", path: "/api/overview"}))
+	if tot.TotalsSeq != snap.TotalsSeq+1 || tot.TotalsSeq != ov1.TotalsSeq ||
+		tot.Today.Requests != 2 || tot.Today.Attempts != 2 || tot.Today.ScrubbedRequests != 1 ||
+		tot.Today.Input != 150 || tot.Today.CacheRead != 300 || tot.Today.Output != 50 ||
+		tot.Today.CostMicros != 2500 || tot.Month.CostMicros != 2500 {
+		t.Fatalf("totals = %+v, overview = %+v", tot, ov1.Overview)
+	}
+
+	// Retry attempt on same request_id increments Attempts without double-counting Requests.
+	if err := e.server.Ledger.Insert(ctx, ledger.Row{
+		RequestID: "r2", TS: e.clock.Now(), Route: upstream.RouteChat,
+		Upstream: "local", Model: "local/qwen3", Status: 503, Outcome: usage.Failed,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	e.server.Live.End(live.Entry{RequestID: "r2", Model: "local/qwen3", Status: 503, Outcome: usage.Failed})
+	if ev, _ := next(); ev != "end" {
+		t.Fatalf("retry got %q, want end", ev)
+	}
+	ev, data = next()
+	if ev != "totals" {
+		t.Fatalf("retry got %q, want totals", ev)
+	}
+	if err := json.Unmarshal([]byte(data), &tot); err != nil {
+		t.Fatalf("decode retry totals: %v", err)
+	}
+	if tot.Today.Requests != 2 || tot.Today.Attempts != 3 || tot.TotalsSeq != ov1.TotalsSeq+1 {
+		t.Fatalf("retry totals = %+v", tot)
+	}
+
+	// Live.End without a ledger change skips redundant totals.
+	e.server.Live.End(live.Entry{RequestID: "noop", Model: "local/qwen3", Status: 200, Outcome: usage.Completed})
+	e.server.Live.Start(live.Entry{RequestID: "after-noop", Model: "local/qwen3"})
+	if ev, _ := next(); ev != "end" {
+		t.Fatalf("noop got %q, want end", ev)
+	}
+	if ev, _ := next(); ev != "start" {
+		t.Fatalf("after noop end got %q, want start (no redundant totals)", ev)
+	}
+}
+
+type sseEvent struct {
+	name string
+	data string
+}
+
+type blockingSSEWriter struct {
+	mu          sync.Mutex
+	header      http.Header
+	buf         bytes.Buffer
+	flushes     int
+	pauseAt     int
+	paused      chan struct{}
+	release     chan struct{}
+	onEvent     func(sseEvent)
+	parsedBytes int
+}
+
+func newBlockingSSEWriter(pauseAt int) *blockingSSEWriter {
+	return &blockingSSEWriter{
+		header:  make(http.Header),
+		pauseAt: pauseAt,
+		paused:  make(chan struct{}),
+		release: make(chan struct{}),
+	}
+}
+
+func (w *blockingSSEWriter) Header() http.Header        { return w.header }
+func (w *blockingSSEWriter) WriteHeader(statusCode int) {}
+func (w *blockingSSEWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.buf.Write(p)
+}
+
+func (w *blockingSSEWriter) Flush() {
+	w.mu.Lock()
+	w.flushes++
+	n := w.flushes
+	raw := w.buf.Bytes()[w.parsedBytes:]
+	chunks := bytes.Split(raw, []byte("\n\n"))
+	var events []sseEvent
+	if len(chunks) > 1 {
+		consumed := 0
+		for _, ch := range chunks[:len(chunks)-1] {
+			consumed += len(ch) + 2
+			var ev sseEvent
+			for line := range strings.SplitSeq(string(ch), "\n") {
+				switch {
+				case strings.HasPrefix(line, "event: "):
+					ev.name = strings.TrimPrefix(line, "event: ")
+				case strings.HasPrefix(line, "data: "):
+					ev.data = strings.TrimPrefix(line, "data: ")
+				}
+			}
+			if ev.name != "" {
+				events = append(events, ev)
+			}
+		}
+		w.parsedBytes += consumed
+	}
+	cb := w.onEvent
+	pause := n == w.pauseAt
+	w.mu.Unlock()
+
+	if cb != nil {
+		for _, ev := range events {
+			cb(ev)
+		}
+	}
+	if pause {
+		close(w.paused)
+		<-w.release
+	}
+}
+
+func (w *blockingSSEWriter) events() []sseEvent {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	var out []sseEvent
+	for chunk := range strings.SplitSeq(w.buf.String(), "\n\n") {
+		var ev sseEvent
+		for line := range strings.SplitSeq(chunk, "\n") {
+			switch {
+			case strings.HasPrefix(line, "event: "):
+				ev.name = strings.TrimPrefix(line, "event: ")
+			case strings.HasPrefix(line, "data: "):
+				ev.data = strings.TrimPrefix(line, "data: ")
+			}
+		}
+		if ev.name != "" {
+			out = append(out, ev)
+		}
+	}
+	return out
+}
+
+func TestLiveTotalsBurstCoalescing(t *testing.T) {
+	runBurst := func(t *testing.T, total int) []LiveTotals {
+		t.Helper()
+		e := newEnv(t)
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+
+		snapDone := make(chan struct{})
+		targetDone := make(chan struct{})
+		var targetOnce sync.Once
+		// Flush #1 is snapshot; Flush #2 is the first end event of the burst.
+		w := newBlockingSSEWriter(2)
+		w.onEvent = func(ev sseEvent) {
+			if ev.name == "snapshot" {
+				close(snapDone)
+			}
+			if ev.name == "totals" {
+				var lt LiveTotals
+				if json.Unmarshal([]byte(ev.data), &lt) == nil && lt.Today.Requests == int64(total) {
+					targetOnce.Do(func() { close(targetDone) })
+				}
+			}
+		}
+
+		req := httptest.NewRequest("GET", "http://raidho.test/api/live", nil).WithContext(ctx)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			e.server.liveEvents(w, req)
+		}()
+
+		<-snapDone
+
+		insertAndEnd := func(i int) {
+			id := fmt.Sprintf("b-%d", i)
+			if err := e.server.Ledger.Insert(context.Background(), ledger.Row{
+				RequestID: id, TS: e.clock.Now(), Route: upstream.RouteChat,
+				Upstream: "local", Model: "local/qwen3", Status: 200, Outcome: usage.Completed,
+				Tokens:     usage.Tokens{Input: new(int64(10)), Output: new(int64(5))},
+				CostMicros: new(int64(100)),
+			}); err != nil {
+				t.Fatal(err)
+			}
+			e.server.Live.End(live.Entry{RequestID: id, Model: "local/qwen3", Status: 200, Outcome: usage.Completed})
+		}
+
+		// Trigger first end and pause liveEvents inside its Flush while queueing the rest.
+		insertAndEnd(1)
+		<-w.paused
+		for i := 2; i <= total; i++ {
+			insertAndEnd(i)
+		}
+		close(w.release)
+
+		select {
+		case <-targetDone:
+		case <-time.After(3 * time.Second):
+			t.Fatalf("timed out waiting for totals with %d requests", total)
+		}
+		cancel()
+		<-done
+
+		var totals []LiveTotals
+		var ends int
+		for _, ev := range w.events() {
+			switch ev.name {
+			case "end":
+				ends++
+			case "totals":
+				var lt LiveTotals
+				if err := json.Unmarshal([]byte(ev.data), &lt); err != nil {
+					t.Fatalf("decode totals: %v", err)
+				}
+				totals = append(totals, lt)
+			}
+		}
+		if ends != total {
+			t.Fatalf("end events = %d, want %d", ends, total)
+		}
+		return totals
+	}
+
+	t.Run("coalesces_queued_ends", func(t *testing.T) {
+		totals := runBurst(t, 5)
+		if len(totals) != 1 {
+			t.Fatalf("got %d totals events for 5-end burst, want 1 coalesced: %+v", len(totals), totals)
+		}
+		if totals[0].Today.Requests != 5 || totals[0].Today.Attempts != 5 || totals[0].Today.CostMicros != 500 {
+			t.Fatalf("coalesced totals = %+v", totals[0])
+		}
+	})
+
+	t.Run("burst_cap_prevents_starvation", func(t *testing.T) {
+		e := newEnv(t)
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+
+		snapDone := make(chan struct{})
+		firstTotals := make(chan LiveTotals, 1)
+		finalTotals := make(chan LiveTotals, 1)
+		w := newBlockingSSEWriter(2)
+		w.onEvent = func(ev sseEvent) {
+			if ev.name == "snapshot" {
+				close(snapDone)
+			}
+			if ev.name == "totals" {
+				var lt LiveTotals
+				if json.Unmarshal([]byte(ev.data), &lt) == nil {
+					if lt.Today.Requests == 17 {
+						select {
+						case firstTotals <- lt:
+						default:
+						}
+					}
+					if lt.Today.Requests == 18 {
+						select {
+						case finalTotals <- lt:
+						default:
+						}
+					}
+				}
+			}
+		}
+
+		req := httptest.NewRequest("GET", "http://raidho.test/api/live", nil).WithContext(ctx)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			e.server.liveEvents(w, req)
+		}()
+
+		<-snapDone
+		insertAndEnd := func(i int) {
+			id := fmt.Sprintf("cap-%d", i)
+			if err := e.server.Ledger.Insert(context.Background(), ledger.Row{
+				RequestID: id, TS: e.clock.Now(), Route: upstream.RouteChat,
+				Upstream: "local", Model: "local/qwen3", Status: 200, Outcome: usage.Completed,
+				CostMicros: new(int64(100)),
+			}); err != nil {
+				t.Fatal(err)
+			}
+			e.server.Live.End(live.Entry{RequestID: id, Model: "local/qwen3", Status: 200, Outcome: usage.Completed})
+		}
+
+		// Queue 17 ends so end #16 hits totalsBurstLimit while end #17 is still buffered.
+		insertAndEnd(1)
+		<-w.paused
+		for i := 2; i <= 17; i++ {
+			insertAndEnd(i)
+		}
+		close(w.release)
+
+		var t1 LiveTotals
+		select {
+		case t1 = <-firstTotals:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for cap-triggered totals")
+		}
+		insertAndEnd(18)
+		var t2 LiveTotals
+		select {
+		case t2 = <-finalTotals:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for post-burst totals")
+		}
+		cancel()
+		<-done
+
+		// First totals must arrive right after the 16th end, before the 17th end.
+		endsBeforeFirstTotals := 0
+		sawFirst := false
+		for _, ev := range w.events() {
+			if ev.name == "end" && !sawFirst {
+				endsBeforeFirstTotals++
+			}
+			if ev.name == "totals" {
+				sawFirst = true
+				break
+			}
+		}
+		if !sawFirst || endsBeforeFirstTotals != totalsBurstLimit {
+			t.Fatalf("ends before first totals = %d, want %d", endsBeforeFirstTotals, totalsBurstLimit)
+		}
+		if t2.TotalsSeq <= t1.TotalsSeq || t2.Today.Requests != 18 || t2.Today.CostMicros != 1800 {
+			t.Fatalf("t1=%+v t2=%+v", t1, t2)
+		}
+	})
 }

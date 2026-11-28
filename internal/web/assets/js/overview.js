@@ -99,6 +99,8 @@ let settledInFlight = null;
 let pendingInFlight = null;
 let inflightTimer = 0;
 let inflightSince = 0;
+let lastTotalsSeq = 0;
+let lastTotalsDay = "";
 
 function ensureInFlightCaption() {
   const el = $("#c-inflight");
@@ -245,21 +247,40 @@ function upstreams(accounts, o, buckets) {
   return [...seen].map(([name, el]) => ({ name, el }));
 }
 
+function applyTotals(msg, isSnapshot = false) {
+  if (!msg?.today || !msg?.month) return;
+  const seq = Number(msg.totals_seq) || 0;
+  const day = serverDay(msg.now);
+  if (!isSnapshot) {
+    if (day && lastTotalsDay && day < lastTotalsDay) return;
+    if (seq > 0 && lastTotalsSeq > 0 && seq < lastTotalsSeq && (!day || !lastTotalsDay || day === lastTotalsDay)) return;
+  }
+  if (isSnapshot || seq > lastTotalsSeq || (day && lastTotalsDay && day > lastTotalsDay)) {
+    lastTotalsSeq = seq;
+  }
+  if (day) lastTotalsDay = day;
+  const t = msg.today;
+  morphNumber($("#f-requests"), int(t.requests), t.requests, { duration: 320 });
+  patchRequestsCaption(t, msg.month.scrubbed_requests);
+  const totalTok = prompt(t) + t.output;
+  morphNumber($("#f-tokens"), tok(totalTok), totalTok, { duration: 320 });
+  patchTokensCaption(t);
+  morphNumber($("#f-cost"), money(t.cost_micros, t.unpriced), t.cost_micros, { duration: 320 });
+  patchCostCaption(msg);
+}
+
+export function setLiveTotals(msg, isSnapshot = false) {
+  applyTotals(msg, isSnapshot);
+}
+
 function headline(o) {
-  const t = o.today;
   lastOverviewInFlight = o.in_flight || 0;
   if (!feedLive) {
     clearTimeout(inflightTimer);
     applyInFlight(lastOverviewInFlight);
   }
   patchInFlightCaption(lastPeak);
-  morphNumber($("#f-requests"), int(t.requests), t.requests, { duration: 320 });
-  patchRequestsCaption(t, o.month?.scrubbed_requests);
-  const totalTok = prompt(t) + t.output;
-  morphNumber($("#f-tokens"), tok(totalTok), totalTok, { duration: 320 });
-  patchTokensCaption(t);
-  morphNumber($("#f-cost"), money(t.cost_micros, t.unpriced), t.cost_micros, { duration: 320 });
-  patchCostCaption(o);
+  applyTotals(o, false);
 }
 
 export function renderOverview(o, accounts) {

@@ -5,6 +5,8 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/adeci/raidho/internal/upstream"
@@ -37,9 +39,23 @@ type Row struct {
 	ScrubRules map[string]int `json:"-"`
 }
 
+type headlineCache struct {
+	valid       bool
+	rev         int64
+	maxID       int64
+	day         time.Time
+	seq         int64
+	today       Totals
+	todayEvents Events
+	month       Totals
+}
+
 type Ledger struct {
-	db  *sql.DB
-	now func() time.Time
+	db     *sql.DB
+	now    func() time.Time
+	rev    atomic.Int64
+	headMu sync.Mutex
+	head   headlineCache
 }
 
 func New(db *sql.DB, now func() time.Time) *Ledger {
@@ -70,6 +86,7 @@ func (l *Ledger) Insert(ctx context.Context, r Row) error {
 	if err != nil {
 		return fmt.Errorf("insert attempt: %w", err)
 	}
+	l.rev.Add(1)
 	return nil
 }
 
@@ -186,6 +203,7 @@ func (l *Ledger) repriceModel(ctx context.Context, upstreamName, model string, c
 			if err := tx.Commit(); err != nil {
 				return total, fmt.Errorf("reprice %s %s: %w", upstreamName, model, err)
 			}
+			l.rev.Add(1)
 			total += int64(len(updates))
 		}
 		if stopped || fetched < repriceBatch {

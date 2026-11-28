@@ -6,22 +6,36 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/adeci/raidho/internal/ledger"
 	"github.com/adeci/raidho/internal/live"
 )
 
-// The first event of /api/live; "start", "output" and "end" events carrying a
-// live.Entry follow, and an entry keeps its id from start to end.
+// The first event of /api/live; "start", "output", "end" and "totals" follow.
 type LiveSnapshot struct {
-	Now      time.Time    `json:"now"`
-	InFlight []live.Entry `json:"in_flight"`
-	Recent   []live.Entry `json:"recent"`
+	Now       time.Time      `json:"now"`
+	InFlight  []live.Entry   `json:"in_flight"`
+	Recent    []live.Entry   `json:"recent"`
+	Today     *ledger.Totals `json:"today,omitempty"`
+	Month     *ledger.Totals `json:"month,omitempty"`
+	TotalsSeq int64          `json:"totals_seq,omitempty"`
+}
+
+type LiveTotals struct {
+	Now       time.Time     `json:"now"`
+	Today     ledger.Totals `json:"today"`
+	Month     ledger.Totals `json:"month"`
+	TotalsSeq int64         `json:"totals_seq"`
 }
 
 type LivePing struct {
 	Now time.Time `json:"now"`
 }
 
-const keepalive = 15 * time.Second
+const (
+	keepalive           = 15 * time.Second
+	totalsBurstLimit    = 16
+	totalsBurstInterval = 100 * time.Millisecond
+)
 
 func (s *Server) liveEvents(w http.ResponseWriter, r *http.Request) {
 	// Subscribe before writing SSE headers so capacity or shutdown errors can
@@ -40,7 +54,17 @@ func (s *Server) liveEvents(w http.ResponseWriter, r *http.Request) {
 	rc := http.NewResponseController(w)
 
 	active, recent := s.Live.Snapshot()
-	if !send(w, rc, "snapshot", LiveSnapshot{Now: s.Now(), InFlight: active, Recent: recent}) {
+	snap := LiveSnapshot{Now: s.Now(), InFlight: active, Recent: recent}
+	var lastTotalsSeq int64
+	if s.Ledger != nil {
+		if hl, err := s.Ledger.Headline(r.Context()); err == nil {
+			snap.Today = &hl.Today
+			snap.Month = &hl.Month
+			snap.TotalsSeq = hl.Seq
+			lastTotalsSeq = hl.Seq
+		}
+	}
+	if !send(w, rc, "snapshot", snap) {
 		return
 	}
 	interval := s.liveKeepalive
@@ -49,6 +73,33 @@ func (s *Server) liveEvents(w http.ResponseWriter, r *http.Request) {
 	}
 	tick := time.NewTicker(interval)
 	defer tick.Stop()
+	var (
+		dirtyTotals bool
+		dirtyCount  int
+		dirtySince  time.Time
+	)
+	flushTotals := func() bool {
+		dirtyTotals = false
+		dirtyCount = 0
+		dirtySince = time.Time{}
+		if s.Ledger == nil {
+			return true
+		}
+		hl, err := s.Ledger.Headline(r.Context())
+		if err != nil {
+			return r.Context().Err() == nil
+		}
+		if hl.Seq == lastTotalsSeq {
+			return true
+		}
+		lastTotalsSeq = hl.Seq
+		return send(w, rc, "totals", LiveTotals{
+			Now:       hl.Now,
+			Today:     hl.Today,
+			Month:     hl.Month,
+			TotalsSeq: hl.Seq,
+		})
+	}
 	for {
 		select {
 		case <-r.Context().Done():
@@ -56,6 +107,18 @@ func (s *Server) liveEvents(w http.ResponseWriter, r *http.Request) {
 		case ev, ok := <-events:
 			if !ok || !send(w, rc, ev.Type, ev.Entry) {
 				return
+			}
+			if ev.Type == "end" {
+				if !dirtyTotals {
+					dirtySince = time.Now()
+				}
+				dirtyTotals = true
+				dirtyCount++
+			}
+			if dirtyTotals && (len(events) == 0 || dirtyCount >= totalsBurstLimit || time.Since(dirtySince) >= totalsBurstInterval) {
+				if !flushTotals() {
+					return
+				}
 			}
 		case <-tick.C:
 			if !send(w, rc, "ping", LivePing{Now: s.Now()}) {
