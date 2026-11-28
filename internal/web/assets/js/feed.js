@@ -1,5 +1,5 @@
 import { h, s, fill, glyph, elapsed } from "./dom.js";
-import { plural, tok, usd, hms, dur, stamp, setServerNow } from "./fmt.js";
+import { plural, tok, usd, hms, dur, stamp, setServerTime } from "./fmt.js";
 import { elOf, cacheShare, prompt, scrubBadge } from "./tables.js";
 
 // Finished attempts kept below the ones in flight.
@@ -214,7 +214,7 @@ export class Feed {
       this.ghostInFlight = 0;
       this.lastAttempts = null;
       this.lastCheckedEventSeq = this.lastEventSeq;
-      setServerNow(snap.now);
+      setServerTime(snap);
       this.rows.clear();
       this.body.replaceChildren();
       // Both lists come oldest first.
@@ -230,7 +230,7 @@ export class Feed {
       let msg;
       try { msg = JSON.parse(e.data); } catch { return; }
       this.lastSeen = Date.now();
-      if (msg?.now) setServerNow(msg.now);
+      if (msg) setServerTime(msg);
       this.onTotals?.(msg, false);
     });
     es.addEventListener("ping", e => {
@@ -238,7 +238,7 @@ export class Feed {
       this.lastSeen = Date.now();
       try {
         const p = JSON.parse(e.data);
-        if (p?.now) setServerNow(p.now);
+        if (p) setServerTime(p);
       } catch {}
     });
     for (const type of ["start", "output", "end"]) {
@@ -440,7 +440,10 @@ export class Feed {
   }
 
   redraw() {
-    for (const row of this.rows.values()) fill(row, cells(row.entry));
+    for (const row of this.rows.values()) {
+      row.title = detail(row.entry);
+      fill(row, cells(row.entry));
+    }
   }
 
   status() {

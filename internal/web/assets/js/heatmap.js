@@ -1,6 +1,6 @@
 import { $, h, fill } from "./dom.js";
 import { get, query } from "./api.js";
-import { int, plural, tok, usd, money, now } from "./fmt.js";
+import { int, plural, tok, usd, money, now, serverTimeZone, zonedDate, zonedParts } from "./fmt.js";
 import { showTooltip, hideTooltip } from "./spline.js";
 import { morphNumber, morphReset } from "./morph.js";
 
@@ -27,8 +27,9 @@ function saveMetric(v) {
   try { localStorage.setItem(METRIC_KEY, v); } catch {}
 }
 
-// Extracts the server's calendar date and UTC offset (or browser local fallback).
+// Extracts the server's calendar date and timezone metadata (or browser local fallback).
 function parseServerTZ(isoStr) {
+  const iana = serverTimeZone();
   const m = /^(\d{4})-(\d\d)-(\d\d)T\d\d:\d\d:\d\d(?:\.\d+)?(Z|[+-]\d\d:\d\d)$/.exec(String(isoStr || ""));
   if (m) {
     let offsetMin = 0;
@@ -36,7 +37,15 @@ function parseServerTZ(isoStr) {
       const sign = m[4][0] === "-" ? -1 : 1;
       offsetMin = sign * (Number(m[4].slice(1, 3)) * 60 + Number(m[4].slice(4, 6)));
     }
-    return { y: Number(m[1]), mo: Number(m[2]) - 1, d: Number(m[3]), offsetMin, fromServer: true };
+    if (iana) {
+      const p = zonedParts(isoStr);
+      if (p) return { y: p.y, mo: p.mo, d: p.d, offsetMin, iana, fromServer: true };
+    }
+    return { y: Number(m[1]), mo: Number(m[2]) - 1, d: Number(m[3]), offsetMin, iana, fromServer: true };
+  }
+  if (iana) {
+    const p = zonedParts(now());
+    if (p) return { y: p.y, mo: p.mo, d: p.d, offsetMin: 0, iana, fromServer: true };
   }
   const ref = new Date(now());
   return {
@@ -44,18 +53,24 @@ function parseServerTZ(isoStr) {
     mo: ref.getMonth(),
     d: ref.getDate(),
     offsetMin: -ref.getTimezoneOffset(),
+    iana: "",
     fromServer: false,
   };
 }
 
 const useServerOffset = tz => Boolean(tz?.fromServer && tz.offsetMin !== -new Date().getTimezoneOffset());
 
-// Returns [00:00, next-day 00:00) RFC 3339 bounds for "YYYY-MM-DD", using server
-// offset when it differs from local TZ (DST-safe local math otherwise).
+// Returns [00:00, next-day 00:00) RFC 3339 bounds for "YYYY-MM-DD", DST-safe in serverTZ when known.
 export function dayRange(dayStr, tz = null) {
   const m = /^(\d{4})-(\d\d)-(\d\d)$/.exec(dayStr || "");
   if (!m) return { from: "", to: "" };
   const y = Number(m[1]), mo = Number(m[2]) - 1, d = Number(m[3]);
+  if (serverTimeZone()) {
+    return {
+      from: rfc(zonedDate(y, mo, d, 0, 0, 0)),
+      to: rfc(zonedDate(y, mo, d + 1, 0, 0, 0)),
+    };
+  }
   if (useServerOffset(tz)) {
     const offMS = tz.offsetMin * 60e3;
     return {
@@ -74,6 +89,14 @@ export function selectedDayFromRange(r, tz = null) {
   const f = new Date(r.from);
   const t = new Date(r.to);
   if (isNaN(f) || isNaN(t)) return "";
+  if (serverTimeZone()) {
+    if (f.getUTCMilliseconds() !== 0 || t.getUTCMilliseconds() !== 0) return "";
+    const fp = zonedParts(f);
+    if (!fp || fp.H !== 0 || fp.M !== 0 || fp.S !== 0) return "";
+    const next = zonedDate(fp.y, fp.mo, fp.d + 1, 0, 0, 0);
+    if (t.getTime() !== next.getTime()) return "";
+    return `${fp.y}-${two(fp.mo + 1)}-${two(fp.d)}`;
+  }
   if (useServerOffset(tz)) {
     const offMS = tz.offsetMin * 60e3;
     const fs = new Date(f.getTime() + offMS);
@@ -273,6 +296,12 @@ export class Heatmap {
 
   ensureScrolled() {
     requestAnimationFrame(() => this.scrollRecent(false));
+  }
+
+  refreshTZ() {
+    this.tz = parseServerTZ(this.data?.now);
+    this.setSelectedDay(selectedDayFromRange(this.lastRange, this.tz));
+    if (this.data) this.paint();
   }
 
   setSelectedDay(dayStr) {

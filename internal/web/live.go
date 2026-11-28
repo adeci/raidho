@@ -13,6 +13,8 @@ import (
 // The first event of /api/live; "start", "output", "end" and "totals" follow.
 type LiveSnapshot struct {
 	Now       time.Time      `json:"now"`
+	TZ        string         `json:"tz,omitempty"`
+	TZAbbr    string         `json:"tz_abbr,omitempty"`
 	InFlight  []live.Entry   `json:"in_flight"`
 	Recent    []live.Entry   `json:"recent"`
 	Today     *ledger.Totals `json:"today,omitempty"`
@@ -22,13 +24,17 @@ type LiveSnapshot struct {
 
 type LiveTotals struct {
 	Now       time.Time     `json:"now"`
+	TZ        string        `json:"tz,omitempty"`
+	TZAbbr    string        `json:"tz_abbr,omitempty"`
 	Today     ledger.Totals `json:"today"`
 	Month     ledger.Totals `json:"month"`
 	TotalsSeq int64         `json:"totals_seq"`
 }
 
 type LivePing struct {
-	Now time.Time `json:"now"`
+	Now    time.Time `json:"now"`
+	TZ     string    `json:"tz,omitempty"`
+	TZAbbr string    `json:"tz_abbr,omitempty"`
 }
 
 const (
@@ -54,7 +60,9 @@ func (s *Server) liveEvents(w http.ResponseWriter, r *http.Request) {
 	rc := http.NewResponseController(w)
 
 	active, recent := s.Live.Snapshot()
-	snap := LiveSnapshot{Now: s.Now(), InFlight: active, Recent: recent}
+	now := s.Now()
+	tz, tzAbbr := s.tzFields(now)
+	snap := LiveSnapshot{Now: now, TZ: tz, TZAbbr: tzAbbr, InFlight: active, Recent: recent}
 	var lastTotalsSeq int64
 	if s.Ledger != nil {
 		if hl, err := s.Ledger.Headline(r.Context()); err == nil {
@@ -93,8 +101,11 @@ func (s *Server) liveEvents(w http.ResponseWriter, r *http.Request) {
 			return true
 		}
 		lastTotalsSeq = hl.Seq
+		tz, tzAbbr := s.tzFields(hl.Now)
 		return send(w, rc, "totals", LiveTotals{
 			Now:       hl.Now,
+			TZ:        tz,
+			TZAbbr:    tzAbbr,
 			Today:     hl.Today,
 			Month:     hl.Month,
 			TotalsSeq: hl.Seq,
@@ -121,7 +132,9 @@ func (s *Server) liveEvents(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 		case <-tick.C:
-			if !send(w, rc, "ping", LivePing{Now: s.Now()}) {
+			now := s.Now()
+			tz, tzAbbr := s.tzFields(now)
+			if !send(w, rc, "ping", LivePing{Now: now, TZ: tz, TZAbbr: tzAbbr}) {
 				return
 			}
 		}

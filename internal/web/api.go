@@ -23,6 +23,8 @@ import (
 
 type OverviewResponse struct {
 	Now          time.Time `json:"now"`
+	TZ           string    `json:"tz,omitempty"`
+	TZAbbr       string    `json:"tz_abbr,omitempty"`
 	Hostname     string    `json:"hostname"`
 	InFlight     int       `json:"in_flight"`
 	PeakInFlight int       `json:"peak_in_flight"` // today
@@ -67,8 +69,10 @@ func (s *Server) overview(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	peak, peakAt := s.Live.Peak()
+	now := s.Now()
+	tz, tzAbbr := s.tzFields(now)
 	writeJSON(w, http.StatusOK, OverviewResponse{
-		Now: s.Now(), Hostname: s.Hostname, InFlight: s.Live.InFlight(), PeakInFlight: peak, PeakAt: peakAt,
+		Now: now, TZ: tz, TZAbbr: tzAbbr, Hostname: s.Hostname, InFlight: s.Live.InFlight(), PeakInFlight: peak, PeakAt: peakAt,
 		Overview: o, Accounts: counts, Prices: s.Prices.Status(), Catalog: s.Catalog.Status(),
 	})
 }
@@ -82,6 +86,8 @@ type Account struct {
 
 type AccountsResponse struct {
 	Now      time.Time `json:"now"`
+	TZ       string    `json:"tz,omitempty"`
+	TZAbbr   string    `json:"tz_abbr,omitempty"`
 	Accounts []Account `json:"accounts"`
 	Admin    bool      `json:"admin,omitempty"`
 }
@@ -92,8 +98,12 @@ func (s *Server) accounts(w http.ResponseWriter, r *http.Request) {
 		s.writeFailure(w, r, err)
 		return
 	}
+	now := s.Now()
+	tz, tzAbbr := s.tzFields(now)
 	writeJSON(w, http.StatusOK, AccountsResponse{
-		Now:      s.Now(),
+		Now:      now,
+		TZ:       tz,
+		TZAbbr:   tzAbbr,
 		Accounts: list,
 		Admin:    s.adminVia(r) != "",
 	})
@@ -129,6 +139,8 @@ type Model struct {
 
 type ModelsResponse struct {
 	Now       time.Time        `json:"now"`
+	TZ        string           `json:"tz,omitempty"`
+	TZAbbr    string           `json:"tz_abbr,omitempty"`
 	Models    []Model          `json:"models"`
 	Upstreams []catalog.Status `json:"upstreams"`
 }
@@ -150,7 +162,8 @@ func (s *Server) models(w http.ResponseWriter, r *http.Request) {
 	for _, e := range s.Catalog.Entries() {
 		out = append(out, Model{Entry: e, Upstream: e.Upstream, Kind: e.Kind, Today: today[prices.Normalize(e.ID)]})
 	}
-	writeJSON(w, http.StatusOK, ModelsResponse{Now: now, Models: out, Upstreams: s.Catalog.Status()})
+	tz, tzAbbr := s.tzFields(now)
+	writeJSON(w, http.StatusOK, ModelsResponse{Now: now, TZ: tz, TZAbbr: tzAbbr, Models: out, Upstreams: s.Catalog.Status()})
 }
 
 func addTotals(t *ledger.Totals, o ledger.Totals) {
@@ -171,6 +184,8 @@ func addTotals(t *ledger.Totals, o ledger.Totals) {
 
 type UsageResponse struct {
 	Now    time.Time      `json:"now"`
+	TZ     string         `json:"tz,omitempty"`
+	TZAbbr string         `json:"tz_abbr,omitempty"`
 	Since  time.Time      `json:"since"`
 	Until  time.Time      `json:"until"`
 	By     string         `json:"by"`
@@ -200,7 +215,9 @@ func (s *Server) usage(w http.ResponseWriter, r *http.Request) {
 	if groups == nil {
 		groups = []ledger.Group{}
 	}
-	writeJSON(w, http.StatusOK, UsageResponse{Now: s.Now(), Since: f.Since, Until: f.Until, By: by, Groups: groups, Total: total})
+	now := s.Now()
+	tz, tzAbbr := s.tzFields(now)
+	writeJSON(w, http.StatusOK, UsageResponse{Now: now, TZ: tz, TZAbbr: tzAbbr, Since: f.Since, Until: f.Until, By: by, Groups: groups, Total: total})
 }
 
 func (s *Server) usageSeries(w http.ResponseWriter, r *http.Request) {
@@ -220,7 +237,9 @@ func (s *Server) usageSeries(w http.ResponseWriter, r *http.Request) {
 		s.writeFailure(w, r, err)
 		return
 	}
-	res.Now = s.Now()
+	now := s.Now()
+	res.Now = now
+	res.TZ, res.TZAbbr = s.tzFields(now)
 	writeJSON(w, http.StatusOK, res)
 }
 
@@ -241,12 +260,16 @@ func (s *Server) usageHeatmap(w http.ResponseWriter, r *http.Request) {
 		s.writeFailure(w, r, err)
 		return
 	}
-	res.Now = s.Now()
+	now := s.Now()
+	res.Now = now
+	res.TZ, res.TZAbbr = s.tzFields(now)
 	writeJSON(w, http.StatusOK, res)
 }
 
 type RequestsResponse struct {
 	Now      time.Time        `json:"now"`
+	TZ       string           `json:"tz,omitempty"`
+	TZAbbr   string           `json:"tz_abbr,omitempty"`
 	Attempts []ledger.Attempt `json:"attempts"`
 	// NextBefore continues the list as ?before=; 0 at the end.
 	NextBefore int64 `json:"next_before"`
@@ -284,7 +307,9 @@ func (s *Server) requests(w http.ResponseWriter, r *http.Request) {
 		s.writeFailure(w, r, err)
 		return
 	}
-	resp := RequestsResponse{Now: s.Now()}
+	now := s.Now()
+	tz, tzAbbr := s.tzFields(now)
+	resp := RequestsResponse{Now: now, TZ: tz, TZAbbr: tzAbbr}
 	if len(list) > limit {
 		list = list[:limit]
 		resp.NextBefore = list[len(list)-1].ID
@@ -355,8 +380,10 @@ type KeyInfo struct {
 }
 
 type KeysResponse struct {
-	Now  time.Time `json:"now"`
-	Keys []KeyInfo `json:"keys"`
+	Now    time.Time `json:"now"`
+	TZ     string    `json:"tz,omitempty"`
+	TZAbbr string    `json:"tz_abbr,omitempty"`
+	Keys   []KeyInfo `json:"keys"`
 }
 
 func (s *Server) keyList(w http.ResponseWriter, r *http.Request) {
@@ -366,7 +393,8 @@ func (s *Server) keyList(w http.ResponseWriter, r *http.Request) {
 		s.writeFailure(w, r, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, KeysResponse{Now: now, Keys: out})
+	tz, tzAbbr := s.tzFields(now)
+	writeJSON(w, http.StatusOK, KeysResponse{Now: now, TZ: tz, TZAbbr: tzAbbr, Keys: out})
 }
 
 func (s *Server) keysInfo(ctx context.Context, now time.Time) ([]KeyInfo, error) {
@@ -426,10 +454,14 @@ func upstreamInfo(c static.Config) Upstream {
 
 type PricesResponse struct {
 	Now    time.Time               `json:"now,omitzero"`
+	TZ     string                  `json:"tz,omitempty"`
+	TZAbbr string                  `json:"tz_abbr,omitempty"`
 	Status prices.Status           `json:"status"`
 	Prices map[string]prices.Price `json:"prices"`
 }
 
 func (s *Server) priceTable(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, PricesResponse{Now: s.Now(), Status: s.Prices.Status(), Prices: s.Prices.Table()})
+	now := s.Now()
+	tz, tzAbbr := s.tzFields(now)
+	writeJSON(w, http.StatusOK, PricesResponse{Now: now, TZ: tz, TZAbbr: tzAbbr, Status: s.Prices.Status(), Prices: s.Prices.Table()})
 }

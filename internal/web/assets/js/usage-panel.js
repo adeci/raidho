@@ -1496,6 +1496,10 @@ export class UsagePanel {
 
   patchTableRow(rec, it, maxVal, color, by, span, metric, plan) {
     rec.item = it;
+    const nameTitle = it.revoked_at
+      ? `${it.key} · revoked ${stamp(it.revoked_at)}`
+      : it.upstream ? `${it.key} (${it.upstream})` : it.key;
+    if (rec.nameCell && rec.nameCell.title !== nameTitle) rec.nameCell.title = nameTitle;
     const focused = this.isItemFocused(it, plan);
     const dimmed = !!this.focus && !focused;
     rec.tr.classList.toggle("is-focus", focused);
@@ -1606,7 +1610,7 @@ export class UsagePanel {
         const cacheTd = h("td.n.dim.u-col-cache");
         const costTd = h("td.n.u-col-cost.u-bar-cell");
 
-        const rec = { tr: null, item: it, swatch, color, drillA, drillHref, reqTd, tokTd, cacheTd, costTd };
+        const rec = { tr: null, item: it, nameCell, swatch, color, drillA, drillHref, reqTd, tokTd, cacheTd, costTd };
         const tr = h("tr", {
           class: it.revoked_at ? "click gone" : "click",
           role: "button",

@@ -1,7 +1,7 @@
-import { $, h, fill, tick, showView, element } from "./dom.js";
+import { $, h, fill, tick, showView, element, initClockToggle, syncClockToggle } from "./dom.js";
 import { get, post, query, conn, onConn } from "./api.js";
-import { setServerNow, ago, span } from "./fmt.js";
-import { activitySpan, initActivitySpan, initActivityMetric, initUsagePanel, usageSeriesParams, renderOverview, renderUsageSeries, renderSide, setInFlight, setFeedLive, setLiveTotals } from "./overview.js";
+import { setServerTime, onTimeFormatChange, ago, span } from "./fmt.js";
+import { activitySpan, initActivitySpan, initActivityMetric, initUsagePanel, usageSeriesParams, renderOverview, redrawOverviewTimes, renderUsageSeries, renderSide, setInFlight, setFeedLive, setLiveTotals } from "./overview.js";
 import { accountsTable, modelsTable, keysTable, keyLabels, learn, elOf, formatQuotaRefresh } from "./tables.js";
 import { Feed } from "./feed.js";
 import { UsageView, RequestsView } from "./usage.js";
@@ -72,7 +72,7 @@ async function refreshQuotas() {
 async function fetchList(name, maxAge, signal) {
   if (Date.now() - (data.at[name] || 0) < maxAge) return data[name];
   const res = await get("/api/" + name, { signal });
-  setServerNow(res.now);
+  setServerTime(res);
   data[name] = res[name];
   data.at[name] = Date.now();
   if (name === "accounts") {
@@ -141,7 +141,7 @@ const LOAD = {
       }),
     ]);
     if (signal?.aborted) return;
-    setServerNow(o.now);
+    setServerTime(o);
     renderOverview(o, accounts);
     feed?.reconcile(o);
     if (series) renderUsageSeries(series);
@@ -234,6 +234,29 @@ function connState() {
 }
 
 onConn(connState);
+initClockToggle();
+onTimeFormatChange(() => {
+  syncClockToggle();
+  redrawOverviewTimes();
+  feed?.redraw();
+  const name = view();
+  if (name === "accounts" && data.at.accounts) {
+    fill($("#a-table"), accountsTable(data.accounts));
+    searches.accounts?.apply();
+  } else if (name === "keys" && data.at.keys) {
+    fill($("#k-table"), keysTable(data.keys, {
+      revokedOpen: keysRevokedOpen,
+      onToggleRevoked: open => {
+        if (!searches.keys.input.value.trim()) keysRevokedOpen = open;
+      },
+    }));
+    searches.keys?.apply();
+  } else if (name === "usage") {
+    usage.redrawTimes();
+  } else if (name === "requests") {
+    requests.redrawTimes();
+  }
+});
 initActivityMetric();
 initActivitySpan(() => refresh());
 initUsagePanel(async () => {

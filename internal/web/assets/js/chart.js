@@ -1,5 +1,5 @@
 import { h, fill } from "./dom.js";
-import { int, tok, usd, hm, ms, day, shortDate } from "./fmt.js";
+import { int, tok, usd, hm, ms, day, shortDate, timeFormatSig } from "./fmt.js";
 import { renderSplineChart } from "./spline.js";
 
 // Colors are CSS variables, so a theme switch restyles without a redraw.
@@ -161,7 +161,7 @@ export function drawActivity(svg, strip, axisEl, activity, colors, metric = "req
       title: `${bucketLabel(tsOf(m), bucketMS)} · ${desc.length ? desc.join(" · ") : "no events"}`,
     };
   });
-  const stripSig = `${buckets.length}|${stripSpecs.map(it => `${it.lead}:${it.title}`).join("\0")}`;
+  const stripSig = `${timeFormatSig()}|${buckets.length}|${stripSpecs.map(it => `${it.lead}:${it.title}`).join("\0")}`;
   let st = strip ? stripState.get(strip) : null;
   if (strip && (!st || st.sig !== stripSig || (buckets.length > 0 && !st.nodes[0]?.isConnected))) {
     const spanChanged = !!(st && (st.count !== buckets.length || (st.span && st.span !== span)));

@@ -53,6 +53,13 @@ class Pager {
     this.hash = "";
     this.ctrl = null;
     this.gen = 0;
+    this.lastAttempts = null;
+  }
+
+  redrawTimes() {
+    if (!this.lastAttempts) return;
+    fill(this.target, requestsTable(this.lastAttempts));
+    this.search.apply();
   }
 
   async page(nextBefore, nextStack) {
@@ -97,6 +104,7 @@ class Pager {
     this.before = before;
     this.stack = stack;
     this.pending = null;
+    this.lastAttempts = res.attempts;
     fill(this.target, requestsTable(res.attempts));
     this.search.apply();
     const older = res.next_before;
@@ -116,11 +124,21 @@ class Filtered {
     this.controls = $(`[data-view="${view}"] .controls`);
     this.pager = new Pager($(`#${id}-pager`), $(`#${id}-rows`), view, search);
     this.reload = h("button.btn.icon", { type: "button", title: "Refresh", "aria-label": "Refresh", onclick: () => refresh() }, reloadIcon());
+    this.lastLists = null;
+    this.lastGroup = null;
+    this.rangeEl = null;
+  }
+
+  redrawTimes() {
+    this.rangeEl?.refreshTimes?.();
+    this.pager.redrawTimes();
   }
 
   // Redraws only when the hash or the lists change, and never under an open
   // popover. Focus stays on the same control.
   filters(lists, group) {
+    this.lastLists = lists;
+    this.lastGroup = group;
     const sig = location.hash + JSON.stringify(lists);
     if (this.sig === sig || this.controls.querySelector(".pop:not([hidden])")) return;
     this.sig = sig;
@@ -128,8 +146,9 @@ class Filtered {
     const buttons = () => [...this.controls.querySelectorAll("button")];
     const focused = buttons().indexOf(document.activeElement);
     const hasFilter = !!(p.get("key") || p.get("model") || p.get("account") || (view === "requests" && p.get("scrubbed") === "1"));
+    this.rangeEl = rangePicker(range(view), r => setParams(view, { since: r.since, from: r.from, to: r.to }));
     fill(this.controls,
-      h("div.f.f-time", "time", h("span.when", rangePicker(range(view), r => setParams(view, { since: r.since, from: r.from, to: r.to })), this.reload)),
+      h("div.f.f-time", "time", h("span.when", this.rangeEl, this.reload)),
       group ? h("div.f.f-group", "group by", seg("group by", GROUPS.map(g => [g, g]), group, g => setParams(view, { by: g }))) : null,
       ["key", "model", "account"].map(k => h("div.f.f-pick", k, new Combo(k, lists[k], p.get(k) || "", v => setParams(view, { [k]: v })).el)),
       hasFilter ? h("button.btn.clear-btn", {
@@ -192,7 +211,17 @@ export class UsageView extends Filtered {
     super("usage", "u", search, refresh);
     this.prevRange = null;
     this.groupsCache = null;
+    this.lastUsage = null;
     this.heatmap = new Heatmap(dayStr => this.pickDay(dayStr));
+  }
+
+  redrawTimes() {
+    super.redrawTimes();
+    if (this.lastUsage) {
+      const { u, by } = this.lastUsage;
+      fill($("#u-title"), `Usage by ${by}`, h("small", `${stamp(u.since)} to ${stamp(u.until)}`));
+    }
+    this.heatmap.refreshTZ();
   }
 
   onShow() {
@@ -261,6 +290,7 @@ export class UsageView extends Filtered {
     );
     const u = await get("/api/usage" + query({ ...filterQuery("usage"), by }), { signal });
     if (signal?.aborted) return;
+    this.lastUsage = { u, by };
     fill($("#u-title"), `Usage by ${by}`, h("small", `${stamp(u.since)} to ${stamp(u.until)}`));
     this.renderGroups(u.groups, u.total, by, by === "day" ? null : g => {
       const np = params();

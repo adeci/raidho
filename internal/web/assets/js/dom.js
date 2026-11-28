@@ -1,4 +1,4 @@
-import { until, span, now, ms } from "./fmt.js";
+import { until, span, now, ms, clockFormat, toggleClockFormat, serverTimeZone, tzAbbr } from "./fmt.js";
 
 const SVG = "http://www.w3.org/2000/svg";
 
@@ -124,6 +124,35 @@ export async function copy(text, button) {
     button.textContent = "copy failed";
   }
   setTimeout(() => { button.textContent = label; }, 2000);
+}
+
+export function syncClockToggle(root = document) {
+  const fmt = clockFormat();
+  const nextLabel = fmt === "12h" ? "24-hour" : "12-hour";
+  const tz = serverTimeZone();
+  const ab = tzAbbr();
+  const tzPart = tz && ab && tz !== ab ? `${tz} (${ab})` : tz || ab;
+  const title = tzPart
+    ? `Times in ${tzPart} — switch to ${nextLabel} clock`
+    : `Switch to ${nextLabel} clock`;
+  for (const btn of root.querySelectorAll("[data-clock-toggle]")) {
+    const fmtEl = btn.querySelector(".clk-fmt");
+    const tzEl = btn.querySelector(".clk-tz");
+    if (fmtEl && fmtEl.textContent !== fmt) fmtEl.textContent = fmt;
+    if (tzEl) {
+      if (tzEl.textContent !== ab) tzEl.textContent = ab;
+      tzEl.hidden = !ab;
+    }
+    if (btn.title !== title) btn.title = title;
+    if (btn.getAttribute("aria-label") !== title) btn.setAttribute("aria-label", title);
+  }
+}
+
+export function initClockToggle() {
+  for (const btn of document.querySelectorAll("[data-clock-toggle]")) {
+    btn.addEventListener("click", () => toggleClockFormat());
+  }
+  syncClockToggle();
 }
 
 let lastActiveTab = null;

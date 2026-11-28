@@ -1,6 +1,6 @@
-import { $, fill, tick, showView } from "./dom.js";
+import { $, fill, tick, showView, initClockToggle, syncClockToggle } from "./dom.js";
 import { get, post, onConn, conn } from "./api.js";
-import { setServerNow } from "./fmt.js";
+import { setServerTime, onTimeFormatChange } from "./fmt.js";
 import { keysView } from "./admin-keys.js";
 import { accountsView } from "./admin-accounts.js";
 import { upstreamsView, catalogView } from "./admin-upstreams.js";
@@ -48,7 +48,7 @@ async function refresh() {
   try {
     const res = await VIEWS[name].load(ctx, ac.signal);
     if (id !== gen) return;
-    if (res?.now) setServerNow(res.now);
+    if (res) setServerTime(res);
   } catch (e) {
     if (id !== gen || e?.name === "AbortError") return;
     if (e.status === 401) return showLogin("Session expired.");
@@ -105,6 +105,12 @@ onConn(() => {
   el.className = "conn " + (conn.error ? "down" : "ok");
   el.textContent = conn.error ? "disconnected" : "connected";
   el.title = conn.error || "";
+});
+initClockToggle();
+onTimeFormatChange(() => {
+  syncClockToggle();
+  if ($("#admin").hidden) return;
+  VIEWS[view()]?.redrawTimes?.(ctx);
 });
 window.addEventListener("hashchange", () => { showView(view()); if (!$("#admin").hidden) refresh(); });
 document.addEventListener("visibilitychange", () => {

@@ -16,6 +16,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	_ "time/tzdata"
 
 	"github.com/adeci/raidho/internal/capture"
 	"github.com/adeci/raidho/internal/catalog"
@@ -46,6 +47,8 @@ type config struct {
 	captureRetentionDays int
 	captureMaxGB         float64
 	scrubConfig          string
+	tz                   string
+	tzLoc                *time.Location
 
 	adminPasswordHash string
 	adminTokenHash    string
@@ -110,6 +113,9 @@ func parseConfigEnv(args []string, getenv func(string) string) (config, error) {
 		"maximum live size of captures.db in GiB; 0 is unlimited (env RAIDHO_CAPTURE_MAX_GB)")
 	fs.StringVar(&c.scrubConfig, "scrub-config", getenv("RAIDHO_SCRUB_CONFIG"),
 		"optional JSON config file for outbound secret scrubbing (env RAIDHO_SCRUB_CONFIG)")
+	var rawTZ string
+	fs.StringVar(&rawTZ, "tz", getenv("RAIDHO_TZ"),
+		"IANA timezone for daily/monthly boundaries and dashboard timestamps (env RAIDHO_TZ)")
 	fs.Usage = func() {
 		fmt.Fprintln(fs.Output(), "usage: raidho serve [flags]\n\nRuns the router. Flags:")
 		fs.PrintDefaults()
@@ -142,6 +148,9 @@ Environment only:
 		return config{}, errors.New("capture-max-gb must be non-negative")
 	}
 	var err error
+	if c.tz, c.tzLoc, err = resolveTimezone(rawTZ, getenv("TZ"), os.Readlink, os.ReadFile); err != nil {
+		return config{}, err
+	}
 	if c.adminPasswordHash, err = loadSecret(getenv, "RAIDHO_ADMIN_PASSWORD_HASH", "admin_password_hash"); err != nil {
 		return config{}, err
 	}
@@ -246,6 +255,73 @@ func defaultStateDir(getenv func(string) string) string {
 	return filepath.Join(home, ".local", "state", "raidho")
 }
 
+func canonicalTZ(loc *time.Location) string {
+	if loc == nil {
+		return ""
+	}
+	name := loc.String()
+	if name == "" || name == "Local" {
+		return ""
+	}
+	return name
+}
+
+func zoneFromPath(p string) string {
+	const marker = "zoneinfo/"
+	idx := strings.LastIndex(p, marker)
+	if idx < 0 {
+		return ""
+	}
+	z := p[idx+len(marker):]
+	z = strings.TrimPrefix(z, "posix/")
+	z = strings.TrimPrefix(z, "right/")
+	return strings.Trim(z, "/")
+}
+
+func resolveTimezone(
+	explicit, envTZ string,
+	readlink func(string) (string, error),
+	readFile func(string) ([]byte, error),
+) (string, *time.Location, error) {
+	if raw := strings.TrimSpace(explicit); raw != "" {
+		loc, err := time.LoadLocation(raw)
+		if err != nil {
+			return "", nil, fmt.Errorf("tz %q: %w", raw, err)
+		}
+		return canonicalTZ(loc), loc, nil
+	}
+	if raw := strings.TrimSpace(envTZ); raw != "" {
+		cand := strings.TrimPrefix(raw, ":")
+		if z := zoneFromPath(cand); z != "" {
+			cand = z
+		}
+		if cand != "" && cand != "Local" {
+			if loc, err := time.LoadLocation(cand); err == nil {
+				return canonicalTZ(loc), loc, nil
+			}
+		}
+	}
+	if readlink != nil {
+		if link, err := readlink("/etc/localtime"); err == nil {
+			if z := zoneFromPath(link); z != "" && z != "Local" {
+				if loc, err := time.LoadLocation(z); err == nil {
+					return canonicalTZ(loc), loc, nil
+				}
+			}
+		}
+	}
+	if readFile != nil {
+		if b, err := readFile("/etc/timezone"); err == nil {
+			if z := strings.TrimSpace(string(b)); z != "" && z != "Local" {
+				if loc, err := time.LoadLocation(z); err == nil {
+					return canonicalTZ(loc), loc, nil
+				}
+			}
+		}
+	}
+	return canonicalTZ(time.Local), time.Local, nil
+}
+
 func serve(ctx context.Context, args []string) error {
 	cfg, err := parseConfig(args)
 	if err != nil {
@@ -264,7 +340,12 @@ func serve(ctx context.Context, args []string) error {
 	}
 	defer st.Close()
 
-	now := time.Now
+	loc := cfg.tzLoc
+	if loc == nil {
+		loc = time.Local
+	}
+	time.Local = loc
+	now := func() time.Time { return time.Now().In(loc) }
 	reg := metrics.New()
 	capStore, err := capture.Open(ctx, filepath.Join(cfg.stateDir, "captures.db"), capture.Options{
 		Log:    log,
@@ -335,7 +416,7 @@ func serve(ctx context.Context, args []string) error {
 		Capture: capStore, Scrub: scrubber, Client: proxyClient, Log: log, Now: now,
 	})
 	site, err := web.New(web.Deps{
-		Hostname: cfg.hostname, AdminPasswordHash: cfg.adminPasswordHash, AdminTokenHash: cfg.adminTokenHash,
+		Hostname: cfg.hostname, TZ: cfg.tz, AdminPasswordHash: cfg.adminPasswordHash, AdminTokenHash: cfg.adminTokenHash,
 		Store: st, Capture: capStore, CaptureRetentionDays: cfg.captureRetentionDays, CaptureMaxGB: cfg.captureMaxGB,
 		Keys: ks, Pool: pl, Catalog: cat, Prices: pr, Ledger: led, Live: feed, Metrics: reg, Scrub: scrubber,
 		Proxy: px, Env: env, Log: log, Now: now,
@@ -370,7 +451,7 @@ func serve(ctx context.Context, args []string) error {
 		site.Close()
 		pl.Wait()
 	}()
-	log.Info("listening", "addr", ln.Addr().String(), "hostname", cfg.hostname, "state_dir", cfg.stateDir)
+	log.Info("listening", "addr", ln.Addr().String(), "hostname", cfg.hostname, "state_dir", cfg.stateDir, "tz", cfg.tz)
 
 	err = runServer(ctx, log, ln, site.Handler(), func() {
 		stopLoops()

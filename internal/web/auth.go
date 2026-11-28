@@ -86,8 +86,20 @@ func (s *Server) adminVia(r *http.Request) string {
 	return ""
 }
 
+type AdminSessionResponse struct {
+	Admin  bool      `json:"admin"`
+	Via    string    `json:"via"`
+	Now    time.Time `json:"now"`
+	TZ     string    `json:"tz,omitempty"`
+	TZAbbr string    `json:"tz_abbr,omitempty"`
+}
+
 func (s *Server) session(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, map[string]any{"admin": true, "via": s.adminVia(r)})
+	now := s.Now()
+	tz, tzAbbr := s.tzFields(now)
+	writeJSON(w, http.StatusOK, AdminSessionResponse{
+		Admin: true, Via: s.adminVia(r), Now: now, TZ: tz, TZAbbr: tzAbbr,
+	})
 }
 
 func (s *Server) login(w http.ResponseWriter, r *http.Request) {

@@ -2105,3 +2105,159 @@ func TestLiveTotalsBurstCoalescing(t *testing.T) {
 		}
 	})
 }
+
+func TestTimezoneResponses(t *testing.T) {
+	ny, err := time.LoadLocation("America/New_York")
+	if err != nil {
+		t.Fatal(err)
+	}
+	e := newEnv(t)
+	e.server.TZ = "America/New_York"
+
+	var mu sync.Mutex
+	curNow := time.Date(2026, 1, 15, 12, 0, 0, 0, ny)
+	getNow := func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		return curNow
+	}
+	setNow := func(ts time.Time) {
+		mu.Lock()
+		curNow = ts
+		mu.Unlock()
+	}
+	e.server.Now = getNow
+	e.server.Ledger = ledger.New(e.server.Store.DB(), getNow)
+	e.server.liveKeepalive = 15 * time.Millisecond
+
+	checkEndpoints := func(wantAbbr string) {
+		t.Helper()
+		for _, path := range []string{
+			"/api/overview",
+			"/api/accounts",
+			"/api/models",
+			"/api/keys",
+			"/api/usage",
+			"/api/usage/series",
+			"/api/usage/heatmap",
+			"/api/requests",
+			"/api/prices",
+		} {
+			w := e.do(call{method: "GET", path: path})
+			if w.Code != 200 {
+				t.Fatalf("%s: status %d: %s", path, w.Code, w.Body)
+			}
+			m := decode[map[string]any](t, w)
+			if m["tz"] != "America/New_York" || m["tz_abbr"] != wantAbbr {
+				t.Errorf("%s: got tz=%v tz_abbr=%v, want America/New_York / %s", path, m["tz"], m["tz_abbr"], wantAbbr)
+			}
+		}
+		for _, path := range []string{"/api/admin/session", "/api/admin/accounts", "/api/admin/keys"} {
+			w := e.admin("GET", path, "")
+			if w.Code != 200 {
+				t.Fatalf("%s: status %d: %s", path, w.Code, w.Body)
+			}
+			m := decode[map[string]any](t, w)
+			if m["tz"] != "America/New_York" || m["tz_abbr"] != wantAbbr {
+				t.Errorf("%s: got tz=%v tz_abbr=%v, want America/New_York / %s", path, m["tz"], m["tz_abbr"], wantAbbr)
+			}
+		}
+	}
+
+	// January -> EST; July -> EDT.
+	checkEndpoints("EST")
+	setNow(time.Date(2026, 7, 15, 12, 0, 0, 0, ny))
+	checkEndpoints("EDT")
+
+	// /api/live snapshot, ping, and totals carry tz and tz_abbr across DST.
+	setNow(time.Date(2026, 1, 15, 12, 0, 0, 0, ny))
+	srv := httptest.NewServer(e.site)
+	defer srv.Close()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	req, _ := http.NewRequestWithContext(ctx, "GET", srv.URL+"/api/live", nil)
+	req.Host = "localhost"
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+
+	lines := bufio.NewScanner(resp.Body)
+	next := func() (string, string) {
+		t.Helper()
+		var event, data string
+		for lines.Scan() {
+			line := lines.Text()
+			switch {
+			case strings.HasPrefix(line, "event: "):
+				event = strings.TrimPrefix(line, "event: ")
+			case strings.HasPrefix(line, "data: "):
+				data = strings.TrimPrefix(line, "data: ")
+			case line == "" && event != "":
+				return event, data
+			}
+		}
+		t.Fatalf("stream ended (err=%v)", lines.Err())
+		return "", ""
+	}
+
+	ev, data := next()
+	if ev != "snapshot" {
+		t.Fatalf("first event = %q, want snapshot", ev)
+	}
+	var snap LiveSnapshot
+	if err := json.Unmarshal([]byte(data), &snap); err != nil {
+		t.Fatal(err)
+	}
+	if snap.TZ != "America/New_York" || snap.TZAbbr != "EST" {
+		t.Fatalf("snapshot tz=%q abbr=%q, want America/New_York / EST", snap.TZ, snap.TZAbbr)
+	}
+
+	// Advance clock into July (EDT), verify ping and totals reflect EDT.
+	setNow(time.Date(2026, 7, 15, 12, 0, 0, 0, ny))
+	var gotPing, gotTotals bool
+	if err := e.server.Ledger.Insert(context.Background(), ledger.Row{
+		RequestID: "tz-live-1", TS: getNow(), Route: upstream.RouteChat,
+		Upstream: "local", Model: "local/qwen3", Status: 200, Outcome: usage.Completed,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	e.server.Live.End(live.Entry{RequestID: "tz-live-1", Model: "local/qwen3", Status: 200, Outcome: usage.Completed})
+	for !(gotPing && gotTotals) {
+		ev, data := next()
+		switch ev {
+		case "ping":
+			var p LivePing
+			if err := json.Unmarshal([]byte(data), &p); err != nil {
+				t.Fatal(err)
+			}
+			if p.TZ != "America/New_York" || p.TZAbbr != "EDT" {
+				t.Fatalf("ping tz=%q abbr=%q, want America/New_York / EDT", p.TZ, p.TZAbbr)
+			}
+			gotPing = true
+		case "totals":
+			var tot LiveTotals
+			if err := json.Unmarshal([]byte(data), &tot); err != nil {
+				t.Fatal(err)
+			}
+			if tot.TZ != "America/New_York" || tot.TZAbbr != "EDT" {
+				t.Fatalf("totals tz=%q abbr=%q, want America/New_York / EDT", tot.TZ, tot.TZAbbr)
+			}
+			gotTotals = true
+		}
+	}
+
+	// Literal "Local" is never emitted as tz.
+	e.server.TZ = "Local"
+	setNow(time.Date(2026, 1, 15, 12, 0, 0, 0, time.Local))
+	w := e.do(call{method: "GET", path: "/api/overview"})
+	if w.Code != 200 {
+		t.Fatalf("overview Local: %d", w.Code)
+	}
+	m := decode[map[string]any](t, w)
+	if m["tz"] == "Local" {
+		t.Fatalf("overview leaked literal Local tz: %v", m)
+	}
+}

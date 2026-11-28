@@ -858,3 +858,93 @@ func TestParseConfigScrubFlagsAndSecrets(t *testing.T) {
 		t.Error("expected error for invalid-hex RAIDHO_SCRUB_HMAC_KEY")
 	}
 }
+
+func TestParseConfigTimezone(t *testing.T) {
+	getenv := func(m map[string]string) func(string) string {
+		return func(k string) string { return m[k] }
+	}
+
+	t.Run("flag wins over RAIDHO_TZ and TZ", func(t *testing.T) {
+		cfg, err := parseConfigEnv([]string{"--tz", "America/Chicago"}, getenv(map[string]string{
+			"RAIDHO_TZ": "Europe/London",
+			"TZ":        ":America/New_York",
+		}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cfg.tz != "America/Chicago" || cfg.tzLoc == nil || cfg.tzLoc.String() != "America/Chicago" {
+			t.Fatalf("got tz=%q loc=%v", cfg.tz, cfg.tzLoc)
+		}
+	})
+
+	t.Run("RAIDHO_TZ wins over TZ", func(t *testing.T) {
+		cfg, err := parseConfigEnv(nil, getenv(map[string]string{
+			"RAIDHO_TZ": "Europe/London",
+			"TZ":        ":America/New_York",
+		}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cfg.tz != "Europe/London" || cfg.tzLoc == nil || cfg.tzLoc.String() != "Europe/London" {
+			t.Fatalf("got tz=%q loc=%v", cfg.tz, cfg.tzLoc)
+		}
+	})
+
+	t.Run("TZ POSIX leading colon fallback", func(t *testing.T) {
+		cfg, err := parseConfigEnv(nil, getenv(map[string]string{
+			"TZ": ":America/New_York",
+		}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cfg.tz != "America/New_York" || cfg.tzLoc == nil || cfg.tzLoc.String() != "America/New_York" {
+			t.Fatalf("got tz=%q loc=%v", cfg.tz, cfg.tzLoc)
+		}
+		jan := time.Date(2026, 1, 15, 17, 30, 0, 0, time.UTC).In(cfg.tzLoc)
+		if abbr, off := jan.Zone(); abbr != "EST" || off != -5*3600 || jan.Format("15:04 MST") != "12:30 EST" {
+			t.Fatalf("jan = %v (%s, %d)", jan, abbr, off)
+		}
+		jul := time.Date(2026, 7, 15, 17, 30, 0, 0, time.UTC).In(cfg.tzLoc)
+		if abbr, off := jul.Zone(); abbr != "EDT" || off != -4*3600 || jul.Format("15:04 MST") != "13:30 EDT" {
+			t.Fatalf("jul = %v (%s, %d)", jul, abbr, off)
+		}
+	})
+
+	t.Run("invalid explicit tz fails fast", func(t *testing.T) {
+		if _, err := parseConfigEnv([]string{"--tz", "Mars/Olympus"}, getenv(nil)); err == nil {
+			t.Error("expected error for invalid --tz")
+		}
+		if _, err := parseConfigEnv(nil, getenv(map[string]string{"RAIDHO_TZ": "Mars/Olympus"})); err == nil {
+			t.Error("expected error for invalid RAIDHO_TZ")
+		}
+	})
+
+	t.Run("system detection and Local fallback", func(t *testing.T) {
+		noLink := func(string) (string, error) { return "", os.ErrNotExist }
+		noFile := func(string) ([]byte, error) { return nil, os.ErrNotExist }
+
+		tz, loc, err := resolveTimezone("", "", func(string) (string, error) {
+			return "/nix/store/abc-tzdata/share/zoneinfo/America/New_York", nil
+		}, noFile)
+		if err != nil || tz != "America/New_York" || loc.String() != "America/New_York" {
+			t.Fatalf("localtime detect: tz=%q loc=%v err=%v", tz, loc, err)
+		}
+
+		tz, loc, err = resolveTimezone("", "", noLink, func(string) ([]byte, error) {
+			return []byte("Asia/Tokyo\n"), nil
+		})
+		if err != nil || tz != "Asia/Tokyo" || loc.String() != "Asia/Tokyo" {
+			t.Fatalf("/etc/timezone detect: tz=%q loc=%v err=%v", tz, loc, err)
+		}
+
+		tz, loc, err = resolveTimezone("Local", "", noLink, noFile)
+		if err != nil || tz == "Local" || loc != time.Local {
+			t.Fatalf("Local explicit: tz=%q loc=%v err=%v", tz, loc, err)
+		}
+
+		tz, loc, err = resolveTimezone("", "", noLink, noFile)
+		if err != nil || tz == "Local" || loc != time.Local {
+			t.Fatalf("fallback: tz=%q loc=%v err=%v", tz, loc, err)
+		}
+	})
+}

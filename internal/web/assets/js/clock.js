@@ -1,6 +1,6 @@
 import { s, h, fill, glyph, element } from "./dom.js";
 import { stateSpan, windowNow, windowLevel, windowHours, splitWindows, resetsIn, windowLabel, shortWinTag } from "./tables.js";
-import { now, ms, span, when, pct, int, plural, hm, until, ago } from "./fmt.js";
+import { now, ms, span, when, pct, int, plural, hm, until, ago, timeFormatSig } from "./fmt.js";
 import { showTooltip, hideTooltip } from "./spline.js";
 import { morphNumber } from "./morph.js";
 
@@ -78,7 +78,7 @@ function trafficSignature(quarters, colors) {
     const parts = Object.entries(q.attempts || {}).filter(([, n]) => n > 0).map(([k, n]) => `${k}=${n}`).join(",");
     return `${q.t}:${parts}`;
   }).join("|");
-  return `${cSig}#${qSig}`;
+  return `${timeFormatSig()}#${cSig}#${qSig}`;
 }
 
 function accountTooltip(item, liveRec, t0, touchHint = false) {
@@ -460,7 +460,7 @@ function rings(items, st) {
   return kids;
 }
 
-const resetKeyOf = w => (w.reset ? `reset:${w.resets_at || ""}` : `at:${w.resets_at || ""}`);
+const resetKeyOf = w => `${timeFormatSig()}|${w.reset ? `reset:${w.resets_at || ""}` : `at:${w.resets_at || ""}`}`;
 
 function patchWinLine(ref, w, t0) {
   const level = windowLevel(w);

@@ -36,6 +36,14 @@ in
       description = "If set, requests for any other host except localhost, 127.0.0.1 and ::1 get 421. Not needed behind a reverse proxy that routes by name.";
     };
 
+    timezone = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = config.time.timeZone;
+      defaultText = lib.literalExpression "config.time.timeZone";
+      example = "America/New_York";
+      description = "IANA timezone for raidho daily/monthly boundaries and dashboard timestamps.";
+    };
+
     retentionDays = lib.mkOption {
       type = lib.types.ints.positive;
       default = 730;
@@ -134,6 +142,9 @@ in
         RAIDHO_CAPTURE_RETENTION_DAYS = toString cfg.captureRetentionDays;
         RAIDHO_CAPTURE_MAX_GB = toString cfg.captureMaxGB;
         RAIDHO_SCRUB_CONFIG = lib.mkIf (cfg.scrubConfig != null) "${cfg.scrubConfig}";
+        ZONEINFO = "${pkgs.tzdata}/share/zoneinfo";
+        RAIDHO_TZ = lib.mkIf (cfg.timezone != null) cfg.timezone;
+        TZ = lib.mkIf (cfg.timezone != null) cfg.timezone;
       };
       serviceConfig = {
         ExecStart = "${lib.getExe cfg.package} serve";

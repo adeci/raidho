@@ -1,3 +1,5 @@
+import { setServerTime } from "./fmt.js";
+
 class APIError extends Error {
   constructor(status, message) {
     super(message);
@@ -35,6 +37,9 @@ async function call(method, path, body, opts) {
   if (!res.ok) {
     const msg = data?.error || `HTTP ${res.status}${res.statusText ? " " + res.statusText : ""}`;
     throw new APIError(res.status, msg);
+  }
+  if (data && typeof data === "object" && (data.now || data.tz || data.tz_abbr)) {
+    setServerTime(data);
   }
   mark("");
   return data;

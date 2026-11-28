@@ -310,9 +310,60 @@ function created(res) {
 let wired = false;
 let revokedOpen = false;
 let scrubRulesOpen = false;
+let lastKeys = null;
+let lastStats = null;
+let lastAct = null;
+
+function renderKeysTable(res, act) {
+  if (!res || $("#key-table form")) return;
+  const el = $("#key-status");
+  const list = Array.isArray(res?.keys) ? res.keys : [];
+  const active = list.filter(k => !k.revoked_at);
+  const revoked = list.filter(k => k.revoked_at);
+  const main = h("table.admin-keys",
+    h("thead", h("tr", h("th", "key"), h("th", "models"), h("th", "in-flight cap"), h("th", "capture"), h("th", "scrub"), h("th.n", "live"), h("th", "created"),
+      h("th", "last used"), h("th.n", "req today"), h("th.n", "today"), h("th.n", "month"), h("th"))),
+    h("tbody", active.length ? active.map(k => {
+      const allow = allowText(k.allow);
+      const today = k.today || {};
+      const month = k.month || {};
+      return h("tr",
+        keyCell(k),
+        h("td.m.allow-edit.ak-models", editable(allow, { placeholder: "all", "aria-label": `models of ${k.name}` },
+          v => act(el, () => post(path(k.name) + "/allow", { allow: rules(v) }), `Models of ${k.name} set.`))),
+        h("td.m.ak-cap", editable(String(k.inflight_cap), { type: "number", min: 1, max: 1024, "aria-label": `in-flight cap of ${k.name}` },
+          v => act(el, () => post(path(k.name) + "/cap", { inflight_cap: Number(v) }), `Cap set to ${v}.`))),
+        h("td.ak-capture", captureToggle(k, el, act)),
+        h("td.ak-scrub", scrubSelect(k, el, act)),
+        h("td.n.ak-live", int(k.in_flight)), h("td.m.dim.ak-created", stamp(k.created_at)), h("td.m.dim.ak-used", ago(k.last_used_at)),
+        h("td.n.ak-treq", k.today ? int(today.requests) : "—"), costCell(today, "ak-tcost"), costCell(month, "ak-mcost"),
+        h("td.ak-act", h("div.actions", h("button.btn.small.danger", { type: "button", onclick: () => {
+          if (confirm(`Revoke ${k.name}?`)) act(el, () => post(path(k.name) + "/revoke"), `Revoked ${k.name}.`);
+        } }, "revoke"))));
+    }) : emptyRow(12, revoked.length ? "No active keys." : "No keys.")));
+  const drawer = revoked.length ? revokedDrawer(revoked.length, h("table.admin-keys.admin-keys-revoked",
+    h("thead", h("tr", h("th", "key"), h("th", "models"), h("th.n", "in-flight cap"), h("th", "capture"), h("th", "scrub"), h("th.n", "live"), h("th", "created"),
+      h("th", "last used"), h("th.n", "req today"), h("th.n", "today"), h("th.n", "month"))),
+    h("tbody", revoked.map(k => {
+      const allow = allowText(k.allow);
+      const today = k.today || {};
+      const month = k.month || {};
+      return h("tr.gone",
+        keyCell(k), h("td.m.dim.allow-col.ak-models", { title: allow }, allow),
+        h("td.n.ak-cap", int(k.inflight_cap)), h("td.dim.ak-capture", "—"), h("td.dim.ak-scrub", "—"), h("td.n.ak-live", int(k.in_flight)),
+        h("td.m.dim.ak-created", stamp(k.created_at)), h("td.m.dim.ak-used", ago(k.last_used_at)),
+        h("td.n.ak-treq", k.today ? int(today.requests) : "—"), costCell(today, "ak-tcost"), costCell(month, "ak-mcost"));
+    }))), { open: revokedOpen, onToggle: open => { revokedOpen = open; } }) : null;
+  fill($("#key-table"), main, drawer);
+}
 
 export const keysView = {
+  redrawTimes(ctx) {
+    if (lastStats) renderCaptureStats(lastStats);
+    renderKeysTable(lastKeys, ctx?.act || lastAct);
+  },
   async load({ act }, signal) {
+    lastAct = act;
     const el = $("#key-status");
     if (!wired) {
       wired = true;
@@ -343,46 +394,11 @@ export const keysView = {
       get("/api/admin/scrub/stats", { signal }).catch(() => null),
     ]);
     if (signal?.aborted) return null;
+    lastKeys = res;
+    lastStats = stats;
     renderCaptureStats(stats);
     renderScrubStats(scrubStats);
-    const list = Array.isArray(res?.keys) ? res.keys : [];
-    const active = list.filter(k => !k.revoked_at);
-    const revoked = list.filter(k => k.revoked_at);
-    const main = h("table.admin-keys",
-      h("thead", h("tr", h("th", "key"), h("th", "models"), h("th", "in-flight cap"), h("th", "capture"), h("th", "scrub"), h("th.n", "live"), h("th", "created"),
-        h("th", "last used"), h("th.n", "req today"), h("th.n", "today"), h("th.n", "month"), h("th"))),
-      h("tbody", active.length ? active.map(k => {
-        const allow = allowText(k.allow);
-        const today = k.today || {};
-        const month = k.month || {};
-        return h("tr",
-          keyCell(k),
-          h("td.m.allow-edit.ak-models", editable(allow, { placeholder: "all", "aria-label": `models of ${k.name}` },
-            v => act(el, () => post(path(k.name) + "/allow", { allow: rules(v) }), `Models of ${k.name} set.`))),
-          h("td.m.ak-cap", editable(String(k.inflight_cap), { type: "number", min: 1, max: 1024, "aria-label": `in-flight cap of ${k.name}` },
-            v => act(el, () => post(path(k.name) + "/cap", { inflight_cap: Number(v) }), `Cap set to ${v}.`))),
-          h("td.ak-capture", captureToggle(k, el, act)),
-          h("td.ak-scrub", scrubSelect(k, el, act)),
-          h("td.n.ak-live", int(k.in_flight)), h("td.m.dim.ak-created", stamp(k.created_at)), h("td.m.dim.ak-used", ago(k.last_used_at)),
-          h("td.n.ak-treq", k.today ? int(today.requests) : "—"), costCell(today, "ak-tcost"), costCell(month, "ak-mcost"),
-          h("td.ak-act", h("div.actions", h("button.btn.small.danger", { type: "button", onclick: () => {
-            if (confirm(`Revoke ${k.name}?`)) act(el, () => post(path(k.name) + "/revoke"), `Revoked ${k.name}.`);
-          } }, "revoke"))));
-      }) : emptyRow(12, revoked.length ? "No active keys." : "No keys.")));
-    const drawer = revoked.length ? revokedDrawer(revoked.length, h("table.admin-keys.admin-keys-revoked",
-      h("thead", h("tr", h("th", "key"), h("th", "models"), h("th.n", "in-flight cap"), h("th", "capture"), h("th", "scrub"), h("th.n", "live"), h("th", "created"),
-        h("th", "last used"), h("th.n", "req today"), h("th.n", "today"), h("th.n", "month"))),
-      h("tbody", revoked.map(k => {
-        const allow = allowText(k.allow);
-        const today = k.today || {};
-        const month = k.month || {};
-        return h("tr.gone",
-          keyCell(k), h("td.m.dim.allow-col.ak-models", { title: allow }, allow),
-          h("td.n.ak-cap", int(k.inflight_cap)), h("td.dim.ak-capture", "—"), h("td.dim.ak-scrub", "—"), h("td.n.ak-live", int(k.in_flight)),
-          h("td.m.dim.ak-created", stamp(k.created_at)), h("td.m.dim.ak-used", ago(k.last_used_at)),
-          h("td.n.ak-treq", k.today ? int(today.requests) : "—"), costCell(today, "ak-tcost"), costCell(month, "ak-mcost"));
-      }))), { open: revokedOpen, onToggle: open => { revokedOpen = open; } }) : null;
-    fill($("#key-table"), main, drawer);
+    renderKeysTable(res, act);
     return res;
   },
 };

@@ -38,6 +38,7 @@ var assets embed.FS
 type Deps struct {
 	// Optional; see hostCheck.
 	Hostname string
+	TZ       string
 	// An argon2id PHC string and the hex SHA-256 of the admin token; empty
 	// disables that way in.
 	AdminPasswordHash string
@@ -97,6 +98,22 @@ func New(d Deps) (*Server, error) {
 	s.logins.m = map[string]*pendingLogin{}
 	s.bgCtx, s.bgCancel = context.WithCancel(context.Background())
 	return s, nil
+}
+
+func (s *Server) tzFields(now time.Time) (tz, abbr string) {
+	tz = s.TZ
+	if tz == "" || tz == "Local" {
+		if loc := now.Location(); loc != nil {
+			if name := loc.String(); name != "" && name != "Local" {
+				tz = name
+			}
+		}
+	}
+	if tz == "Local" {
+		tz = ""
+	}
+	abbr, _ = now.Zone()
+	return tz, abbr
 }
 
 // Close cancels background refreshes started by admin handlers and waits for

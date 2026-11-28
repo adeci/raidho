@@ -1,6 +1,6 @@
 import { h } from "./dom.js";
 import { Popover, Listbox } from "./pop.js";
-import { now, stamp } from "./fmt.js";
+import { now, stamp, zonedParts, zonedDate, parseTimestamp, tzAbbr, clockFormat } from "./fmt.js";
 
 const QUICK = [
   ["15m", "Last 15 minutes"], ["1h", "Last 1 hour"], ["6h", "Last 6 hours"], ["24h", "Last 24 hours"],
@@ -13,18 +13,18 @@ const UNIT = { m: 60e3, h: 3600e3, d: 86400e3 };
 const label = r => (r.from ? `${stamp(r.from)} to ${r.to ? stamp(r.to) : "now"}` : QUICK.find(q => q[0] === r.since)?.[1] || `since ${r.since}`);
 
 function start(since) {
-  const d = new Date(now());
-  if (since === "today") return new Date(d.getFullYear(), d.getMonth(), d.getDate());
-  if (since === "month") return new Date(d.getFullYear(), d.getMonth(), 1);
+  const t = now();
+  if (since === "today") {
+    const p = zonedParts(t);
+    return zonedDate(p.y, p.mo, p.d);
+  }
+  if (since === "month") {
+    const p = zonedParts(t);
+    return zonedDate(p.y, p.mo, 1);
+  }
   const m = /^(\d+)([mhd])$/.exec(since);
-  const t = m ? new Date(d - m[1] * UNIT[m[2]]) : new Date(since);
-  return isNaN(t) ? d : t;
-}
-
-// parse reads "2026-11-23 14:05" as local time.
-function parse(v) {
-  const m = /^(\d{4})-(\d\d)-(\d\d)(?:[ T](\d\d):(\d\d)(?::(\d\d))?)?$/.exec(v.trim());
-  return m ? new Date(m[1], m[2] - 1, m[3], m[4] || 0, m[5] || 0, m[6] || 0) : null;
+  const d = m ? new Date(t - m[1] * UNIT[m[2]]) : new Date(since);
+  return isNaN(d) ? new Date(t) : d;
 }
 
 const rfc = d => d.toISOString().replace(/\.\d+Z$/, "Z");
@@ -39,22 +39,46 @@ export function rangePicker(range, onPick) {
   const from = h("input", { type: "text", autocomplete: "off", spellcheck: "false" });
   const to = h("input", { type: "text", autocomplete: "off", spellcheck: "false" });
   const msg = h("p.error", { role: "alert" });
-  const form = h("form", { oninput: () => { msg.textContent = ""; }, onsubmit: e => {
+  const tzNote = h("p.range-tz");
+  const btnLabel = h("span", label(range));
+  let dirty = false;
+
+  const syncTz = () => {
+    const ab = tzAbbr();
+    tzNote.textContent = ab ? `Times in ${ab}` : "";
+    tzNote.hidden = !ab;
+  };
+  syncTz();
+
+  const form = h("form", { oninput: () => { dirty = true; msg.textContent = ""; }, onsubmit: e => {
     e.preventDefault();
     const untilNow = /^(now)?$/i.test(to.value.trim());
-    const f = parse(from.value), t = untilNow ? null : parse(to.value);
-    msg.textContent = !f || (!untilNow && !t) ? "want YYYY-MM-DD HH:MM" : f >= (t || now()) ? "from must be before to" : "";
+    const f = parseTimestamp(from.value), t = untilNow ? null : parseTimestamp(to.value);
+    const hint = clockFormat() === "12h" ? "want YYYY-MM-DD h:MM AM/PM" : "want YYYY-MM-DD HH:MM";
+    msg.textContent = !f || (!untilNow && !t) ? hint : f >= (t || now()) ? "from must be before to" : "";
     if (msg.textContent) return;
     pop.close(true);
     onPick({ from: rfc(f), to: t ? rfc(t) : "" });
-  } }, h("label.f", "from", from), h("label.f", "to", to), h("button.btn.primary", { type: "submit" }, "Apply"), msg);
-  const pop = new Popover(h("button.btn", { type: "button", "aria-haspopup": "dialog" }, h("span", label(range))),
+  } }, h("label.f", "from", from), h("label.f", "to", to), tzNote, h("button.btn.primary", { type: "submit" }, "Apply"), msg);
+
+  const pop = new Popover(h("button.btn", { type: "button", "aria-haspopup": "dialog" }, btnLabel),
     h("div.range", { role: "dialog", "aria-label": "Time range" }, list.el, form), () => {
       list.show(QUICK.map(([value, text]) => ({ value, text })), range.since, QUICK.findIndex(q => q[0] === range.since));
       from.value = stamp(range.from || start(range.since));
       to.value = range.to ? stamp(range.to) : "now";
+      dirty = false;
       msg.textContent = "";
+      syncTz();
       if (!(typeof matchMedia === "function" && matchMedia("(pointer: coarse)").matches)) list.el.focus();
     });
+
+  pop.el.refreshTimes = () => {
+    btnLabel.textContent = label(range);
+    syncTz();
+    if (!pop.panel.hidden && !dirty) {
+      from.value = stamp(range.from || start(range.since));
+      to.value = range.to ? stamp(range.to) : "now";
+    }
+  };
   return pop.el;
 }

@@ -38,11 +38,15 @@ func (s *Server) adminAccounts(w http.ResponseWriter, r *http.Request) {
 	for _, a := range list {
 		out = append(out, AdminAccount{Account: a, Label: a.Label})
 	}
-	writeJSON(w, http.StatusOK, AdminAccountsResponse{Now: s.Now(), Accounts: out})
+	now := s.Now()
+	tz, tzAbbr := s.tzFields(now)
+	writeJSON(w, http.StatusOK, AdminAccountsResponse{Now: now, TZ: tz, TZAbbr: tzAbbr, Accounts: out})
 }
 
 type AdminAccountsResponse struct {
 	Now      time.Time      `json:"now"`
+	TZ       string         `json:"tz,omitempty"`
+	TZAbbr   string         `json:"tz_abbr,omitempty"`
 	Accounts []AdminAccount `json:"accounts"`
 }
 
@@ -61,8 +65,10 @@ func adminKey(k KeyInfo) AdminKey {
 }
 
 type AdminKeysResponse struct {
-	Now  time.Time  `json:"now"`
-	Keys []AdminKey `json:"keys"`
+	Now    time.Time  `json:"now"`
+	TZ     string     `json:"tz,omitempty"`
+	TZAbbr string     `json:"tz_abbr,omitempty"`
+	Keys   []AdminKey `json:"keys"`
 }
 
 func (s *Server) adminKeyList(w http.ResponseWriter, r *http.Request) {
@@ -76,7 +82,8 @@ func (s *Server) adminKeyList(w http.ResponseWriter, r *http.Request) {
 	for _, k := range list {
 		out = append(out, adminKey(k))
 	}
-	writeJSON(w, http.StatusOK, AdminKeysResponse{Now: now, Keys: out})
+	tz, tzAbbr := s.tzFields(now)
+	writeJSON(w, http.StatusOK, AdminKeysResponse{Now: now, TZ: tz, TZAbbr: tzAbbr, Keys: out})
 }
 
 type CreateKeyRequest struct {

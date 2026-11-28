@@ -31,6 +31,8 @@ function loadChoice(key, valid, fallback) {
 let curSpan = loadChoice(SPAN_KEY, SPANS, DEFAULT_SPAN);
 let curMetric = loadChoice(METRIC_KEY, METRICS, DEFAULT_METRIC);
 let lastActivity = null;
+let lastAccounts = null;
+let lastClock = null;
 let lastActivitySpan = null;
 let pendingSpanSwitch = false;
 let apmMaxRefs = null;
@@ -54,14 +56,14 @@ export function initActivitySpan(onPick) {
   }, v)));
 }
 
-function redrawActivity({ metricSwitch = false } = {}) {
+function redrawActivity({ metricSwitch = false, duration } = {}) {
   if (!lastActivity) return;
   const { activity, ups, colors } = lastActivity;
   const isSwitch = metricSwitch || pendingSpanSwitch || (lastActivitySpan != null && lastActivitySpan !== activity.span);
   if (!metricSwitch) pendingSpanSwitch = false;
   lastActivitySpan = activity.span;
-  const duration = isSwitch ? 360 : 280;
-  const { peak, formattedPeak, unit } = drawActivity($("#apm"), $("#strip"), $("#apm-axis"), activity, colors, curMetric, { duration });
+  const dur = duration !== undefined ? duration : (isSwitch ? 360 : 280);
+  const { peak, formattedPeak, unit } = drawActivity($("#apm"), $("#strip"), $("#apm-axis"), activity, colors, curMetric, { duration: dur });
   const maxEl = $("#apm-max");
   if (!apmMaxRefs || !apmMaxRefs.numEl.isConnected) {
     const numEl = h("b");
@@ -69,7 +71,7 @@ function redrawActivity({ metricSwitch = false } = {}) {
     fill(maxEl, "max ", numEl, unitNode);
     apmMaxRefs = { numEl, unitNode };
   }
-  morphNumber(apmMaxRefs.numEl, formattedPeak, peak, { duration: isSwitch ? 320 : 280, ...(metricSwitch ? { dir: 1 } : null) });
+  morphNumber(apmMaxRefs.numEl, formattedPeak, peak, { duration: dur === 0 ? 0 : (isSwitch ? 320 : 280), ...(metricSwitch ? { dir: 1 } : null) });
   const uTxt = ` / ${unit}`;
   if (apmMaxRefs.unitNode.nodeValue !== uTxt) apmMaxRefs.unitNode.nodeValue = uTxt;
   legend($("#apm-legend"), ups, activity.buckets, curMetric);
@@ -307,15 +309,24 @@ export function renderOverview(o, accounts) {
   const activity = o.activity || { span: curSpan, bucket_ms: 180e3, buckets: [] };
   const ups = upstreams(accounts, o, activity.buckets);
   const colors = palette(ups);
+  lastAccounts = accounts;
   lastActivity = { activity, ups, colors };
-  redrawActivity();
-  drawClock($("#clock"), {
+  lastClock = {
     quarters: o.quarters || [],
     colors,
     accounts: accounts.filter(a => a.kind !== "static"),
-    active: lastActive,
-  });
+  };
+  redrawActivity();
+  drawClock($("#clock"), { ...lastClock, active: lastActive });
   fill($("#o-accounts"), accountsTable(accounts));
+}
+
+export function redrawOverviewTimes() {
+  if (lastPeak) patchInFlightCaption(lastPeak);
+  if (lastActivity) redrawActivity({ duration: 0 });
+  if (lastClock) drawClock($("#clock"), { ...lastClock, active: lastActive });
+  if (lastAccounts) fill($("#o-accounts"), accountsTable(lastAccounts));
+  if (usagePanel?.data) usagePanel.redraw(0);
 }
 
 const providers = new Providers($("#o-models"), $("#o-models-filter"), $("#o-models-meta"));

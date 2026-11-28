@@ -593,6 +593,8 @@ func ValidUsageSeriesSpan(span string) bool {
 
 type UsageSeries struct {
 	Now      time.Time         `json:"now"`
+	TZ       string            `json:"tz,omitempty"`
+	TZAbbr   string            `json:"tz_abbr,omitempty"`
 	Span     string            `json:"span"`
 	By       string            `json:"by"`
 	BucketMS int64             `json:"bucket_ms"`
@@ -997,6 +999,8 @@ func sortUsageSeries(out *UsageSeries) {
 
 type Heatmap struct {
 	Now       time.Time    `json:"now"`
+	TZ        string       `json:"tz,omitempty"`
+	TZAbbr    string       `json:"tz_abbr,omitempty"`
 	Days      int          `json:"days"`
 	MaxCost   int64        `json:"max_cost"`
 	MaxTokens int64        `json:"max_tokens"`
@@ -1105,6 +1109,7 @@ func (l *Ledger) Attempts(ctx context.Context, f Filter, before int64, limit int
 		return nil, fmt.Errorf("list attempts: %w", err)
 	}
 	defer rows.Close()
+	loc := l.now().Location()
 	out := []Attempt{}
 	for rows.Next() {
 		var a Attempt
@@ -1116,7 +1121,7 @@ func (l *Ledger) Attempts(ctx context.Context, f Filter, before int64, limit int
 			&a.Reasoning, &a.CostMicros, &a.ScrubHits, &scrubRules); err != nil {
 			return nil, fmt.Errorf("list attempts: %w", err)
 		}
-		a.TS = time.UnixMilli(ts)
+		a.TS = time.UnixMilli(ts).In(loc)
 		if scrubRules.Valid && scrubRules.String != "" {
 			var m map[string]int
 			if err := json.Unmarshal([]byte(scrubRules.String), &m); err == nil && len(m) > 0 {
@@ -1184,6 +1189,7 @@ func (l *Ledger) KeysLastUsed(ctx context.Context) (map[int64]time.Time, error) 
 		return nil, fmt.Errorf("keys last used: %w", err)
 	}
 	defer rows.Close()
+	loc := l.now().Location()
 	out := map[int64]time.Time{}
 	for rows.Next() {
 		var id int64
@@ -1192,7 +1198,7 @@ func (l *Ledger) KeysLastUsed(ctx context.Context) (map[int64]time.Time, error) 
 			return nil, fmt.Errorf("keys last used: %w", err)
 		}
 		if ts.Valid {
-			out[id] = time.UnixMilli(ts.Int64)
+			out[id] = time.UnixMilli(ts.Int64).In(loc)
 		}
 	}
 	return out, rows.Err()

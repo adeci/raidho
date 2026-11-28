@@ -4,6 +4,142 @@ export const setServerNow = t => { if (t) skew = new Date(t).getTime() - Date.no
 export const now = () => Date.now() + skew;
 export const ms = t => (t ? new Date(t).getTime() : 0);
 
+const CLOCK_KEY = "raidho-clock";
+let serverTZ = "";
+let serverTZAbbr = "";
+let clockFmt = loadClockFmt();
+const tfListeners = new Set();
+
+function loadClockFmt() {
+  if (typeof document !== "undefined") {
+    const attr = document.documentElement?.dataset?.clock;
+    if (attr === "12h" || attr === "24h") return attr;
+  }
+  try {
+    const v = localStorage.getItem(CLOCK_KEY);
+    if (v === "12h" || v === "24h") return v;
+  } catch {}
+  return "24h";
+}
+
+function applyClockAttr() {
+  if (typeof document !== "undefined" && document.documentElement) {
+    document.documentElement.dataset.clock = clockFmt;
+  }
+}
+applyClockAttr();
+
+let cachedSig = "";
+let fmts = null;
+
+function resetFormatters() {
+  cachedSig = "";
+  fmts = null;
+}
+
+function notifyTimeFormat() {
+  for (const fn of tfListeners) fn();
+}
+
+function validTZ(tz) {
+  if (!tz || typeof tz !== "string" || tz === "Local") return "";
+  try {
+    new Intl.DateTimeFormat("en-US", { timeZone: tz });
+    return tz;
+  } catch {
+    return "";
+  }
+}
+
+export function setServerTime(res) {
+  if (!res || typeof res !== "object") return;
+  if (res.now) setServerNow(res.now);
+  let changed = false;
+  if (typeof res.tz === "string" && res.tz) {
+    const nextTZ = validTZ(res.tz);
+    if (nextTZ && nextTZ !== serverTZ) {
+      serverTZ = nextTZ;
+      changed = true;
+    }
+  }
+  if (typeof res.tz_abbr === "string" && res.tz_abbr && res.tz_abbr !== serverTZAbbr) {
+    serverTZAbbr = res.tz_abbr;
+    changed = true;
+  }
+  if (changed) {
+    resetFormatters();
+    notifyTimeFormat();
+  }
+}
+
+export const clockFormat = () => clockFmt;
+
+export function setClockFormat(fmt) {
+  const next = fmt === "12h" ? "12h" : "24h";
+  if (next === clockFmt) return;
+  clockFmt = next;
+  applyClockAttr();
+  try { localStorage.setItem(CLOCK_KEY, clockFmt); } catch {}
+  resetFormatters();
+  notifyTimeFormat();
+}
+
+export const toggleClockFormat = () => setClockFormat(clockFmt === "12h" ? "24h" : "12h");
+export const serverTimeZone = () => serverTZ;
+export const timeFormatSig = () => `${serverTZ}|${serverTZAbbr}|${clockFmt}`;
+
+export function onTimeFormatChange(fn) {
+  tfListeners.add(fn);
+  return () => tfListeners.delete(fn);
+}
+
+if (typeof window !== "undefined") {
+  window.addEventListener("storage", e => {
+    if (e.key !== CLOCK_KEY) return;
+    const next = e.newValue === "12h" ? "12h" : "24h";
+    if (next === clockFmt) return;
+    clockFmt = next;
+    applyClockAttr();
+    resetFormatters();
+    notifyTimeFormat();
+  });
+}
+
+function fmtCache() {
+  const sig = `${serverTZ}|${clockFmt}`;
+  if (fmts && cachedSig === sig) return fmts;
+  const tzOpt = serverTZ ? { timeZone: serverTZ } : {};
+  const is12 = clockFmt === "12h";
+  fmts = {
+    hm: new Intl.DateTimeFormat("en-US", is12
+      ? { ...tzOpt, hour: "numeric", minute: "2-digit", hour12: true }
+      : { ...tzOpt, hour: "2-digit", minute: "2-digit", hourCycle: "h23" }),
+    hms: new Intl.DateTimeFormat("en-US", is12
+      ? { ...tzOpt, hour: "numeric", minute: "2-digit", second: "2-digit", hour12: true }
+      : { ...tzOpt, hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23" }),
+    parts: new Intl.DateTimeFormat("en-US", {
+      ...tzOpt,
+      year: "numeric", month: "2-digit", day: "2-digit",
+      hour: "2-digit", minute: "2-digit", second: "2-digit",
+      hourCycle: "h23",
+    }),
+    shortDate: new Intl.DateTimeFormat("en-US", { ...tzOpt, month: "short", day: "numeric" }),
+    tzShort: new Intl.DateTimeFormat("en-US", { ...tzOpt, timeZoneName: "short" }),
+  };
+  cachedSig = sig;
+  return fmts;
+}
+
+export function tzAbbr() {
+  if (serverTZAbbr) return serverTZAbbr;
+  try {
+    const part = fmtCache().tzShort.formatToParts(new Date(now())).find(p => p.type === "timeZoneName");
+    return part?.value || "";
+  } catch {
+    return "";
+  }
+}
+
 export const int = n => (n === null || n === undefined ? "—" : Math.round(n).toLocaleString("en-US"));
 export const plural = (n, one, many = one + "s") => `${int(n)} ${n === 1 ? one : many}`;
 
@@ -75,15 +211,106 @@ export function dur(d) {
 }
 
 const two = n => String(n).padStart(2, "0");
-export const hm = t => { const d = new Date(ms(t)); return `${two(d.getHours())}:${two(d.getMinutes())}`; };
-export const hms = t => { const d = new Date(ms(t)); return `${hm(d)}:${two(d.getSeconds())}`; };
-export const day = t => { const d = new Date(ms(t)); return `${d.getFullYear()}-${two(d.getMonth() + 1)}-${two(d.getDate())}`; };
-export const shortDate = t => new Date(ms(t)).toLocaleDateString("en-US", { month: "short", day: "numeric" });
+const cleanSpaces = s => s.replace(/[\u00a0\u202f]/g, " ").replace(/^24:/, "00:");
+
+function toDate(t) {
+  const v = ms(t);
+  return Number.isFinite(v) ? new Date(v) : null;
+}
+
+// zonedParts extracts calendar/clock fields in serverTZ (0-indexed mo).
+export function zonedParts(t) {
+  const d = toDate(t);
+  if (!d) return null;
+  if (!serverTZ) {
+    return {
+      y: d.getFullYear(),
+      mo: d.getMonth(),
+      d: d.getDate(),
+      H: d.getHours(),
+      M: d.getMinutes(),
+      S: d.getSeconds(),
+    };
+  }
+  const out = {};
+  for (const p of fmtCache().parts.formatToParts(d)) {
+    if (p.type !== "literal") out[p.type] = Number(p.value);
+  }
+  return {
+    y: out.year,
+    mo: out.month - 1,
+    d: out.day,
+    H: out.hour === 24 ? 0 : out.hour,
+    M: out.minute,
+    S: out.second,
+  };
+}
+
+function tzOffsetMS(utcMS) {
+  const p = zonedParts(utcMS);
+  return Date.UTC(p.y, p.mo, p.d, p.H, p.M, p.S, 0) - utcMS;
+}
+
+// zonedDate constructs a Date for wall-clock fields in serverTZ (0-indexed mo).
+export function zonedDate(y, mo, d, H = 0, M = 0, S = 0) {
+  if (!serverTZ) return new Date(y, mo, d, H, M, S, 0);
+  const target = Date.UTC(y, mo, d, H, M, S, 0);
+  const o1 = tzOffsetMS(target);
+  const g1 = target - o1;
+  const o2 = tzOffsetMS(g1);
+  if (o2 === o1) return new Date(g1);
+  const g2 = target - o2;
+  return new Date(tzOffsetMS(g2) === o2 ? g2 : Math.max(g1, g2));
+}
+
+// parseTimestamp parses 24h ("YYYY-MM-DD HH:MM[:SS]") and 12h ("YYYY-MM-DD h:MM[:SS] AM/PM") in serverTZ.
+export function parseTimestamp(str) {
+  if (typeof str !== "string") return null;
+  const m = /^(\d{4})-(\d{2})-(\d{2})(?:[ T](\d{1,2}):(\d{2})(?::(\d{2}))?(?:\s*([AaPp][Mm]))?)?$/.exec(str.trim());
+  if (!m) return null;
+  const y = Number(m[1]), mo = Number(m[2]) - 1, d = Number(m[3]);
+  const check = new Date(Date.UTC(y, mo, d));
+  if (check.getUTCFullYear() !== y || check.getUTCMonth() !== mo || check.getUTCDate() !== d) return null;
+  let H = m[4] ? Number(m[4]) : 0;
+  const M = m[5] ? Number(m[5]) : 0;
+  const S = m[6] ? Number(m[6]) : 0;
+  const mer = m[7]?.toUpperCase() || "";
+  if (M > 59 || S > 59) return null;
+  if (mer) {
+    if (H < 1 || H > 12) return null;
+    if (mer === "AM") H = H === 12 ? 0 : H;
+    else H = H === 12 ? 12 : H + 12;
+  } else if (H > 23) {
+    return null;
+  }
+  const dt = zonedDate(y, mo, d, H, M, S);
+  return isNaN(dt) ? null : dt;
+}
+
+export function hm(t) {
+  const d = toDate(t);
+  return d ? cleanSpaces(fmtCache().hm.format(d)) : "—";
+}
+
+export function hms(t) {
+  const d = toDate(t);
+  return d ? cleanSpaces(fmtCache().hms.format(d)) : "—";
+}
+
+export function day(t) {
+  const p = zonedParts(t);
+  return p ? `${String(p.y).padStart(4, "0")}-${two(p.mo + 1)}-${two(p.d)}` : "—";
+}
+
+export function shortDate(t) {
+  const d = toDate(t);
+  return d ? fmtCache().shortDate.format(d) : "—";
+}
+
 export const stamp = t => (t ? `${day(t)} ${hm(t)}` : "—");
 export const stampSec = t => (t ? `${day(t)} ${hms(t)}` : "—");
 
 export function when(t) {
-  const d = new Date(ms(t));
-  if (d.toDateString() === new Date(now()).toDateString()) return hm(d);
-  return d.toLocaleDateString("en-GB", { weekday: "short" }) + " " + hm(d);
+  if (!t) return "—";
+  return day(t) === day(now()) ? hms(t) : stamp(t);
 }

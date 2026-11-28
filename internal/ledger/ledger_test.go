@@ -1650,3 +1650,46 @@ func TestHeadlineCacheAndInvalidation(t *testing.T) {
 		t.Fatalf("concurrent headline error: %v", err)
 	}
 }
+
+func TestAttemptsAndKeysLastUsedPreserveLocation(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, filepath.Join(t.TempDir(), "router.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	ny, err := time.LoadLocation("America/New_York")
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 1, 15, 12, 0, 0, 0, ny)
+	led := New(st.DB(), func() time.Time { return now })
+	keyID, err := st.InsertKey(ctx, store.Key{Name: "laptop", Hash: []byte("hash-tz"), CreatedAt: now, Cap: 16, Allow: []string{"*"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := led.Insert(ctx, Row{
+		RequestID: "tz-1", TS: now.Add(-5 * time.Minute), KeyID: keyID,
+		Route: upstream.RouteChat, Upstream: "claude", Model: "claude-x",
+		Status: 200, Outcome: usage.Completed,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	attempts, err := led.Attempts(ctx, Filter{Since: now.Add(-time.Hour)}, 0, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(attempts) != 1 {
+		t.Fatalf("attempts len = %d, want 1", len(attempts))
+	}
+	if abbr, off := attempts[0].TS.Zone(); abbr != "EST" || off != -5*3600 {
+		t.Fatalf("attempt TS zone = %s (%d), want EST (-18000)", abbr, off)
+	}
+	lastUsed, err := led.KeysLastUsed(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if abbr, off := lastUsed[keyID].Zone(); abbr != "EST" || off != -5*3600 {
+		t.Fatalf("lastUsed zone = %s (%d), want EST (-18000)", abbr, off)
+	}
+}
