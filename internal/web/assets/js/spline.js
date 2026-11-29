@@ -3,7 +3,9 @@ import { morphNumber, morphReset } from "./morph.js";
 
 const f2 = n => (Math.abs(n) < 1e-6 ? "0" : n.toFixed(2));
 const ACTIVE_EPS = 1e-7;
+const BAR_MIN_PX = 0.05;
 const MAX_UNION_KNOTS = 140;
+const NICE_STEPS = [1, 1.25, 1.5, 2, 2.5, 3, 4, 5, 6, 8, 10];
 const BX_C = 3 * 0.22;
 const BX_B = 3 * (0.36 - 0.22) - BX_C;
 const BX_A = 1 - BX_C - BX_B;
@@ -185,18 +187,79 @@ function segBackward(seg) {
   return `C${f2(seg.cx2)} ${f2(seg.cy2)},${f2(seg.cx1)} ${f2(seg.cy1)},${f2(seg.x0)} ${f2(seg.y0)}`;
 }
 
-// Reflective binomial filter; linearity preserves non-crossing stacks.
-function smoothSeries(vals, weights = [0.15, 0.70, 0.15]) {
+// Clean 1-2-5 instrument ceiling with ~8-25% headroom and crisp half-ticks.
+export function niceCeiling(peak, kind = "req") {
+  if (!Number.isFinite(peak) || peak <= 0) return 0;
+  if (kind === "cost") {
+    const target = (peak / 1e6) * 1.08;
+    const pow = 10 ** Math.floor(Math.log10(target));
+    const norm = target / pow;
+    const step = NICE_STEPS.find(st => st >= norm - 1e-12) || 10;
+    const micros = step * pow * 1e6;
+    return micros >= 1 ? Math.round(micros) : micros;
+  }
+  const target = Math.max(2, peak * 1.08);
+  const exp = Math.floor(Math.log10(target));
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const pow = 10 ** (exp + attempt);
+    for (const step of NICE_STEPS) {
+      const cand = Math.round(step * pow * 1e9) / 1e9;
+      if (cand < target - 1e-12) continue;
+      if (Math.abs(cand - Math.round(cand)) < 1e-9 && Math.round(cand) % 2 === 0) {
+        return Math.round(cand);
+      }
+    }
+  }
+  return Math.ceil(target / 2) * 2;
+}
+
+function formatNiceTick(v, kind) {
+  if (kind === "cost") {
+    const d = v / 1e6;
+    if (d === 0) return "$0";
+    const a = Math.abs(d);
+    if (a >= 1000) return "$" + Math.round(d).toLocaleString("en-US");
+    if (a >= 1) {
+      return Math.abs(d - Math.round(d)) < 1e-6 ? "$" + Math.round(d) : "$" + d.toFixed(2);
+    }
+    if (a >= 0.01) {
+      if (Math.abs(d * 100 - Math.round(d * 100)) < 1e-4) return "$" + d.toFixed(2);
+      if (Math.abs(d * 1000 - Math.round(d * 1000)) < 1e-4) return "$" + d.toFixed(3);
+      return "$" + d.toFixed(4).replace(/0+$/, "");
+    }
+    return "$" + d.toFixed(5).replace(/\.?0+$/, "");
+  }
+  if (kind === "tok") {
+    const a = Math.abs(v);
+    const trim = (x, dec) => x.toFixed(dec).replace(/\.?0+$/, "");
+    if (a >= 999.95e6) return trim(v / 1e9, 2) + "B";
+    if (a >= 999.5e3) return trim(v / 1e6, 2) + "M";
+    if (a >= 999.5) return trim(v / 1e3, 2) + "k";
+    return String(Math.round(v));
+  }
+  return Math.round(v).toLocaleString("en-US");
+}
+
+// Reflective binomial filter; linearity preserves mass and non-crossing stacks.
+function smoothSeries(vals, mode = true) {
   const n = vals.length;
   const clean = Array.from({ length: n }, (_, i) => Math.max(0, Number(vals[i]) || 0));
-  if (n < 3) return clean;
-  const [w0, w1, w2] = weights;
+  if (!mode || n < 3) return clean;
+  const weights = (mode === "wide" || (mode === true && n >= 30)) && n >= 5
+    ? [0.06, 0.24, 0.40, 0.24, 0.06]
+    : [0.18, 0.64, 0.18];
+  const half = (weights.length - 1) >> 1;
   const out = new Array(n);
-  out[0] = (w0 + w1) * clean[0] + w2 * clean[1];
-  for (let i = 1; i < n - 1; i++) {
-    out[i] = w0 * clean[i - 1] + w1 * clean[i] + w2 * clean[i + 1];
+  for (let i = 0; i < n; i++) {
+    let acc = 0;
+    for (let k = -half; k <= half; k++) {
+      let j = i + k;
+      if (j < 0) j = -j - 1;
+      else if (j >= n) j = 2 * n - 1 - j;
+      acc += weights[k + half] * clean[j];
+    }
+    out[i] = acc;
   }
-  out[n - 1] = w0 * clean[n - 2] + (w1 + w2) * clean[n - 1];
   return out;
 }
 
@@ -449,15 +512,17 @@ function ensureController(wrap, svg) {
   let c = controllers.get(wrap);
   if (c) return c;
   wrap.classList.add("spline-wrap");
+  const beam = h("div.bar-beam", { hidden: true, "aria-hidden": "true" });
   const yTop = h("span.spline-ylab", { hidden: true });
   const yMid = h("span.spline-ylab", { hidden: true });
   const yLabels = h("div.spline-ylabels", { "aria-hidden": "true" }, yTop, yMid);
   const crosshair = h("div.spline-crosshair", { hidden: true, "aria-hidden": "true" });
   const dots = h("div.spline-dots", { hidden: true, "aria-hidden": "true" });
+  wrap.insertBefore(beam, svg);
   wrap.append(yLabels, crosshair, dots);
 
   c = {
-    wrap, svg, yLabels, yTop, yMid, crosshair, dots,
+    wrap, svg, beam, yLabels, yTop, yMid, crosshair, dots,
     state: null, hoverIdx: -1, lastClientX: 0, lastClientY: 0,
     touchPinned: false, isTouch: false,
     dotByKey: null,
@@ -465,6 +530,7 @@ function ensureController(wrap, svg) {
     lastModel: null,
     overlayCache: null,
     stackedCache: null,
+    barCache: null,
     lastUnitKey: null,
   };
 
@@ -486,11 +552,27 @@ function ensureController(wrap, svg) {
     }
     c.hoverIdx = idx;
     hoveredCtrls.add(c);
-    const xPct = (st.xs[idx] / st.W) * 100;
-    c.crosshair.hidden = false;
-    c.crosshair.style.left = `${xPct.toFixed(3)}%`;
-    c.crosshair.style.top = `${((st.padTop / st.H) * 100).toFixed(3)}%`;
-    c.crosshair.style.bottom = `${(((st.H - st.baseline) / st.H) * 100).toFixed(3)}%`;
+    const isBeam = st.hoverMode === "beam";
+    const topPct = `${((st.padTop / st.H) * 100).toFixed(3)}%`;
+    const botPct = `${(((st.H - st.baseline) / st.H) * 100).toFixed(3)}%`;
+    let xPct = 0;
+    if (isBeam) {
+      c.crosshair.hidden = true;
+      c.dots.hidden = true;
+      c.dotByKey = null;
+      c.beam.hidden = false;
+      c.beam.style.left = `${((idx / st.n) * 100).toFixed(4)}%`;
+      c.beam.style.width = `${((1 / st.n) * 100).toFixed(4)}%`;
+      c.beam.style.top = topPct;
+      c.beam.style.bottom = botPct;
+    } else {
+      c.beam.hidden = true;
+      xPct = (st.xs[idx] / st.W) * 100;
+      c.crosshair.hidden = false;
+      c.crosshair.style.left = `${xPct.toFixed(3)}%`;
+      c.crosshair.style.top = topPct;
+      c.crosshair.style.bottom = botPct;
+    }
 
     const dotNodes = [];
     const dotByKey = new Map();
@@ -500,18 +582,20 @@ function ensureController(wrap, svg) {
       const val = item.vals[idx] || 0;
       if (val <= 0) continue;
       total += val;
-      const yVal = item.dotYs[idx];
-      const yPct = (yVal / st.H) * 100;
-      const dot = h("i.spline-dot", {
-        class: item.dimmed ? "dim" : item.focused ? "focus" : null,
-        style: {
-          left: `${xPct.toFixed(3)}%`,
-          top: `${yPct.toFixed(3)}%`,
-          background: item.color,
-        },
-      });
-      dotNodes.push(dot);
-      if (item.key != null) dotByKey.set(item.key, dot);
+      if (!isBeam && item.dotYs) {
+        const yVal = item.dotYs[idx];
+        const yPct = (yVal / st.H) * 100;
+        const dot = h("i.spline-dot", {
+          class: item.dimmed ? "dim" : item.focused ? "focus" : null,
+          style: {
+            left: `${xPct.toFixed(3)}%`,
+            top: `${yPct.toFixed(3)}%`,
+            background: item.color,
+          },
+        });
+        dotNodes.push(dot);
+        if (item.key != null) dotByKey.set(item.key, dot);
+      }
       rows.push({
         label: item.label,
         color: item.color,
@@ -520,9 +604,11 @@ function ensureController(wrap, svg) {
         focused: item.focused,
       });
     }
-    c.dotByKey = dotByKey;
-    c.dots.hidden = dotNodes.length === 0;
-    fill(c.dots, dotNodes);
+    if (!isBeam) {
+      c.dotByKey = dotByKey;
+      c.dots.hidden = dotNodes.length === 0;
+      fill(c.dots, dotNodes);
+    }
 
     rows.sort((a, b) => Number(!!b.focused) - Number(!!a.focused) || b.val - a.val);
     const tipRows = rows.length
@@ -553,6 +639,7 @@ function ensureController(wrap, svg) {
       c.hoverIdx = -1;
       c.state?.onHover?.(-1);
     }
+    c.beam.hidden = true;
     c.crosshair.hidden = true;
     c.dots.hidden = true;
     hideTooltip(c);
@@ -660,11 +747,11 @@ function buildModel(mode, n, W, H, padTop, baseline, plotH, xs, scale, peak, act
         tangents: monotoneTangents(xs, normVals),
         opacity: sr.focused ? 1 : sr.dimmed ? 0.12 : 0.56,
         strokeOpacity: sr.focused ? 1 : sr.dimmed ? 0.18 : 0.88,
-        strokeWidth: sr.focused ? 2.1 : sr.dimmed ? 1.2 : 1.65,
+        strokeWidth: sr.focused ? 2.1 : sr.dimmed ? 1.1 : 1.6,
       });
     }
   }
-  return { mode, n, W, H, padTop, baseline, plotH, xs, x0, x1, pGrid, scale, peak, series };
+  return { kind: "spline", mode, n, W, H, padTop, baseline, plotH, xs, x0, x1, pGrid, scale, peak, series };
 }
 
 function computeCanonicalHover(model, active) {
@@ -734,6 +821,7 @@ function commitCanonical(svg, ctrl, idPrefix, model, dataSig, yPeak, yHalf, pre)
   if (ctrl) {
     ctrl.overlayCache = null;
     ctrl.stackedCache = null;
+    ctrl.barCache = null;
   }
 
   const defs = s("defs");
@@ -768,7 +856,7 @@ function commitCanonical(svg, ctrl, idPrefix, model, dataSig, yPeak, yHalf, pre)
     const byKey = new Map();
     series.forEach((sr, idx) => {
       const gradId = `${idPrefix}-g-${idx}`;
-      defs.append(makeGrad(gradId, padTop, baseline, sr.color, 0.28, 0.025));
+      defs.append(makeGrad(gradId, padTop, baseline, sr.color, 0.30, 0.02));
       const ys = pre?.ysByKey?.get(sr.key) || sr.normVals.map(v => baseline - v * plotH);
       const tangents = sr.tangents.map(m => -m * plotH);
       const { area, stroke } = bandPaths(xs, sr.normVals, null, null, ys, tangents, baseline);
@@ -1025,7 +1113,7 @@ function snapshotModel(anim) {
   }
 
   return {
-    mode, n: m, W, H, padTop, baseline, plotH,
+    kind: "spline", mode, n: m, W, H, padTop, baseline, plotH,
     xs, x0, x1, pGrid: pGrid.slice(),
     scale: anim.toModel.scale,
     peak: series.length ? Math.max(anim.toModel.peak, 1e-9) : 0,
@@ -1068,7 +1156,7 @@ function startMorph(svg, ctrl, idPrefix, fromModel, toModel, dataSig, focusSig, 
       if (it.enterTopRuns.length) it.enterTopPath = addStroke(strokeGroup, 0, 1.6);
     } else {
       if (it.areaRuns.length) {
-        const grad = makeGrad(gradId, padTop, baseline, it.fromColor, 0.28, 0.025);
+        const grad = makeGrad(gradId, padTop, baseline, it.fromColor, 0.30, 0.02);
         it.stops = [...grad.children];
         defs.append(grad);
         it.areaPath = s("path", { d: "", fill: `url(#${gradId})`, style: { opacity: it.fromOp } });
@@ -1082,6 +1170,7 @@ function startMorph(svg, ctrl, idPrefix, fromModel, toModel, dataSig, focusSig, 
 
   ctrl.overlayCache = null;
   ctrl.stackedCache = null;
+  ctrl.barCache = null;
   svg.classList.add("spline-morphing");
   fill(svg, defs, grid, areaGroup, innerStrokeGroup, strokeGroup);
 
@@ -1227,6 +1316,7 @@ function startMorph(svg, ctrl, idPrefix, fromModel, toModel, dataSig, focusSig, 
   };
 
   anim = {
+    kind: "spline",
     mode, W, H, padTop, baseline, plotH,
     m, sameGrid: plan.sameGrid, pGrid: plan.pGrid, xsFixed: plan.xsFixed,
     x0A: plan.x0A, x1A: plan.x1A, x0B: plan.x0B, x1B: plan.x1B,
@@ -1236,6 +1326,7 @@ function startMorph(svg, ctrl, idPrefix, fromModel, toModel, dataSig, focusSig, 
     start: performance.now(),
     rafId: 0,
     paint: paintFrame,
+    snapshot() { return snapshotModel(anim); },
     finish() {
       cancelAnimationFrame(anim.rafId);
       activeAnims.delete(anim);
@@ -1274,26 +1365,45 @@ function startMorph(svg, ctrl, idPrefix, fromModel, toModel, dataSig, focusSig, 
   anim.rafId = requestAnimationFrame(tick);
 }
 
-function updateYLabels(ctrl, showYLabels, peak, yPeak, yHalf, H, formatValue, duration, unitKey) {
+function syncCtrlHover(ctrl, wrap, svg, prevN, n) {
+  if (!ctrl) return;
+  if (ctrl.hoverIdx >= 0 && (wrap.matches(":hover") || ctrl.touchPinned)) {
+    const r = svg.getBoundingClientRect();
+    if (r.width > 0 && r.height > 0 && r.bottom > 0 && r.top < window.innerHeight) {
+      const idx = prevN >= 0 && prevN !== n ? ctrl.idxFromClientX(ctrl.lastClientX) : ctrl.hoverIdx;
+      if (idx >= 0 && idx < n) {
+        ctrl.renderHover(idx, ctrl.lastClientX, ctrl.lastClientY, ctrl.isTouch);
+      } else {
+        ctrl.clearHover();
+      }
+    } else {
+      ctrl.clearHover();
+    }
+  } else if (ctrl.hoverIdx >= 0) {
+    ctrl.clearHover();
+  }
+}
+
+function updateYLabels(ctrl, showYLabels, topVal, yPeak, yHalf, H, formatLabel, duration, unitKey) {
   const unitChanged = unitKey != null && ctrl.lastUnitKey != null && ctrl.lastUnitKey !== unitKey;
   if (unitKey != null) ctrl.lastUnitKey = unitKey;
 
-  if (showYLabels && peak > 0) {
-    const topLbl = formatValue(peak);
-    const midLbl = formatValue(peak / 2);
-    const topPct = `${((yPeak / H) * 100).toFixed(2)}%`;
+  if (showYLabels && topVal > 0) {
+    const topLbl = formatLabel(topVal);
+    const midLbl = formatLabel(topVal / 2);
+    const topPos = `max(7px, ${((yPeak / H) * 100).toFixed(2)}%)`;
     const midPct = `${((yHalf / H) * 100).toFixed(2)}%`;
     const numOpts = { duration: Math.min(duration, 320), ...(unitChanged ? { dir: 1 } : null) };
 
-    if (ctrl.yTop.style.top !== topPct) ctrl.yTop.style.top = topPct;
+    if (ctrl.yTop.style.top !== topPos) ctrl.yTop.style.top = topPos;
     ctrl.yTop.hidden = false;
-    morphNumber(ctrl.yTop, topLbl, peak, numOpts);
+    morphNumber(ctrl.yTop, topLbl, topVal, numOpts);
 
     const showMid = midLbl !== topLbl && midLbl !== "0" && midLbl !== "$0";
     if (showMid) {
       if (ctrl.yMid.style.top !== midPct) ctrl.yMid.style.top = midPct;
       ctrl.yMid.hidden = false;
-      morphNumber(ctrl.yMid, midLbl, peak / 2, numOpts);
+      morphNumber(ctrl.yMid, midLbl, topVal / 2, numOpts);
     } else {
       ctrl.yMid.hidden = true;
       morphReset(ctrl.yMid);
@@ -1321,6 +1431,7 @@ export function renderSplineChart(svg, opts) {
     padBottom = 4,
     smooth = true,
     headroom = 1.12,
+    niceScale = null,
     duration = 360,
     unitKey = null,
     formatValue = v => String(v),
@@ -1345,7 +1456,7 @@ export function renderSplineChart(svg, opts) {
       return {
         ...sr,
         vals,
-        plotVals: smooth ? smoothSeries(vals) : vals,
+        plotVals: smooth ? smoothSeries(vals, smooth) : vals,
       };
     })
     .filter(sr => sr.vals.some(v => v > 0));
@@ -1362,46 +1473,29 @@ export function renderSplineChart(svg, opts) {
       for (const v of sr.vals) if (v > peak) peak = v;
     }
   }
-  const scale = peak > 0 ? peak * headroom : 1;
-  const yPeak = peak > 0 ? baseline - (peak / scale) * plotH : padTop;
-  const yHalf = peak > 0 ? baseline - ((peak * 0.5) / scale) * plotH : baseline - plotH * 0.5;
+  const scale = peak > 0 ? (niceScale ? niceCeiling(peak, niceScale) : peak * headroom) : 1;
+  const yLabelVal = peak > 0 ? (niceScale ? scale : peak) : 0;
+  const yPeak = peak > 0 ? (niceScale ? padTop : baseline - (peak / scale) * plotH) : padTop;
+  const yHalf = peak > 0 ? (niceScale ? padTop + plotH * 0.5 : baseline - ((peak * 0.5) / scale) * plotH) : baseline - plotH * 0.5;
+  const tickFmt = niceScale ? (v => formatNiceTick(v, niceScale)) : formatValue;
 
   const wrap = svg.parentElement;
   const ctrl = wrap ? ensureController(wrap, svg) : null;
   const prevN = ctrl?.state?.n ?? -1;
-  const dataSig = `${idPrefix}|${mode}|${n}|${W}|${H}|${padTop}|${baseline}|${scale}|${smooth ? 1 : 0}|${active.map(sr => `${sr.key}:${sr.color}:${sr.vals.join(",")}`).join(";")}`;
+  const dataSig = `${idPrefix}|${mode}|${n}|${W}|${H}|${padTop}|${baseline}|${scale}|${String(smooth)}|${active.map(sr => `${sr.key}:${sr.color}:${sr.vals.join(",")}`).join(";")}`;
   const focusSig = mode === "overlay" ? active.map(sr => (sr.focused ? "2" : sr.dimmed ? "1" : "0")).join("") : "";
 
-  const syncHover = () => {
-    if (!ctrl) return;
-    if (ctrl.hoverIdx >= 0 && (wrap.matches(":hover") || ctrl.touchPinned)) {
-      const r = svg.getBoundingClientRect();
-      if (r.width > 0 && r.height > 0 && r.bottom > 0 && r.top < window.innerHeight) {
-        const idx = prevN >= 0 && prevN !== n ? ctrl.idxFromClientX(ctrl.lastClientX) : ctrl.hoverIdx;
-        if (idx >= 0 && idx < n) {
-          ctrl.renderHover(idx, ctrl.lastClientX, ctrl.lastClientY, ctrl.isTouch);
-        } else {
-          ctrl.clearHover();
-        }
-      } else {
-        ctrl.clearHover();
-      }
-    } else if (ctrl.hoverIdx >= 0) {
-      ctrl.clearHover();
-    }
-  };
-
   // Let an identical in-flight morph finish without restarting ease-out.
-  if (ctrl?.anim && ctrl.anim.dataSig === dataSig && ctrl.anim.focusSig === focusSig) {
+  if (ctrl?.anim && ctrl.anim.kind === "spline" && ctrl.anim.dataSig === dataSig && ctrl.anim.focusSig === focusSig) {
     const running = ctrl.anim;
     const pre = computeCanonicalHover(running.toModel, active);
     ctrl.state = {
-      n, xs, W, H, padTop, baseline,
+      hoverMode: "crosshair", n, xs, W, H, padTop, baseline,
       hoverSeries: pre.hoverSeries, formatValue, formatBucket, formatExtra, emptyHoverText, onHover,
     };
-    syncHover();
+    syncCtrlHover(ctrl, wrap, svg, prevN, n);
     if (ctrl.hoverIdx >= 0 && ctrl.dotByKey?.size) running.paint(running.lastE);
-    updateYLabels(ctrl, showYLabels, peak, yPeak, yHalf, H, formatValue, duration, unitKey);
+    updateYLabels(ctrl, showYLabels, yLabelVal, yPeak, yHalf, H, tickFmt, duration, unitKey);
     return { peak, scale };
   }
 
@@ -1413,7 +1507,7 @@ export function renderSplineChart(svg, opts) {
     cancelAnimationFrame(prevAnim.rafId);
     activeAnims.delete(prevAnim);
     ctrl.anim = null;
-    fromModel = snapshotModel(prevAnim);
+    fromModel = prevAnim.snapshot();
   }
 
   let hoverSeries = null;
@@ -1430,7 +1524,7 @@ export function renderSplineChart(svg, opts) {
         if (!rec) { skippedRebuild = false; hoverSeries = null; break; }
         const areaOp = sr.focused ? 1 : sr.dimmed ? 0.12 : 0.56;
         const strokeOp = sr.focused ? 1 : sr.dimmed ? 0.18 : 0.88;
-        const strokeW = sr.focused ? 2.1 : sr.dimmed ? 1.2 : 1.65;
+        const strokeW = sr.focused ? 2.1 : sr.dimmed ? 1.1 : 1.6;
         if (rec.areaPath) rec.areaPath.style.opacity = String(areaOp);
         if (rec.strokePath) {
           rec.strokePath.style.strokeOpacity = String(strokeOp);
@@ -1462,15 +1556,16 @@ export function renderSplineChart(svg, opts) {
 
     if (ctrl) {
       ctrl.state = {
-        n, xs, W, H, padTop, baseline,
+        hoverMode: "crosshair", n, xs, W, H, padTop, baseline,
         hoverSeries, formatValue, formatBucket, formatExtra, emptyHoverText, onHover,
       };
-      syncHover();
+      syncCtrlHover(ctrl, wrap, svg, prevN, n);
     }
 
     const canAnimate = !!(
       ctrl
       && fromModel
+      && fromModel.kind === "spline"
       && fromModel.mode === toModel.mode
       && fromModel.W === toModel.W
       && fromModel.H === toModel.H
@@ -1490,14 +1585,527 @@ export function renderSplineChart(svg, opts) {
     }
   } else if (ctrl) {
     ctrl.state = {
-      n, xs, W, H, padTop, baseline,
+      hoverMode: "crosshair", n, xs, W, H, padTop, baseline,
       hoverSeries, formatValue, formatBucket, formatExtra, emptyHoverText, onHover,
     };
-    syncHover();
+    syncCtrlHover(ctrl, wrap, svg, prevN, n);
   }
 
   if (ctrl) {
-    updateYLabels(ctrl, showYLabels, peak, yPeak, yHalf, H, formatValue, duration, unitKey);
+    updateYLabels(ctrl, showYLabels, yLabelVal, yPeak, yHalf, H, tickFmt, duration, unitKey);
+  }
+
+  return { peak, scale };
+}
+
+function roundedTopRectPath(x, y, w, h, r) {
+  if (w <= 0 || h <= 0) return "";
+  const cr = Math.max(0, Math.min(r, w * 0.5, h));
+  if (cr < 0.15) {
+    return `M${f2(x)} ${f2(y)}H${f2(x + w)}V${f2(y + h)}H${f2(x)}Z`;
+  }
+  return `M${f2(x)} ${f2(y + h)}V${f2(y + cr)}Q${f2(x)} ${f2(y)} ${f2(x + cr)} ${f2(y)}H${f2(x + w - cr)}Q${f2(x + w)} ${f2(y)} ${f2(x + w)} ${f2(y + cr)}V${f2(y + h)}Z`;
+}
+
+function capHighlightPath(x, yTop, yBot, barW, r) {
+  const segH = yBot - yTop;
+  if (segH <= 0.02 || barW <= 0) return "";
+  const inset = Math.min(barW * 0.25, Math.max(0.5, r * 0.65));
+  const y = yTop + Math.min(0.55, segH * 0.5);
+  return `M${f2(x + inset)} ${f2(y)}H${f2(x + barW - inset)}`;
+}
+
+function sampleBarsAt(vals, nB) {
+  const nA = vals.length;
+  if (nA === 0 || nB === 0) return new Array(nB).fill(0);
+  if (nA === 1) return new Array(nB).fill(vals[0]);
+  const out = new Array(nB);
+  for (let j = 0; j < nB; j++) {
+    const u = ((j + 0.5) / nB) * nA - 0.5;
+    if (u <= 0) out[j] = vals[0];
+    else if (u >= nA - 1) out[j] = vals[nA - 1];
+    else {
+      const lo = Math.floor(u);
+      const frac = u - lo;
+      out[j] = vals[lo] + (vals[lo + 1] - vals[lo]) * frac;
+    }
+  }
+  return out;
+}
+
+function layoutBarColumns(n, W, padTop, baseline, plotH, valsBySeries, opsBySeries, topA = null, topB = null) {
+  const K = valsBySeries.length;
+  const isMorph = topA !== null;
+  const bodyD = new Array(K).fill("");
+  const capD = isMorph ? null : new Array(K).fill("");
+  const stayCapD = isMorph ? new Array(K).fill("") : null;
+  const enterCapD = isMorph ? new Array(K).fill("") : null;
+  const exitCapD = isMorph ? new Array(K).fill("") : null;
+  if (n === 0 || K === 0) return { bodyD, capD, stayCapD, enterCapD, exitCapD };
+
+  const slotW = W / n;
+  const gap = Math.min(4, Math.max(1.5, slotW * 0.22));
+  const barW = Math.max(1, slotW - gap);
+  const rMax = Math.min(2.5, barW * 0.35);
+  const segGap = 1.2;
+
+  for (let i = 0; i < n; i++) {
+    const x = i * slotW + gap * 0.5;
+    let totalH = 0;
+    let topVis = -1;
+    for (let k = 0; k < K; k++) {
+      if (opsBySeries && opsBySeries[k] <= 1e-4) continue;
+      const rh = Math.max(0, valsBySeries[k][i]) * plotH;
+      if (rh > BAR_MIN_PX) {
+        totalH += rh;
+        topVis = k;
+      }
+    }
+    if (topVis < 0) continue;
+
+    let cumH = 0;
+    let belowH = 0;
+    for (let k = 0; k < K; k++) {
+      if (opsBySeries && opsBySeries[k] <= 1e-4) continue;
+      const rawH = Math.max(0, valsBySeries[k][i]) * plotH;
+      if (rawH <= BAR_MIN_PX) continue;
+      const gBot = belowH > 0 ? Math.min(segGap, rawH * 0.35, belowH * 0.5) : 0;
+      const yBot = baseline - cumH - gBot;
+      const yTop = Math.max(padTop, baseline - (cumH + rawH));
+      const segH = yBot - yTop;
+      const aboveH = Math.max(0, totalH - (cumH + rawH));
+      if (segH > 0) {
+        const capR = Math.min(rMax, segH * 0.5);
+        const r = aboveH <= BAR_MIN_PX ? capR : aboveH < 4 ? capR * (1 - aboveH / 4) : 0;
+        bodyD[k] += roundedTopRectPath(x, yTop, barW, segH, r);
+        if (isMorph) {
+          const wasTop = topA[i] === k;
+          const willTop = topB[i] === k;
+          if (wasTop && willTop) stayCapD[k] += capHighlightPath(x, yTop, yBot, barW, r);
+          else if (!wasTop && willTop) enterCapD[k] += capHighlightPath(x, yTop, yBot, barW, r);
+          else if (wasTop && !willTop) exitCapD[k] += capHighlightPath(x, yTop, yBot, barW, r);
+        } else if (k === topVis) {
+          capD[k] += capHighlightPath(x, yTop, yBot, barW, r);
+        }
+      }
+      cumH += rawH;
+      belowH = rawH;
+    }
+  }
+  return { bodyD, capD, stayCapD, enterCapD, exitCapD };
+}
+
+function buildBarModel(n, W, H, padTop, baseline, plotH, scale, peak, active) {
+  return {
+    kind: "bar",
+    n, W, H, padTop, baseline, plotH, scale, peak,
+    series: active.map(sr => ({
+      key: sr.key,
+      label: sr.label,
+      color: sr.color,
+      normVals: sr.vals.map(v => Math.max(0, v / scale)),
+      opacity: 1,
+    })),
+  };
+}
+
+function commitBarCanonical(svg, ctrl, idPrefix, model, dataSig, yPeak, yHalf) {
+  const { n, W, padTop, baseline, plotH, series } = model;
+  svg.classList.remove("spline-morphing");
+  if (ctrl) {
+    ctrl.overlayCache = null;
+    ctrl.stackedCache = null;
+    ctrl.barCache = null;
+  }
+
+  const defs = s("defs");
+  const grid = makeGrid(W, yPeak, yHalf, baseline);
+  const bodyGroup = s("g", { class: "bar-bodies" });
+  const capGroup = s("g", { class: "bar-caps" });
+
+  const { bodyD, capD } = layoutBarColumns(
+    n, W, padTop, baseline, plotH,
+    series.map(sr => sr.normVals),
+    null, null, null,
+  );
+
+  series.forEach((sr, idx) => {
+    const gradId = `${idPrefix}-b-${idx}`;
+    defs.append(makeGrad(gradId, padTop, baseline, sr.color, 0.90, 0.54));
+    if (bodyD[idx]) bodyGroup.append(s("path", { d: bodyD[idx], fill: `url(#${gradId})` }));
+    if (capD[idx]) capGroup.append(makeStrokePath(sr.color, 0.95, 1.25, capD[idx]));
+  });
+
+  fill(svg, defs, grid, bodyGroup, capGroup);
+  if (ctrl) {
+    ctrl.lastModel = model;
+    ctrl.barCache = { sig: dataSig };
+  }
+}
+
+function buildBarMorphPlan(from, to) {
+  const fromEmpty = from.series.length === 0 || from.n === 0;
+  const toEmpty = to.series.length === 0 || to.n === 0;
+  const m = toEmpty ? from.n : to.n;
+  const zeros = new Array(m).fill(0);
+
+  const sampleFrom = sr => {
+    if (fromEmpty || m === 0) return zeros;
+    return from.n === m ? sr.normVals : sampleBarsAt(sr.normVals, m);
+  };
+  const sampleTo = sr => (toEmpty || m === 0 ? zeros : sr.normVals);
+
+  const fromByKey = new Map(from.series.map(sr => [sr.key, sr]));
+  const toByKey = new Map(to.series.map(sr => [sr.key, sr]));
+  const keys = to.series.map(sr => sr.key);
+  for (let i = 0; i < from.series.length; i++) {
+    const k = from.series[i].key;
+    if (toByKey.has(k)) continue;
+    let insertAt = keys.length;
+    for (let j = i + 1; j < from.series.length; j++) {
+      const idx = keys.indexOf(from.series[j].key);
+      if (idx >= 0) { insertAt = idx; break; }
+    }
+    keys.splice(insertAt, 0, k);
+  }
+
+  const items = keys.map(key => {
+    const sf = fromByKey.get(key) || null;
+    const st = toByKey.get(key) || null;
+    const ref = st || sf;
+    return {
+      key,
+      label: ref.label,
+      color: ref.color,
+      fromColor: sf ? sf.color : st.color,
+      toColor: st ? st.color : sf.color,
+      colorApplied: false,
+      valsA: sf ? sampleFrom(sf) : zeros,
+      valsB: st ? sampleTo(st) : zeros,
+      fromOp: sf ? sf.opacity : 0,
+      toOp: st ? st.opacity : 0,
+      stops: null,
+      bodyPath: null,
+      capPaths: [],
+      stayCapPath: null,
+      enterCapPath: null,
+      exitCapPath: null,
+    };
+  });
+
+  const { plotH } = to;
+  const topA = new Array(m).fill(-1);
+  const topB = new Array(m).fill(-1);
+  for (let i = 0; i < m; i++) {
+    for (let k = items.length - 1; k >= 0; k--) {
+      if (items[k].fromOp > 1e-4 && items[k].valsA[i] * plotH > BAR_MIN_PX) { topA[i] = k; break; }
+    }
+    for (let k = items.length - 1; k >= 0; k--) {
+      if (items[k].toOp > 1e-4 && items[k].valsB[i] * plotH > BAR_MIN_PX) { topB[i] = k; break; }
+    }
+  }
+
+  for (let k = 0; k < items.length; k++) {
+    let hasStay = false;
+    let hasEnter = false;
+    let hasExit = false;
+    for (let i = 0; i < m; i++) {
+      const a = topA[i] === k;
+      const b = topB[i] === k;
+      if (a && b) hasStay = true;
+      else if (!a && b) hasEnter = true;
+      else if (a && !b) hasExit = true;
+    }
+    items[k].hasStay = hasStay;
+    items[k].hasEnter = hasEnter;
+    items[k].hasExit = hasExit;
+  }
+
+  return { m, items, topA, topB };
+}
+
+function snapshotBarModel(anim) {
+  const e = anim.lastE;
+  const { m, W, H, padTop, baseline, plotH } = anim;
+  const series = [];
+  for (const it of anim.items) {
+    const opacity = it.fromOp + (it.toOp - it.fromOp) * e;
+    const normVals = new Array(m);
+    let anyPos = false;
+    for (let j = 0; j < m; j++) {
+      const v = Math.max(0, it.valsA[j] + (it.valsB[j] - it.valsA[j]) * e);
+      normVals[j] = v;
+      if (v > ACTIVE_EPS) anyPos = true;
+    }
+    if (!anyPos && opacity < 1e-4) continue;
+    series.push({
+      key: it.key,
+      label: it.label,
+      color: it.colorApplied ? it.toColor : it.fromColor,
+      normVals,
+      opacity,
+    });
+  }
+  return {
+    kind: "bar",
+    n: m, W, H, padTop, baseline, plotH,
+    scale: anim.toModel.scale,
+    peak: series.length ? Math.max(anim.toModel.peak, 1e-9) : 0,
+    series,
+  };
+}
+
+function startBarMorph(svg, ctrl, idPrefix, fromModel, toModel, dataSig, yPeak, yHalf, duration) {
+  ensureVisListener();
+  const plan = buildBarMorphPlan(fromModel, toModel);
+  const { W, H, padTop, baseline, plotH } = toModel;
+
+  const defs = s("defs");
+  const grid = makeGrid(W, yPeak, yHalf, baseline);
+  const bodyGroup = s("g", { class: "bar-bodies" });
+  const capGroup = s("g", { class: "bar-caps" });
+
+  plan.items.forEach((it, idx) => {
+    const gradId = `${idPrefix}-bm-${idx}`;
+    const grad = makeGrad(gradId, padTop, baseline, it.fromColor, 0.90, 0.54);
+    it.stops = [...grad.children];
+    defs.append(grad);
+    it.bodyPath = s("path", { d: "", fill: `url(#${gradId})`, style: { opacity: it.fromOp } });
+    bodyGroup.append(it.bodyPath);
+    const addCap = op => {
+      const p = makeStrokePath(it.fromColor, op, 1.25);
+      capGroup.append(p);
+      it.capPaths.push(p);
+      return p;
+    };
+    if (it.hasStay) it.stayCapPath = addCap(0.95 * it.fromOp);
+    if (it.hasExit) it.exitCapPath = addCap(0.95 * it.fromOp);
+    if (it.hasEnter) it.enterCapPath = addCap(0);
+  });
+
+  ctrl.overlayCache = null;
+  ctrl.stackedCache = null;
+  ctrl.barCache = null;
+  svg.classList.add("spline-morphing");
+  fill(svg, defs, grid, bodyGroup, capGroup);
+
+  const m = plan.m;
+  const valsAtT = plan.items.map(() => new Array(m));
+  const opsAtT = new Array(plan.items.length);
+
+  let anim;
+  const paintFrame = e => {
+    anim.lastE = e;
+    const fadeOut = 1 - e;
+    for (let k = 0; k < plan.items.length; k++) {
+      const it = plan.items[k];
+      if (e > 0 && !it.colorApplied && it.fromColor !== it.toColor) {
+        it.colorApplied = true;
+        for (const p of it.capPaths) p.style.stroke = it.toColor;
+        if (it.stops) for (const stEl of it.stops) stEl.style.stopColor = it.toColor;
+      }
+      const dstV = valsAtT[k];
+      for (let j = 0; j < m; j++) {
+        dstV[j] = Math.max(0, it.valsA[j] + (it.valsB[j] - it.valsA[j]) * e);
+      }
+      opsAtT[k] = it.fromOp + (it.toOp - it.fromOp) * e;
+    }
+
+    const { bodyD, stayCapD, enterCapD, exitCapD } = layoutBarColumns(
+      m, W, padTop, baseline, plotH, valsAtT, opsAtT, plan.topA, plan.topB,
+    );
+
+    for (let k = 0; k < plan.items.length; k++) {
+      const it = plan.items[k];
+      const op = opsAtT[k];
+      it.bodyPath.setAttribute("d", bodyD[k]);
+      it.bodyPath.style.opacity = String(op);
+      if (it.stayCapPath) {
+        it.stayCapPath.setAttribute("d", stayCapD[k]);
+        it.stayCapPath.style.strokeOpacity = String(0.95 * op);
+      }
+      if (it.exitCapPath) {
+        it.exitCapPath.setAttribute("d", exitCapD[k]);
+        it.exitCapPath.style.strokeOpacity = String(0.95 * it.fromOp * fadeOut);
+      }
+      if (it.enterCapPath) {
+        it.enterCapPath.setAttribute("d", enterCapD[k]);
+        it.enterCapPath.style.strokeOpacity = String(0.95 * it.toOp * e);
+      }
+    }
+  };
+
+  anim = {
+    kind: "bar",
+    W, H, padTop, baseline, plotH, m,
+    items: plan.items,
+    dataSig, focusSig: "", toModel, duration,
+    lastE: 0,
+    start: performance.now(),
+    rafId: 0,
+    paint: paintFrame,
+    snapshot() { return snapshotBarModel(anim); },
+    finish() {
+      cancelAnimationFrame(anim.rafId);
+      activeAnims.delete(anim);
+      if (ctrl.anim === anim) ctrl.anim = null;
+      if (svg.isConnected) {
+        commitBarCanonical(svg, ctrl, idPrefix, toModel, dataSig, yPeak, yHalf);
+      } else {
+        ctrl.lastModel = toModel;
+        svg.classList.remove("spline-morphing");
+      }
+    },
+  };
+
+  ctrl.anim = anim;
+  activeAnims.add(anim);
+  paintFrame(0);
+
+  const tick = ts => {
+    if (ctrl.anim !== anim) return;
+    if (!svg.isConnected) {
+      activeAnims.delete(anim);
+      ctrl.anim = null;
+      ctrl.lastModel = toModel;
+      svg.classList.remove("spline-morphing");
+      return;
+    }
+    const rawT = duration > 0 ? Math.max(0, Math.min(1, (ts - anim.start) / duration)) : 1;
+    if (document.hidden || rawT >= 1) {
+      anim.finish();
+      return;
+    }
+    paintFrame(easeOut(rawT));
+    anim.rafId = requestAnimationFrame(tick);
+  };
+
+  anim.rafId = requestAnimationFrame(tick);
+}
+
+export function renderBarChart(svg, opts) {
+  const {
+    idPrefix = "bar",
+    count = 0,
+    series = [],
+    W = 600,
+    H = 224,
+    padTop = 12,
+    padBottom = 4,
+    niceScale = "req",
+    headroom = 1.12,
+    duration = 360,
+    unitKey = null,
+    formatValue = v => String(v),
+    formatBucket = i => String(i),
+    formatExtra = null,
+    emptyHoverText = "no data",
+    showYLabels = true,
+    onHover = null,
+  } = opts;
+
+  const baseline = H - padBottom;
+  const plotH = Math.max(1, baseline - padTop);
+  const n = Math.max(0, count);
+  const xs = Array.from({ length: n }, (_, i) => ((i + 0.5) / Math.max(1, n)) * W);
+
+  svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
+  svg.setAttribute("preserveAspectRatio", "none");
+
+  const active = series
+    .map(sr => ({
+      ...sr,
+      vals: Array.from({ length: n }, (_, i) => Math.max(0, Number(sr.values?.[i]) || 0)),
+    }))
+    .filter(sr => sr.vals.some(v => v > 0));
+
+  let peak = 0;
+  for (let i = 0; i < n; i++) {
+    let sum = 0;
+    for (const sr of active) sum += sr.vals[i];
+    if (sum > peak) peak = sum;
+  }
+
+  const scale = peak > 0 ? (niceScale ? niceCeiling(peak, niceScale) : peak * headroom) : 1;
+  const yLabelVal = peak > 0 ? (niceScale ? scale : peak) : 0;
+  const yPeak = peak > 0 ? (niceScale ? padTop : baseline - (peak / scale) * plotH) : padTop;
+  const yHalf = peak > 0 ? (niceScale ? padTop + plotH * 0.5 : baseline - ((peak * 0.5) / scale) * plotH) : baseline - plotH * 0.5;
+  const tickFmt = niceScale ? (v => formatNiceTick(v, niceScale)) : formatValue;
+
+  const hoverSeries = active.map(sr => ({
+    key: sr.key,
+    label: sr.label,
+    color: sr.color,
+    vals: sr.vals,
+    dotYs: null,
+    dimmed: false,
+    focused: false,
+  }));
+
+  const wrap = svg.parentElement;
+  const ctrl = wrap ? ensureController(wrap, svg) : null;
+  const prevN = ctrl?.state?.n ?? -1;
+  const dataSig = `bar|${idPrefix}|${n}|${W}|${H}|${padTop}|${baseline}|${scale}|${active.map(sr => `${sr.key}:${sr.color}:${sr.vals.join(",")}`).join(";")}`;
+
+  const nextState = {
+    hoverMode: "beam", n, xs, W, H, padTop, baseline,
+    hoverSeries, formatValue, formatBucket, formatExtra, emptyHoverText, onHover,
+  };
+
+  if (ctrl?.anim && ctrl.anim.kind === "bar" && ctrl.anim.dataSig === dataSig) {
+    ctrl.state = nextState;
+    syncCtrlHover(ctrl, wrap, svg, prevN, n);
+    updateYLabels(ctrl, showYLabels, yLabelVal, yPeak, yHalf, H, tickFmt, duration, unitKey);
+    return { peak, scale };
+  }
+
+  let wasAnimating = false;
+  let fromModel = ctrl?.lastModel || null;
+  if (ctrl?.anim) {
+    wasAnimating = true;
+    const prevAnim = ctrl.anim;
+    cancelAnimationFrame(prevAnim.rafId);
+    activeAnims.delete(prevAnim);
+    ctrl.anim = null;
+    fromModel = prevAnim.snapshot();
+  }
+
+  if (!wasAnimating && ctrl && ctrl.barCache?.sig === dataSig) {
+    ctrl.state = nextState;
+    syncCtrlHover(ctrl, wrap, svg, prevN, n);
+    updateYLabels(ctrl, showYLabels, yLabelVal, yPeak, yHalf, H, tickFmt, duration, unitKey);
+    return { peak, scale };
+  }
+
+  const toModel = buildBarModel(n, W, H, padTop, baseline, plotH, scale, peak, active);
+  if (ctrl) {
+    ctrl.state = nextState;
+    syncCtrlHover(ctrl, wrap, svg, prevN, n);
+  }
+
+  const canAnimate = !!(
+    ctrl
+    && fromModel
+    && fromModel.kind === "bar"
+    && fromModel.W === toModel.W
+    && fromModel.H === toModel.H
+    && (fromModel.series.length > 0 || toModel.series.length > 0)
+    && duration > 0
+    && !reducedMQ?.matches
+    && typeof document !== "undefined" && !document.hidden
+    && typeof requestAnimationFrame === "function"
+    && svg.isConnected
+    && svg.getClientRects().length > 0
+  );
+
+  if (canAnimate) {
+    startBarMorph(svg, ctrl, idPrefix, fromModel, toModel, dataSig, yPeak, yHalf, duration);
+  } else {
+    commitBarCanonical(svg, ctrl, idPrefix, toModel, dataSig, yPeak, yHalf);
+  }
+
+  if (ctrl) {
+    updateYLabels(ctrl, showYLabels, yLabelVal, yPeak, yHalf, H, tickFmt, duration, unitKey);
   }
 
   return { peak, scale };

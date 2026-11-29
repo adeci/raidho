@@ -1,6 +1,6 @@
 import { h, fill } from "./dom.js";
 import { int, tok, usd, hm, ms, shortDate, tzAbbr, zonedParts, timeFormatSig } from "./fmt.js";
-import { renderSplineChart } from "./spline.js";
+import { renderBarChart } from "./spline.js";
 
 // Colors are CSS variables, so a theme switch restyles without a redraw.
 const SHADES = {
@@ -183,17 +183,16 @@ export function drawActivity(svg, strip, axisEl, activity, colors, metric = "req
     stripState.set(strip, st);
   }
 
-  const { peak } = renderSplineChart(svg, {
+  const niceKind = metric === "$" ? "cost" : metric === "tok" ? "tok" : "req";
+  const { peak } = renderBarChart(svg, {
     idPrefix: "act",
-    mode: "stacked",
     count: buckets.length,
     series,
     W: 600,
     H: 224,
-    padTop: 8,
+    padTop: 12,
     padBottom: 4,
-    smooth: true,
-    headroom: 1.12,
+    niceScale: niceKind,
     duration: opts.duration ?? 360,
     unitKey: metric,
     formatValue: fmt,
