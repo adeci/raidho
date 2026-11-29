@@ -1510,7 +1510,7 @@ func TestHeadlineCacheAndInvalidation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if h1.Seq != 1 || h1.Today.Requests != 0 || h1.Month.Requests != 0 || !h1.Now.Equal(getNow()) {
+	if h1.Seq <= 0 || h1.Today.Requests != 0 || h1.Month.Requests != 0 || !h1.Now.Equal(getNow()) {
 		t.Fatalf("initial headline = %+v", h1)
 	}
 
@@ -1527,8 +1527,8 @@ func TestHeadlineCacheAndInvalidation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if ov.TotalsSeq != h1.Seq {
-		t.Fatalf("overview seq = %d, want %d", ov.TotalsSeq, h1.Seq)
+	if ov.TotalsSeq != h1.Seq || !ov.Now.Equal(getNow()) {
+		t.Fatalf("overview seq=%d now=%v, want seq=%d now=%v", ov.TotalsSeq, ov.Now, h1.Seq, getNow())
 	}
 
 	if err := led.Insert(ctx, Row{
@@ -1542,10 +1542,10 @@ func TestHeadlineCacheAndInvalidation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if h3.Seq != 2 || h3.Today.Requests != 1 || h3.Today.Attempts != 1 ||
+	if h3.Seq <= h1.Seq || h3.Today.Requests != 1 || h3.Today.Attempts != 1 ||
 		h3.Today.Input != 100 || h3.Today.CacheRead != 50 || h3.Today.Output != 20 ||
 		h3.Today.Unpriced != 1 || h3.Today.ScrubbedRequests != 1 {
-		t.Fatalf("after insert headline = %+v", h3)
+		t.Fatalf("after insert headline = %+v (prev seq=%d)", h3, h1.Seq)
 	}
 
 	// Retry attempt on same request_id keeps Requests=1 while Attempts=2.
@@ -1560,9 +1560,9 @@ func TestHeadlineCacheAndInvalidation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if h4.Seq != 3 || h4.Today.Requests != 1 || h4.Today.Attempts != 2 ||
+	if h4.Seq <= h3.Seq || h4.Today.Requests != 1 || h4.Today.Attempts != 2 ||
 		h4.Today.ScrubbedRequests != 1 || h4.TodayEvents.Overloaded != 1 {
-		t.Fatalf("after retry insert headline = %+v", h4)
+		t.Fatalf("after retry insert headline = %+v (prev seq=%d)", h4, h3.Seq)
 	}
 
 	ov, err = led.OverviewSpan(ctx, "6h")
@@ -1583,8 +1583,8 @@ func TestHeadlineCacheAndInvalidation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if h5.Seq != 4 || h5.Today.Unpriced != 0 || h5.Today.CostMicros != 1234 || h5.Month.CostMicros != 1234 {
-		t.Fatalf("after reprice headline = %+v", h5)
+	if h5.Seq <= h4.Seq || h5.Today.Unpriced != 0 || h5.Today.CostMicros != 1234 || h5.Month.CostMicros != 1234 {
+		t.Fatalf("after reprice headline = %+v (prev seq=%d)", h5, h4.Seq)
 	}
 
 	// No-op reprice preserves cache and seq.
@@ -1613,8 +1613,8 @@ func TestHeadlineCacheAndInvalidation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if h6.Seq != 5 || h6.Today.Requests != 2 || h6.Today.Attempts != 3 || h6.Today.CostMicros != 1734 {
-		t.Fatalf("after raw sql insert headline = %+v", h6)
+	if h6.Seq <= h5.Seq || h6.Today.Requests != 2 || h6.Today.Attempts != 3 || h6.Today.CostMicros != 1734 {
+		t.Fatalf("after raw sql insert headline = %+v (prev seq=%d)", h6, h5.Seq)
 	}
 
 	// Midnight rollover resets today while keeping month intact.
@@ -1623,9 +1623,30 @@ func TestHeadlineCacheAndInvalidation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if h7.Seq != 6 || h7.Today.Requests != 0 || h7.Today.Attempts != 0 || h7.TodayEvents != (Events{}) ||
+	if h7.Seq <= h6.Seq || h7.Today.Requests != 0 || h7.Today.Attempts != 0 || h7.TodayEvents != (Events{}) ||
 		h7.Month.Requests != 2 || h7.Month.Attempts != 3 || h7.Month.CostMicros != 1734 {
-		t.Fatalf("after midnight rollover headline = %+v", h7)
+		t.Fatalf("after midnight rollover headline = %+v (prev seq=%d)", h7, h6.Seq)
+	}
+
+	// Explicit Invalidate bumps seq.
+	led.Invalidate()
+	h8, err := led.Headline(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if h8.Seq <= h7.Seq {
+		t.Fatalf("Invalidate did not bump seq: %d <= %d", h8.Seq, h7.Seq)
+	}
+
+	// New ledger after restart starts with a strictly higher seq.
+	time.Sleep(2 * time.Millisecond)
+	led2 := New(st.DB(), getNow)
+	hRestart, err := led2.Headline(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hRestart.Seq <= h8.Seq {
+		t.Fatalf("restart seq not monotonic: %d <= %d", hRestart.Seq, h8.Seq)
 	}
 
 	var wg sync.WaitGroup
@@ -1639,7 +1660,7 @@ func TestHeadlineCacheAndInvalidation(t *testing.T) {
 				errs <- err
 				return
 			}
-			if h.Seq != h7.Seq || h.Month.Requests != 2 {
+			if h.Seq != h8.Seq || h.Month.Requests != 2 {
 				errs <- context.DeadlineExceeded
 			}
 		}()

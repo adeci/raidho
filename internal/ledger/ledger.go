@@ -59,7 +59,15 @@ type Ledger struct {
 }
 
 func New(db *sql.DB, now func() time.Time) *Ledger {
-	return &Ledger{db: db, now: now}
+	return &Ledger{
+		db:   db,
+		now:  now,
+		head: headlineCache{seq: time.Now().UnixMicro()},
+	}
+}
+
+func (l *Ledger) Invalidate() {
+	l.rev.Add(1)
 }
 
 func (l *Ledger) Insert(ctx context.Context, r Row) error {

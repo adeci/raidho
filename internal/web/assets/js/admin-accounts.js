@@ -110,10 +110,10 @@ function setRefreshAllMsg(text, tone = "", detail = "") {
 }
 
 function renderAccountsTable(res, ctx) {
-  if (!res || !ctx || $("#account-table form")) return;
+  if (!res || !ctx) return;
   const { act, status, refresh, onUnauthorized } = ctx;
   const el = $("#account-status");
-  const enrolled = (a, verb) => { status(el, `${verb} ${a.alias}.`, true); refresh(); };
+  const enrolled = (a, verb) => { status(el, `${verb} ${a.alias}.`, true); refresh(true); };
   const accounts = res.accounts.filter(a => a.kind !== "static");
   fill($("#account-table"), h("table.admin-accts",
     h("thead", h("tr", h("th", "account"), h("th", "login"), h("th", "state"), h("th", "quota"), h("th.n", { title: "when quota was last observed or polled" }, "checked"), h("th", "added"), h("th"))),
@@ -158,13 +158,13 @@ export const accountsView = {
     if (activeLoginExpires?.el?.isConnected) {
       activeLoginExpires.el.textContent = `, expires ${stamp(activeLoginExpires.at)}`;
     }
-    renderAccountsTable(lastAccountsRes, ctx || lastCtx);
+    if (!$("#account-table form")) renderAccountsTable(lastAccountsRes, ctx || lastCtx);
   },
-  async load(ctx, signal) {
+  async load(ctx, signal, force = false) {
     const { act, status, refresh, onUnauthorized } = ctx;
     lastCtx = ctx;
     const el = $("#account-status");
-    const enrolled = (a, verb) => { status(el, `${verb} ${a.alias}.`, true); refresh(); };
+    const enrolled = (a, verb) => { status(el, `${verb} ${a.alias}.`, true); refresh(true); };
     if (!wired) {
       wired = true;
       $("#enroll-kind").replaceWith(seg("kind", [["claude", "Claude"], ["codex", "ChatGPT"], ["grok", "Grok"]], kind, v => { kind = v; }));
@@ -203,7 +203,7 @@ export const accountsView = {
           setRefreshAllMsg(text, tone, detail);
           if (!ok) status(el, detail ? `${text}: ${detail.replace(/\n/g, "; ")}` : text, false);
           else status(el, "", true);
-          try { await refresh(); } catch {}
+          try { await refresh(true); } catch {}
         } finally {
           refreshAllBusy = false;
           btn.disabled = false;
@@ -211,7 +211,7 @@ export const accountsView = {
         }
       });
     }
-    if ($("#account-table form")) return null;
+    if (!force && $("#account-table form")) return null;
     const res = await get("/api/admin/accounts", { signal });
     if (signal?.aborted) return null;
     lastAccountsRes = res;

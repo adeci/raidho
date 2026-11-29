@@ -24,7 +24,7 @@ async function act(el, fn, done) {
     const res = (await fn()) ?? true;
     const ok = !(res && typeof res === "object" && (res.error || res.models_error));
     status(el, typeof done === "function" ? done(res) : done || "", ok);
-    await refresh();
+    await refresh(true);
     return res;
   } catch (e) {
     if (e.status === 401) showLogin("Session expired.");
@@ -38,7 +38,7 @@ const ctx = { status, act, refresh, onUnauthorized: () => showLogin("Session exp
 let timer = 0;
 let gen = 0;
 let ctrl = null;
-async function refresh() {
+async function refresh(force = false) {
   clearTimeout(timer);
   timer = 0;
   ctrl?.abort();
@@ -46,7 +46,7 @@ async function refresh() {
   const id = ++gen;
   const name = view();
   try {
-    const res = await VIEWS[name].load(ctx, ac.signal);
+    const res = await VIEWS[name].load(ctx, ac.signal, force);
     if (id !== gen) return;
     if (res) setServerTime(res);
   } catch (e) {
@@ -55,7 +55,7 @@ async function refresh() {
   }
   if (id === gen && !document.hidden && !$("#admin").hidden && name === view()) {
     clearTimeout(timer);
-    timer = setTimeout(refresh, EVERY[name]);
+    timer = setTimeout(() => refresh(), EVERY[name]);
   }
 }
 

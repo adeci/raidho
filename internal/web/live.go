@@ -87,16 +87,19 @@ func (s *Server) liveEvents(w http.ResponseWriter, r *http.Request) {
 		dirtySince  time.Time
 	)
 	flushTotals := func() bool {
-		dirtyTotals = false
-		dirtyCount = 0
-		dirtySince = time.Time{}
 		if s.Ledger == nil {
+			dirtyTotals = false
+			dirtyCount = 0
+			dirtySince = time.Time{}
 			return true
 		}
 		hl, err := s.Ledger.Headline(r.Context())
 		if err != nil {
 			return r.Context().Err() == nil
 		}
+		dirtyTotals = false
+		dirtyCount = 0
+		dirtySince = time.Time{}
 		if hl.Seq == lastTotalsSeq {
 			return true
 		}
@@ -132,6 +135,9 @@ func (s *Server) liveEvents(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 		case <-tick.C:
+			if dirtyTotals && !flushTotals() {
+				return
+			}
 			now := s.Now()
 			tz, tzAbbr := s.tzFields(now)
 			if !send(w, rc, "ping", LivePing{Now: now, TZ: tz, TZAbbr: tzAbbr}) {

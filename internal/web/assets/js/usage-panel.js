@@ -8,6 +8,8 @@ import { morphNumber } from "./morph.js";
 const BY_KEY = "raidho-usage-by";
 const METRIC_KEY = "raidho-usage-metric";
 const SPAN_KEY = "raidho-usage-span";
+const COLORS_KEY = "raidho-usage-colors";
+const COLOR_LRU_CAP = 64;
 
 const BY_OPTS = [["key", "by key"], ["model", "by model"]];
 const METRIC_OPTS = [["$", "$"], ["tok", "tok"], ["req", "req"]];
@@ -48,6 +50,54 @@ function loadChoice(key, valid, fallback) {
 
 function saveChoice(key, value) {
   try { localStorage.setItem(key, value); } catch {}
+}
+
+function makeColorBucket() {
+  return { slots: new Map(), map: new Map(), counts: new Array(SERIES_PALETTE.length).fill(0) };
+}
+
+function loadColorRegistry() {
+  const out = { key: makeColorBucket(), model: makeColorBucket() };
+  try {
+    const raw = localStorage.getItem(COLORS_KEY);
+    if (!raw) return out;
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object") return out;
+    for (const mode of ["key", "model"]) {
+      const entries = parsed[mode];
+      if (!Array.isArray(entries)) continue;
+      const bucket = out[mode];
+      for (const pair of entries.slice(-COLOR_LRU_CAP)) {
+        if (!Array.isArray(pair) || pair.length !== 2) continue;
+        const [name, slot] = pair;
+        if (typeof name !== "string" || !name) continue;
+        if (!Number.isInteger(slot) || slot < 0 || slot >= SERIES_PALETTE.length) continue;
+        if (bucket.slots.has(name)) {
+          bucket.counts[bucket.slots.get(name)]--;
+          bucket.slots.delete(name);
+        }
+        bucket.slots.set(name, slot);
+        bucket.map.set(name, SERIES_PALETTE[slot]);
+        bucket.counts[slot]++;
+      }
+    }
+  } catch {}
+  return out;
+}
+
+function saveColorRegistry(reg) {
+  try {
+    localStorage.setItem(COLORS_KEY, JSON.stringify({
+      key: [...reg.key.slots.entries()].slice(-COLOR_LRU_CAP),
+      model: [...reg.model.slots.entries()].slice(-COLOR_LRU_CAP),
+    }));
+  } catch {}
+}
+
+function attachSwapEnd(el) {
+  el.addEventListener("animationend", e => {
+    if (e.target === el) el.classList.remove("flame-swap");
+  }, { once: true });
 }
 
 function metricVal(row, metric) {
@@ -138,6 +188,10 @@ function normalizeVisualWeights(rawShares, floors) {
   if (n === 1) return [1];
   const floorSum = floors.reduce((a, b) => a + b, 0);
   if (floorSum >= 1) {
+    const shareSum = rawShares.reduce((a, b) => a + b, 0);
+    if (shareSum > 0) {
+      return floors.map((f, i) => 0.5 * (f / floorSum) + 0.5 * (rawShares[i] / shareSum));
+    }
     return floors.map(f => f / floorSum);
   }
   const locked = new Array(n).fill(false);
@@ -175,11 +229,24 @@ function normalizeVisualWeights(rawShares, floors) {
   return sum > 0 ? out.map(v => v / sum) : rawShares;
 }
 
-function foldTier1(groups, total, metric, trackW) {
+function isTinyHyst(sh, px, baseShare, basePx, label, prev) {
+  let shT = baseShare;
+  let pxT = basePx;
+  if (prev?.tail.has(label)) {
+    shT = baseShare * 1.2;
+    pxT = Math.ceil(basePx * 1.2);
+  } else if (prev?.head.has(label)) {
+    shT = baseShare * 0.8;
+    pxT = Math.floor(basePx * 0.8);
+  }
+  return sh < shT || px < pxT;
+}
+
+function foldTier1(groups, total, metric, trackW, prev = null) {
   if (groups.length < 3 || !total) return { head: groups, tail: [] };
   const isTiny = g => {
     const sh = metricVal(g, metric) / total;
-    return sh < 0.03 || sh * trackW < 28;
+    return isTinyHyst(sh, sh * trackW, 0.03, 28, g.label, prev);
   };
   let split = groups.length;
   while (split > 0 && isTiny(groups[split - 1])) split--;
@@ -188,11 +255,17 @@ function foldTier1(groups, total, metric, trackW) {
   return { head: groups.slice(0, split), tail: groups.slice(split) };
 }
 
-function foldOtherResidual(members, otherTotal, metric, pinLabel = null) {
-  if (members.length <= 8 || !otherTotal) return { head: members, more: [] };
+function foldOtherResidual(members, otherTotal, metric, trackW, pinLabel = null, prev = null) {
+  if (members.length < 3 || !otherTotal) return { head: members, more: [] };
+  const maxHead = Math.max(2, Math.floor(trackW / 28));
+  const isTiny = g => {
+    const sh = metricVal(g, metric) / otherTotal;
+    return isTinyHyst(sh, sh * trackW, 0.02, 28, g.label, prev);
+  };
   let split = members.length;
-  while (split > 0 && metricVal(members[split - 1], metric) / otherTotal < 0.02) split--;
-  if (split === 0) split = Math.max(1, Math.min(8, members.length - 2));
+  while (split > 0 && isTiny(members[split - 1])) split--;
+  if (split === 0) split = Math.max(1, Math.min(maxHead, 8, members.length - 2));
+  if (split > maxHead && members.length - maxHead >= 2) split = maxHead;
   if (members.length - split < 2) return { head: members, more: [] };
   let head = members.slice(0, split);
   let more = members.slice(split);
@@ -210,14 +283,14 @@ function foldOtherResidual(members, otherTotal, metric, pinLabel = null) {
   return { head, more };
 }
 
-function foldTier2Unzoomed(children, childSum, metric, parentPx) {
+function foldTier2Unzoomed(children, childSum, metric, parentPx, prev = null) {
   if (children.length < 2 || !childSum) return { mode: "items", head: children, tail: [] };
-  if (children.every(c => (metricVal(c, metric) / childSum) * parentPx < 22)) {
+  if (parentPx < 100 || children.every(c => (metricVal(c, metric) / childSum) * parentPx < 22)) {
     return { mode: "summary", head: [], tail: children };
   }
   const isTiny = c => {
     const sp = metricVal(c, metric) / childSum;
-    return sp < 0.04 || sp * parentPx < 22;
+    return isTinyHyst(sp, sp * parentPx, 0.04, 22, c.label, prev);
   };
   let split = children.length;
   while (split > 0 && isTiny(children[split - 1])) split--;
@@ -226,11 +299,11 @@ function foldTier2Unzoomed(children, childSum, metric, parentPx) {
   return { mode: "items", head: children.slice(0, split), tail: children.slice(split) };
 }
 
-function foldTier2Zoomed(children, childSum, metric, trackW) {
+function foldTier2Zoomed(children, childSum, metric, trackW, prev = null) {
   if (children.length < 2 || !childSum) return { head: children, tail: [] };
   const isTiny = c => {
     const sp = metricVal(c, metric) / childSum;
-    return sp < 0.025 || sp * trackW < 24;
+    return isTinyHyst(sp, sp * trackW, 0.025, 24, c.label, prev);
   };
   let split = children.length;
   while (split > 0 && isTiny(children[split - 1])) split--;
@@ -337,10 +410,8 @@ export class UsagePanel {
     this.zoom = null;
     this.data = null;
 
-    this.colorRegistry = {
-      key: { map: new Map(), counts: new Array(SERIES_PALETTE.length).fill(0) },
-      model: { map: new Map(), counts: new Array(SERIES_PALETTE.length).fill(0) },
-    };
+    this.colorRegistry = loadColorRegistry();
+    this.foldMemory = new Map();
 
     this.flameCache = null;
     this.hasRenderedFlame = false;
@@ -349,6 +420,7 @@ export class UsagePanel {
     this.scrollTableToFocus = false;
     this.flameW = Math.round(this.flameEl.clientWidth || 0);
     this.flameResizeRaf = 0;
+    this.flameAnimRestoreRaf = 0;
     this.lastPlan = null;
 
     this.tableCache = null;
@@ -399,15 +471,16 @@ export class UsagePanel {
     this.updateMoreLink();
 
     document.addEventListener("keydown", e => {
+      if (e.defaultPrevented || e.isComposing) return;
       if (e.key !== "Escape" || (!this.focus && !this.zoom)) return;
       if ($('[data-view="overview"]')?.hidden) return;
-      if (e.target?.closest?.("input, textarea, select")) return;
+      if (e.target?.closest?.("input, textarea, select, [contenteditable]")) return;
       this.stepBack();
     });
 
     this.flameRO = typeof ResizeObserver !== "undefined"
-      ? new ResizeObserver(entries => {
-        const w = Math.round(entries[0]?.contentRect?.width ?? this.flameEl.clientWidth ?? 0);
+      ? new ResizeObserver(() => {
+        const w = Math.round(this.flameEl.clientWidth || 0);
         if (!w || w === this.flameW) return;
         this.flameW = w;
         if (this.flameResizeRaf) return;
@@ -635,38 +708,88 @@ export class UsagePanel {
   colorMap(sorted) {
     const by = this.data?.by || this.by;
     const reg = this.colorRegistry[by] || this.colorRegistry.key;
-    const unseen = [];
+    const activeOrder = [];
     const seenBatch = new Set();
     for (const it of sorted) {
-      if (!reg.map.has(it.key) && !seenBatch.has(it.key)) {
+      if (!seenBatch.has(it.key)) {
         seenBatch.add(it.key);
-        unseen.push(it.key);
+        activeOrder.push(it.key);
       }
     }
     if (by === "key" && Array.isArray(this.data?.flame)) {
       for (const g of this.data.flame) {
-        if (!reg.map.has(g.label) && !seenBatch.has(g.label)) {
+        if (!seenBatch.has(g.label)) {
           seenBatch.add(g.label);
-          unseen.push(g.label);
+          activeOrder.push(g.label);
         }
+      }
+    }
+    const activeCounts = new Array(SERIES_PALETTE.length).fill(0);
+    const unseen = [];
+    let dirty = false;
+    for (const name of activeOrder) {
+      if (reg.slots.has(name)) {
+        const slot = reg.slots.get(name);
+        activeCounts[slot]++;
+        reg.slots.delete(name);
+        reg.slots.set(name, slot);
+      } else {
+        unseen.push(name);
       }
     }
     if (unseen.length) {
-      unseen.sort(cmpStr);
+      dirty = true;
       for (const name of unseen) {
-        let minCount = reg.counts[0];
-        for (let i = 1; i < reg.counts.length; i++) {
-          if (reg.counts[i] < minCount) minCount = reg.counts[i];
+        const start = fnv1a(name) % SERIES_PALETTE.length;
+        let bestSlot = start;
+        let bestActive = activeCounts[start];
+        let bestGlobal = reg.counts[start];
+        for (let step = 1; step < SERIES_PALETTE.length; step++) {
+          const slot = (start + step) % SERIES_PALETTE.length;
+          const ac = activeCounts[slot];
+          const gc = reg.counts[slot];
+          if (ac < bestActive || (ac === bestActive && gc < bestGlobal)) {
+            bestSlot = slot;
+            bestActive = ac;
+            bestGlobal = gc;
+          }
         }
-        let slot = fnv1a(name) % SERIES_PALETTE.length;
-        while (reg.counts[slot] !== minCount) {
-          slot = (slot + 1) % SERIES_PALETTE.length;
-        }
-        reg.counts[slot]++;
-        reg.map.set(name, SERIES_PALETTE[slot]);
+        activeCounts[bestSlot]++;
+        reg.counts[bestSlot]++;
+        reg.slots.set(name, bestSlot);
+        reg.map.set(name, SERIES_PALETTE[bestSlot]);
       }
     }
+    const memCap = Math.max(COLOR_LRU_CAP, seenBatch.size);
+    while (reg.slots.size > memCap) {
+      const oldest = reg.slots.keys().next().value;
+      if (oldest === undefined) break;
+      const oldSlot = reg.slots.get(oldest);
+      reg.slots.delete(oldest);
+      reg.map.delete(oldest);
+      reg.counts[oldSlot]--;
+      dirty = true;
+    }
+    if (dirty) saveColorRegistry(this.colorRegistry);
     return reg.map;
+  }
+
+  foldKey(zoomKey) {
+    const by = this.data?.by || this.by;
+    const span = this.data?.span || this.span;
+    return `${by}|${this.metric}|${span}|${zoomKey}`;
+  }
+
+  rememberFold(key, head, tail) {
+    this.foldMemory.delete(key);
+    this.foldMemory.set(key, {
+      head: new Set(head.map(x => x.label)),
+      tail: new Set(tail.map(x => x.label)),
+    });
+    if (this.foldMemory.size > 128) {
+      const oldest = this.foldMemory.keys().next().value;
+      if (oldest !== undefined) this.foldMemory.delete(oldest);
+    }
   }
 
   computePlan() {
@@ -687,7 +810,9 @@ export class UsagePanel {
       childrenByLabel.set(g.label, kids);
     }
 
-    const { head: rootHead, tail: rootOther } = foldTier1(groups, total, metric, trackW);
+    const rootKey = this.foldKey("root");
+    const { head: rootHead, tail: rootOther } = foldTier1(groups, total, metric, trackW, this.foldMemory.get(rootKey));
+    if (groups.length && total) this.rememberFold(rootKey, rootHead, rootOther);
     const rootOtherLabels = new Set(rootOther.map(g => g.label));
     const rootOtherChildModels = new Set();
     for (const g of rootOther) {
@@ -700,7 +825,9 @@ export class UsagePanel {
       if (childOtherCache.has(label)) return childOtherCache.get(label);
       const kids = childrenByLabel.get(label) || [];
       const sum = kids.reduce((acc, c) => acc + metricVal(c, metric), 0);
-      const { head, tail } = foldTier2Zoomed(kids, sum, metric, trackW);
+      const zKey = this.foldKey(`z:${label}`);
+      const { head, tail } = foldTier2Zoomed(kids, sum, metric, trackW, this.foldMemory.get(zKey));
+      if (kids.length && sum) this.rememberFold(zKey, head, tail);
       const res = { kids, sum, head, tail, labels: new Set(tail.map(c => c.label)) };
       childOtherCache.set(label, res);
       return res;
@@ -755,7 +882,16 @@ export class UsagePanel {
       } else {
         const inOther = plan.rootOtherLabels.has(this.zoom.label);
         let childOther = !!this.zoom.childOther;
-        if (childOther) {
+        const f = this.focus;
+        const focusedChild = (by === "key" && f?.kind === "leaf" && f.parent === this.zoom.label)
+          ? f.model
+          : (by === "model" && f?.kind === "item" && (grp.children || []).some(c => c.label === f.key))
+            ? f.key
+            : null;
+        if (focusedChild) {
+          const co = plan.zoomedChildOtherFor(this.zoom.label);
+          childOther = co.tail.length >= 2 && co.labels.has(focusedChild);
+        } else if (childOther) {
           const co = plan.zoomedChildOtherFor(this.zoom.label);
           if (co.tail.length < 2) {
             childOther = false;
@@ -952,7 +1088,9 @@ export class UsagePanel {
     // Build Tier 1 entries for the active viewMode ("root" or "other").
     const entries = [];
     if (inOtherView) {
-      const { head, more } = foldOtherResidual(plan.rootOther, plan.rootOtherTotal, metric, activeGroupLabel);
+      const oKey = this.foldKey("other");
+      const { head, more } = foldOtherResidual(plan.rootOther, plan.rootOtherTotal, metric, trackW, activeGroupLabel, this.foldMemory.get(oKey));
+      if (plan.rootOther.length && plan.rootOtherTotal) this.rememberFold(oKey, head, more);
       for (const g of head) {
         entries.push({
           key: `g:${g.label}`,
@@ -1055,21 +1193,36 @@ export class UsagePanel {
         recs.push(rec);
         return groupEl;
       });
-      const swapCls = wasRendered && shouldSwap && !reducedMotion() ? "flame-swap" : null;
-      const track = h("div.flame-track", { class: swapCls }, groupNodes);
+      const swap = wasRendered && shouldSwap && !reducedMotion();
+      const track = h("div.flame-track", { class: swap ? "flame-swap" : null }, groupNodes);
+      if (swap) attachSwapEnd(track);
       this.flameCache = { sig, track, recs };
     }
 
     const { track, recs } = this.flameCache;
-    if (!rebuilt && !reducedMotion() && !track.classList.contains("flame-anim")) {
-      track.classList.remove("flame-swap");
+    if (opts.fromResize) {
+      track.classList.remove("flame-anim");
+      if (this.flameAnimRestoreRaf) cancelAnimationFrame(this.flameAnimRestoreRaf);
+      this.flameAnimRestoreRaf = requestAnimationFrame(() => {
+        this.flameAnimRestoreRaf = 0;
+        if (!reducedMotion() && this.flameCache?.track === track) {
+          track.classList.add("flame-anim");
+        }
+      });
+    } else if (!rebuilt && !reducedMotion() && !track.classList.contains("flame-anim")) {
+      if (this.flameAnimRestoreRaf) {
+        cancelAnimationFrame(this.flameAnimRestoreRaf);
+        this.flameAnimRestoreRaf = 0;
+      }
       track.classList.add("flame-anim");
       void track.offsetWidth;
     }
 
     const innerTrackW = Math.max(1, trackW - entries.length * 2);
     const rawViewShares = entries.map(e => (viewTotal > 0 ? metricVal(e.g, metric) / viewTotal : 0));
-    const t1Floors = entries.map(e => (e.isOther ? 36 / innerTrackW : 14 / innerTrackW));
+    const t1Floors = entries.map(e => (e.isOther
+      ? Math.min(36 / innerTrackW, 0.30)
+      : Math.min(14 / innerTrackW, 0.15)));
     const visWeights = normalizeVisualWeights(rawViewShares, t1Floors);
     const f = this.focus;
 
@@ -1092,6 +1245,14 @@ export class UsagePanel {
       rec.isCollapsed = isCollapsed;
       rec.groupEl.style.flexGrow = isCollapsed ? "0" : isZoomedTarget ? "1" : String(visWeight);
       rec.groupEl.classList.toggle("is-collapsed", isCollapsed);
+      if (isCollapsed) {
+        if (typeof document !== "undefined" && rec.groupEl.contains(document.activeElement)) {
+          document.activeElement.blur();
+        }
+        rec.groupEl.setAttribute("aria-hidden", "true");
+      } else {
+        rec.groupEl.removeAttribute("aria-hidden");
+      }
 
       const gFocused = kind === "other"
         ? f?.kind === "other"
@@ -1233,7 +1394,13 @@ export class UsagePanel {
     if (inChildOther) {
       const tail = plan.zoomedChildOther;
       const tailSum = plan.zoomedChildOtherSum;
-      for (const c of tail) {
+      const pinChild = (by === "key" && this.focus?.kind === "leaf" && this.focus.parent === g.label)
+        ? this.focus.model
+        : (by === "model" && this.focus?.kind === "item" ? this.focus.key : null);
+      const coKey = this.foldKey(`co:${g.label}`);
+      const { head, more } = foldOtherResidual(tail, tailSum, metric, targetGroupPx, pinChild, this.foldMemory.get(coKey));
+      if (tail.length && tailSum) this.rememberFold(coKey, head, more);
+      for (const c of head) {
         const cVal = metricVal(c, metric);
         childSpecs.push({
           key: `co:${c.label}`,
@@ -1245,6 +1412,21 @@ export class UsagePanel {
           rawShareTotal: cVal / total,
           isOther: false,
           isPassive: false,
+        });
+      }
+      if (more.length) {
+        const agg = aggregateChildren(more, `more (${more.length})`);
+        const oVal = metricVal(agg, metric);
+        childSpecs.push({
+          key: `co-more:${more.length}`,
+          kind: "childMore",
+          c: agg,
+          name: agg.label,
+          rawShareView: tailSum > 0 ? oVal / tailSum : 0,
+          rawShareParent: oVal / childSum,
+          rawShareTotal: oVal / total,
+          isOther: true,
+          isPassive: true,
         });
       }
     } else if (isZoomedTarget) {
@@ -1293,8 +1475,10 @@ export class UsagePanel {
         isPassive: true,
       });
     } else {
-      const folded = foldTier2Unzoomed(children, childSum, metric, targetGroupPx);
+      const uKey = this.foldKey(`u:${g.label}`);
+      const folded = foldTier2Unzoomed(children, childSum, metric, targetGroupPx, this.foldMemory.get(uKey));
       if (folded.mode === "summary") {
+        this.foldMemory.delete(uKey);
         const agg = aggregateChildren(folded.tail, `${folded.tail.length} models`);
         const oVal = metricVal(agg, metric);
         childSpecs.push({
@@ -1309,6 +1493,7 @@ export class UsagePanel {
           isPassive: false,
         });
       } else {
+        this.rememberFold(uKey, folded.head, folded.tail);
         for (const c of folded.head) {
           const cVal = metricVal(c, metric);
           childSpecs.push({
@@ -1369,8 +1554,7 @@ export class UsagePanel {
         rec.childrenEl.classList.remove("flame-swap");
         void rec.childrenEl.offsetWidth;
         rec.childrenEl.classList.add("flame-swap");
-      } else {
-        rec.childrenEl.classList.remove("flame-swap");
+        attachSwapEnd(rec.childrenEl);
       }
     }
 
@@ -1378,7 +1562,9 @@ export class UsagePanel {
     const tightChildren = nChildren > 1 && targetGroupPx < nChildren * 6;
     rec.childrenEl.classList.toggle("tight", tightChildren);
     const childTrackPx = Math.max(1, targetGroupPx - (tightChildren ? 0 : Math.max(0, nChildren - 1) * 2));
-    const cFloors = childSpecs.map(sp => (sp.isOther ? 32 / childTrackPx : 10 / childTrackPx));
+    const cFloors = childSpecs.map(sp => (sp.isOther
+      ? Math.min(32 / childTrackPx, 0.30)
+      : Math.min(10 / childTrackPx, 0.15)));
     const cWeights = normalizeVisualWeights(childSpecs.map(sp => sp.rawShareView), cFloors);
     const f = this.focus;
     const cParentOnly = (by === "key" && f?.kind === "item" && f.key === g.label)
@@ -1415,6 +1601,8 @@ export class UsagePanel {
             : (!!f && !cFocused);
       } else if (cKind === "childOther") {
         cDim = !!f && !cParentOnly;
+      } else if (cKind === "childMore") {
+        cDim = !!f && !cAllChildOther;
       } else {
         cFocused = !isZoomedTarget && cParentOnly;
         cDim = !isZoomedTarget && !!f && !cFocused;
@@ -1445,12 +1633,13 @@ export class UsagePanel {
 
       let tipMembers = null;
       let moreCount = 0;
-      if (cKind === "summary" || cKind === "unzoomedOther" || cKind === "childOther") {
-        const limit = cKind === "childOther" ? 8 : 6;
+      if (cKind === "summary" || cKind === "unzoomedOther" || cKind === "childOther" || cKind === "childMore") {
+        const limit = cKind === "childOther" || cKind === "childMore" ? 8 : 6;
+        const denom = cKind === "childMore" ? plan.zoomedChildOtherSum : childSum;
         tipMembers = c.members.slice(0, limit).map(m => ({
           name: shortLeafLabel(m),
           color: modelShade(m, g.upstream || g.label),
-          val: pct1(childSum > 0 ? metricVal(m, metric) / childSum : 0),
+          val: pct1(denom > 0 ? metricVal(m, metric) / denom : 0),
         }));
         moreCount = Math.max(0, c.members.length - limit);
       }

@@ -1753,7 +1753,7 @@ func TestLiveTotals(t *testing.T) {
 	if err := json.Unmarshal([]byte(data), &snap); err != nil {
 		t.Fatalf("decode snapshot: %v", err)
 	}
-	if snap.Today == nil || snap.Month == nil || snap.TotalsSeq != ov0.TotalsSeq ||
+	if snap.Today == nil || snap.Month == nil || snap.TotalsSeq <= 0 || snap.TotalsSeq != ov0.TotalsSeq ||
 		snap.Today.Requests != 1 || snap.Today.Input != 50 || snap.Today.Output != 10 || snap.Today.CostMicros != 1000 {
 		t.Fatalf("snapshot totals = %+v (overview seq=%d)", snap, ov0.TotalsSeq)
 	}
@@ -1781,7 +1781,7 @@ func TestLiveTotals(t *testing.T) {
 		t.Fatalf("decode totals: %v", err)
 	}
 	ov1 := decode[OverviewResponse](t, e.do(call{method: "GET", path: "/api/overview"}))
-	if tot.TotalsSeq != snap.TotalsSeq+1 || tot.TotalsSeq != ov1.TotalsSeq ||
+	if tot.TotalsSeq <= snap.TotalsSeq || tot.TotalsSeq != ov1.TotalsSeq ||
 		tot.Today.Requests != 2 || tot.Today.Attempts != 2 || tot.Today.ScrubbedRequests != 1 ||
 		tot.Today.Input != 150 || tot.Today.CacheRead != 300 || tot.Today.Output != 50 ||
 		tot.Today.CostMicros != 2500 || tot.Month.CostMicros != 2500 {
@@ -1806,7 +1806,7 @@ func TestLiveTotals(t *testing.T) {
 	if err := json.Unmarshal([]byte(data), &tot); err != nil {
 		t.Fatalf("decode retry totals: %v", err)
 	}
-	if tot.Today.Requests != 2 || tot.Today.Attempts != 3 || tot.TotalsSeq != ov1.TotalsSeq+1 {
+	if tot.Today.Requests != 2 || tot.Today.Attempts != 3 || tot.TotalsSeq <= ov1.TotalsSeq {
 		t.Fatalf("retry totals = %+v", tot)
 	}
 
@@ -2248,6 +2248,9 @@ func TestTimezoneResponses(t *testing.T) {
 			gotTotals = true
 		}
 	}
+	cancel()
+	resp.Body.Close()
+	srv.Close()
 
 	// Literal "Local" is never emitted as tz.
 	e.server.TZ = "Local"
@@ -2259,5 +2262,20 @@ func TestTimezoneResponses(t *testing.T) {
 	m := decode[map[string]any](t, w)
 	if m["tz"] == "Local" {
 		t.Fatalf("overview leaked literal Local tz: %v", m)
+	}
+
+	// Overview response now and tz_abbr come from OverviewSpan's headline instant.
+	e.server.TZ = "America/New_York"
+	winter := time.Date(2026, 1, 15, 23, 59, 59, 0, ny)
+	summer := time.Date(2026, 7, 15, 12, 0, 0, 0, ny)
+	e.server.Ledger = ledger.New(e.server.Store.DB(), func() time.Time { return winter })
+	setNow(summer)
+	w = e.do(call{method: "GET", path: "/api/overview"})
+	if w.Code != 200 {
+		t.Fatalf("overview consistent now: %d", w.Code)
+	}
+	ovNow := decode[OverviewResponse](t, w)
+	if !ovNow.Now.Equal(winter) || ovNow.TZAbbr != "EST" {
+		t.Fatalf("overview now=%v abbr=%q, want %v / EST", ovNow.Now, ovNow.TZAbbr, winter)
 	}
 }

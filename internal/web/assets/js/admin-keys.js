@@ -315,7 +315,7 @@ let lastStats = null;
 let lastAct = null;
 
 function renderKeysTable(res, act) {
-  if (!res || $("#key-table form")) return;
+  if (!res) return;
   const el = $("#key-status");
   const list = Array.isArray(res?.keys) ? res.keys : [];
   const active = list.filter(k => !k.revoked_at);
@@ -360,9 +360,9 @@ function renderKeysTable(res, act) {
 export const keysView = {
   redrawTimes(ctx) {
     if (lastStats) renderCaptureStats(lastStats);
-    renderKeysTable(lastKeys, ctx?.act || lastAct);
+    if (!$("#key-table form")) renderKeysTable(lastKeys, ctx?.act || lastAct);
   },
-  async load({ act }, signal) {
+  async load({ act }, signal, force = false) {
     lastAct = act;
     const el = $("#key-status");
     if (!wired) {
@@ -387,7 +387,7 @@ export const keysView = {
         }
       });
     }
-    if ($("#key-table form")) return null;
+    if (!force && $("#key-table form")) return null;
     const [res, stats, scrubStats] = await Promise.all([
       get("/api/admin/keys", { signal }),
       get("/api/admin/captures/stats", { signal }).catch(() => null),

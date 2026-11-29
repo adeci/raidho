@@ -54,16 +54,16 @@ function validTZ(tz) {
 export function setServerTime(res) {
   if (!res || typeof res !== "object") return;
   if (res.now) setServerNow(res.now);
+  if (!("tz" in res) && !("tz_abbr" in res)) return;
   let changed = false;
-  if (typeof res.tz === "string" && res.tz) {
-    const nextTZ = validTZ(res.tz);
-    if (nextTZ && nextTZ !== serverTZ) {
-      serverTZ = nextTZ;
-      changed = true;
-    }
+  const nextTZ = typeof res.tz === "string" ? validTZ(res.tz) : "";
+  const nextAbbr = nextTZ && typeof res.tz_abbr === "string" ? res.tz_abbr : "";
+  if (nextTZ !== serverTZ) {
+    serverTZ = nextTZ;
+    changed = true;
   }
-  if (typeof res.tz_abbr === "string" && res.tz_abbr && res.tz_abbr !== serverTZAbbr) {
-    serverTZAbbr = res.tz_abbr;
+  if (nextAbbr !== serverTZAbbr) {
+    serverTZAbbr = nextAbbr;
     changed = true;
   }
   if (changed) {
@@ -255,12 +255,21 @@ function tzOffsetMS(utcMS) {
 export function zonedDate(y, mo, d, H = 0, M = 0, S = 0) {
   if (!serverTZ) return new Date(y, mo, d, H, M, S, 0);
   const target = Date.UTC(y, mo, d, H, M, S, 0);
-  const o1 = tzOffsetMS(target);
-  const g1 = target - o1;
-  const o2 = tzOffsetMS(g1);
-  if (o2 === o1) return new Date(g1);
-  const g2 = target - o2;
-  return new Date(tzOffsetMS(g2) === o2 ? g2 : Math.max(g1, g2));
+  const guess = target - tzOffsetMS(target);
+  let best = Infinity;
+  const seen = new Set();
+  for (const probe of [guess - 7200e3, guess - 3600e3, guess, guess + 3600e3]) {
+    const off = tzOffsetMS(probe);
+    if (seen.has(off)) continue;
+    seen.add(off);
+    const cand = target - off;
+    const p = zonedParts(cand);
+    if (p.y === y && p.mo === mo && p.d === d && p.H === H && p.M === M && p.S === S && cand < best) {
+      best = cand;
+    }
+  }
+  if (best !== Infinity) return new Date(best);
+  return new Date(Math.max(guess, target - tzOffsetMS(guess)));
 }
 
 // parseTimestamp parses 24h ("YYYY-MM-DD HH:MM[:SS]") and 12h ("YYYY-MM-DD h:MM[:SS] AM/PM") in serverTZ.

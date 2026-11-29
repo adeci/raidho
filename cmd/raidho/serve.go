@@ -49,6 +49,7 @@ type config struct {
 	scrubConfig          string
 	tz                   string
 	tzLoc                *time.Location
+	tzWarn               string
 
 	adminPasswordHash string
 	adminTokenHash    string
@@ -148,7 +149,7 @@ Environment only:
 		return config{}, errors.New("capture-max-gb must be non-negative")
 	}
 	var err error
-	if c.tz, c.tzLoc, err = resolveTimezone(rawTZ, getenv("TZ"), os.Readlink, os.ReadFile); err != nil {
+	if c.tz, c.tzLoc, c.tzWarn, err = resolveTimezone(rawTZ, getenv("TZ"), os.Readlink, os.ReadFile); err != nil {
 		return config{}, err
 	}
 	if c.adminPasswordHash, err = loadSecret(getenv, "RAIDHO_ADMIN_PASSWORD_HASH", "admin_password_hash"); err != nil {
@@ -282,22 +283,27 @@ func resolveTimezone(
 	explicit, envTZ string,
 	readlink func(string) (string, error),
 	readFile func(string) ([]byte, error),
-) (string, *time.Location, error) {
+) (string, *time.Location, string, error) {
 	if raw := strings.TrimSpace(explicit); raw != "" {
 		loc, err := time.LoadLocation(raw)
 		if err != nil {
-			return "", nil, fmt.Errorf("tz %q: %w", raw, err)
+			return "", nil, "", fmt.Errorf("tz %q: %w", raw, err)
 		}
-		return canonicalTZ(loc), loc, nil
+		return canonicalTZ(loc), loc, "", nil
 	}
+	var warn string
 	if raw := strings.TrimSpace(envTZ); raw != "" {
 		cand := strings.TrimPrefix(raw, ":")
 		if z := zoneFromPath(cand); z != "" {
 			cand = z
 		}
-		if cand != "" && cand != "Local" {
+		if cand == "" {
+			warn = fmt.Sprintf("ignoring invalid TZ=%q", raw)
+		} else if cand != "Local" {
 			if loc, err := time.LoadLocation(cand); err == nil {
-				return canonicalTZ(loc), loc, nil
+				return canonicalTZ(loc), loc, "", nil
+			} else {
+				warn = fmt.Sprintf("ignoring invalid TZ=%q: %v", raw, err)
 			}
 		}
 	}
@@ -305,7 +311,7 @@ func resolveTimezone(
 		if link, err := readlink("/etc/localtime"); err == nil {
 			if z := zoneFromPath(link); z != "" && z != "Local" {
 				if loc, err := time.LoadLocation(z); err == nil {
-					return canonicalTZ(loc), loc, nil
+					return canonicalTZ(loc), loc, warn, nil
 				}
 			}
 		}
@@ -314,12 +320,12 @@ func resolveTimezone(
 		if b, err := readFile("/etc/timezone"); err == nil {
 			if z := strings.TrimSpace(string(b)); z != "" && z != "Local" {
 				if loc, err := time.LoadLocation(z); err == nil {
-					return canonicalTZ(loc), loc, nil
+					return canonicalTZ(loc), loc, warn, nil
 				}
 			}
 		}
 	}
-	return canonicalTZ(time.Local), time.Local, nil
+	return canonicalTZ(time.Local), time.Local, warn, nil
 }
 
 func serve(ctx context.Context, args []string) error {
@@ -330,7 +336,16 @@ func serve(ctx context.Context, args []string) error {
 		}
 		return err
 	}
+	loc := cfg.tzLoc
+	if loc == nil {
+		loc = time.Local
+	}
+	time.Local = loc
+	now := func() time.Time { return time.Now().In(loc) }
 	log := slog.New(slog.NewJSONHandler(os.Stderr, nil))
+	if cfg.tzWarn != "" {
+		log.Warn(cfg.tzWarn, "fallback_tz", cfg.tz)
+	}
 	if err := os.MkdirAll(cfg.stateDir, 0o700); err != nil {
 		return fmt.Errorf("state dir: %w", err)
 	}
@@ -340,12 +355,6 @@ func serve(ctx context.Context, args []string) error {
 	}
 	defer st.Close()
 
-	loc := cfg.tzLoc
-	if loc == nil {
-		loc = time.Local
-	}
-	time.Local = loc
-	now := func() time.Time { return time.Now().In(loc) }
 	reg := metrics.New()
 	capStore, err := capture.Open(ctx, filepath.Join(cfg.stateDir, "captures.db"), capture.Options{
 		Log:    log,
@@ -440,7 +449,7 @@ func serve(ctx context.Context, args []string) error {
 	var loops sync.WaitGroup
 	loops.Go(func() { refreshLoop(loopCtx, log, cat, pr, led, px.Cost) })
 	loops.Go(func() {
-		upkeepLoop(loopCtx, log, st, capStore, pl, cfg.retentionDays, cfg.captureRetentionDays, cfg.captureMaxGB, now)
+		upkeepLoop(loopCtx, log, st, capStore, pl, led, cfg.retentionDays, cfg.captureRetentionDays, cfg.captureMaxGB, now)
 	})
 	// The store must outlive active handlers, background loops, and pending
 	// pool state writes (one may be committing a rotated refresh token).
@@ -622,6 +631,7 @@ func upkeepLoop(
 	st *store.Store,
 	capStore *capture.Store,
 	pl *pool.Pool,
+	led *ledger.Ledger,
 	retentionDays, capRetentionDays int,
 	capMaxGB float64,
 	now func() time.Time,
@@ -631,6 +641,9 @@ func upkeepLoop(
 		if err != nil {
 			log.Error("prune ledger", "err", err)
 		} else if n > 0 {
+			if led != nil {
+				led.Invalidate()
+			}
 			log.Info("pruned ledger", "rows", n)
 		}
 		if capStore != nil && (capRetentionDays > 0 || capMaxGB > 0) {

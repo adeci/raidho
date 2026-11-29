@@ -758,6 +758,9 @@ svg.spline-morphing stop { transition: stop-color 240ms ease; }
 .flame-cell .fl-dot { flex: none; width: 6px; height: 6px; border-radius: 50%; }
 .flame-cell .fl-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .flame-cell .fl-sep, .flame-cell .fl-pct { flex: none; color: var(--muted); font-weight: 400; }
+.flame-cell.is-zoom .fl-name { flex: 0 1 auto; }
+.flame-cell.is-zoom .fl-meta { flex: 0 999 auto; min-width: 0; overflow: hidden; }
+.flame-cell.is-zoom .fl-pct { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .flame-empty-sub { flex: 1; height: 33px; border-radius: 3px; background: var(--rule-soft); opacity: .45; }
 
 .usage-split {

@@ -511,9 +511,15 @@ func TestUpkeepLoopUsesInjectedClock(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// Warm headline cache before prune so we can verify invalidation.
+	hBefore, err := led.Headline(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+
 	done := make(chan struct{})
 	go func() {
-		upkeepLoop(ctx, log, st, capStore, pl, 30, 30, 0, func() time.Time { return fakeNow })
+		upkeepLoop(ctx, log, st, capStore, pl, led, 30, 30, 0, func() time.Time { return fakeNow })
 		close(done)
 	}()
 
@@ -537,6 +543,13 @@ func TestUpkeepLoopUsesInjectedClock(t *testing.T) {
 			}
 			cancel()
 			<-done
+			hAfter, err := led.Headline(context.Background())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if hAfter.Seq <= hBefore.Seq {
+				t.Fatalf("prune did not invalidate headline cache: before=%d after=%d", hBefore.Seq, hAfter.Seq)
+			}
 			return
 		}
 		time.Sleep(10 * time.Millisecond)
@@ -712,7 +725,7 @@ func TestUpkeepLoopBootPoll(t *testing.T) {
 
 	done := make(chan struct{})
 	go func() {
-		upkeepLoop(ctx, log, st, nil, pl, 30, 0, 0, clock)
+		upkeepLoop(ctx, log, st, nil, pl, nil, 30, 0, 0, clock)
 		close(done)
 	}()
 
@@ -923,28 +936,35 @@ func TestParseConfigTimezone(t *testing.T) {
 		noLink := func(string) (string, error) { return "", os.ErrNotExist }
 		noFile := func(string) ([]byte, error) { return nil, os.ErrNotExist }
 
-		tz, loc, err := resolveTimezone("", "", func(string) (string, error) {
+		tz, loc, warn, err := resolveTimezone("", "", func(string) (string, error) {
 			return "/nix/store/abc-tzdata/share/zoneinfo/America/New_York", nil
 		}, noFile)
-		if err != nil || tz != "America/New_York" || loc.String() != "America/New_York" {
-			t.Fatalf("localtime detect: tz=%q loc=%v err=%v", tz, loc, err)
+		if err != nil || warn != "" || tz != "America/New_York" || loc.String() != "America/New_York" {
+			t.Fatalf("localtime detect: tz=%q loc=%v warn=%q err=%v", tz, loc, warn, err)
 		}
 
-		tz, loc, err = resolveTimezone("", "", noLink, func(string) ([]byte, error) {
+		tz, loc, warn, err = resolveTimezone("", "", noLink, func(string) ([]byte, error) {
 			return []byte("Asia/Tokyo\n"), nil
 		})
-		if err != nil || tz != "Asia/Tokyo" || loc.String() != "Asia/Tokyo" {
-			t.Fatalf("/etc/timezone detect: tz=%q loc=%v err=%v", tz, loc, err)
+		if err != nil || warn != "" || tz != "Asia/Tokyo" || loc.String() != "Asia/Tokyo" {
+			t.Fatalf("/etc/timezone detect: tz=%q loc=%v warn=%q err=%v", tz, loc, warn, err)
 		}
 
-		tz, loc, err = resolveTimezone("Local", "", noLink, noFile)
-		if err != nil || tz == "Local" || loc != time.Local {
-			t.Fatalf("Local explicit: tz=%q loc=%v err=%v", tz, loc, err)
+		tz, loc, warn, err = resolveTimezone("", "Mars/Olympus", noLink, func(string) ([]byte, error) {
+			return []byte("Asia/Tokyo\n"), nil
+		})
+		if err != nil || warn == "" || tz != "Asia/Tokyo" || loc.String() != "Asia/Tokyo" {
+			t.Fatalf("invalid TZ env warning: tz=%q loc=%v warn=%q err=%v", tz, loc, warn, err)
 		}
 
-		tz, loc, err = resolveTimezone("", "", noLink, noFile)
-		if err != nil || tz == "Local" || loc != time.Local {
-			t.Fatalf("fallback: tz=%q loc=%v err=%v", tz, loc, err)
+		tz, loc, warn, err = resolveTimezone("Local", "", noLink, noFile)
+		if err != nil || warn != "" || tz == "Local" || loc != time.Local {
+			t.Fatalf("Local explicit: tz=%q loc=%v warn=%q err=%v", tz, loc, warn, err)
+		}
+
+		tz, loc, warn, err = resolveTimezone("", "", noLink, noFile)
+		if err != nil || warn != "" || tz == "Local" || loc != time.Local {
+			t.Fatalf("fallback: tz=%q loc=%v warn=%q err=%v", tz, loc, warn, err)
 		}
 	})
 }

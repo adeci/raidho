@@ -206,10 +206,11 @@ func (l *Ledger) Headline(ctx context.Context) (Headline, error) {
 }
 
 type Overview struct {
-	Today       Totals `json:"today"`
-	TodayEvents Events `json:"today_events"`
-	Month       Totals `json:"month"`
-	Last60s     Totals `json:"last_60s"`
+	Now         time.Time `json:"-"`
+	Today       Totals    `json:"today"`
+	TodayEvents Events    `json:"today_events"`
+	Month       Totals    `json:"month"`
+	Last60s     Totals    `json:"last_60s"`
 	// Activity covers the requested timeframe (default 1h) in uniform buckets,
 	// oldest first. Quarters cover the last 12 hours in 15-minute buckets,
 	// oldest first.
@@ -268,6 +269,7 @@ func (l *Ledger) OverviewSpan(ctx context.Context, span string) (Overview, error
 	}
 	now := h.Now
 	o := Overview{
+		Now:         now,
 		Today:       h.Today,
 		TodayEvents: h.TodayEvents,
 		Month:       h.Month,

@@ -69,7 +69,10 @@ func (s *Server) overview(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	peak, peakAt := s.Live.Peak()
-	now := s.Now()
+	now := o.Now
+	if now.IsZero() {
+		now = s.Now()
+	}
 	tz, tzAbbr := s.tzFields(now)
 	writeJSON(w, http.StatusOK, OverviewResponse{
 		Now: now, TZ: tz, TZAbbr: tzAbbr, Hostname: s.Hostname, InFlight: s.Live.InFlight(), PeakInFlight: peak, PeakAt: peakAt,
