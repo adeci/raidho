@@ -2,6 +2,7 @@ import { h, s, fill } from "./dom.js";
 import { morphNumber, morphReset } from "./morph.js";
 
 const f2 = n => (Math.abs(n) < 1e-6 ? "0" : n.toFixed(2));
+const ACTIVE_EPS = 1e-7;
 const MAX_UNION_KNOTS = 140;
 const BX_C = 3 * 0.22;
 const BX_B = 3 * (0.36 - 0.22) - BX_C;
@@ -112,7 +113,10 @@ function unionPGrid(pA, pB, maxKnots = MAX_UNION_KNOTS) {
   let j = 0;
   const push = (p, keep) => {
     if (merged.length && Math.abs(p - merged[merged.length - 1].p) < 1e-9) {
-      if (keep) merged[merged.length - 1].keep = true;
+      if (keep) {
+        merged[merged.length - 1].p = p;
+        merged[merged.length - 1].keep = true;
+      }
       return;
     }
     merged.push({ p, keep });
@@ -216,16 +220,17 @@ function buildStackedCurves(xs, valueSeries, tangentSeries = null) {
   return layers;
 }
 
-function computeTopLayer(layers, n, eps = 0, opacities = null) {
+function computeTopLayer(layers, n, eps = ACTIVE_EPS, opacities = null) {
+  if (n === 0) return [];
   const topLayer = new Array(Math.max(1, n - 1)).fill(-1);
   if (n === 1) {
     for (let k = layers.length - 1; k >= 0; k--) {
-      if (layers[k].vals[0] > eps && (!opacities || opacities[k] >= 0.5)) { topLayer[0] = k; break; }
+      if (layers[k].vals[0] > eps && (!opacities || opacities[k] > 0)) { topLayer[0] = k; break; }
     }
   } else {
     for (let i = 0; i < n - 1; i++) {
       for (let k = layers.length - 1; k >= 0; k--) {
-        if ((layers[k].vals[i] > eps || layers[k].vals[i + 1] > eps) && (!opacities || opacities[k] >= 0.5)) {
+        if ((layers[k].vals[i] > eps || layers[k].vals[i + 1] > eps) && (!opacities || opacities[k] > 0)) {
           topLayer[i] = k;
           break;
         }
@@ -235,12 +240,12 @@ function computeTopLayer(layers, n, eps = 0, opacities = null) {
   return topLayer;
 }
 
-function activeRuns(vals) {
+function activeRuns(vals, eps = ACTIVE_EPS) {
   const n = vals.length;
   const runs = [];
   let start = -1;
   for (let i = 0; i < n - 1; i++) {
-    const on = vals[i] > 0 || vals[i + 1] > 0;
+    const on = vals[i] > eps || vals[i + 1] > eps;
     if (on && start < 0) start = i;
     if (!on && start >= 0) {
       runs.push([start, i]);
@@ -249,6 +254,45 @@ function activeRuns(vals) {
   }
   if (start >= 0) runs.push([start, n - 1]);
   return runs;
+}
+
+function maskRuns(mask) {
+  const runs = [];
+  let start = -1;
+  for (let i = 0; i < mask.length; i++) {
+    if (mask[i] && start < 0) start = i;
+    if (!mask[i] && start >= 0) {
+      runs.push([start, i]);
+      start = -1;
+    }
+  }
+  if (start >= 0) runs.push([start, mask.length]);
+  return runs;
+}
+
+function areaFromRuns(xs, runs, loY, loSegs, hiY, hiSegs, baseline) {
+  let area = "";
+  for (const [a, b] of runs) {
+    let top = `M${f2(xs[a])} ${f2(hiY[a])}`;
+    for (let i = a; i < b; i++) top += segForward(hiSegs[i]);
+    if (loSegs) {
+      area += top + `L${f2(xs[b])} ${f2(loY[b])}`;
+      for (let i = b - 1; i >= a; i--) area += segBackward(loSegs[i]);
+      area += "Z";
+    } else {
+      area += top + `L${f2(xs[b])} ${f2(baseline)}L${f2(xs[a])} ${f2(baseline)}Z`;
+    }
+  }
+  return area;
+}
+
+function strokeFromRuns(xs, ys, segs, runs) {
+  let d = "";
+  for (const [a, b] of runs) {
+    d += `M${f2(xs[a])} ${f2(ys[a])}`;
+    for (let i = a; i < b; i++) d += segForward(segs[i]);
+  }
+  return d;
 }
 
 function strokeRuns(xs, ys, segs, pred) {
@@ -273,7 +317,7 @@ function bandPaths(xs, vals, loY, loM, hiY, hiM, baseline) {
   const n = xs.length;
   if (n === 0) return { area: "", stroke: "" };
   if (n === 1) {
-    if (vals[0] <= 0) return { area: "", stroke: "" };
+    if (vals[0] <= ACTIVE_EPS) return { area: "", stroke: "" };
     const x0 = Math.max(0, xs[0] - 4), x1 = xs[0] + 4;
     return {
       area: `M${f2(x0)} ${f2(hiY[0])}L${f2(x1)} ${f2(hiY[0])}L${f2(x1)} ${f2(loY ? loY[0] : baseline)}L${f2(x0)} ${f2(loY ? loY[0] : baseline)}Z`,
@@ -282,30 +326,18 @@ function bandPaths(xs, vals, loY, loM, hiY, hiM, baseline) {
   }
   const hiSegs = monotoneSegments(xs, hiY, hiM);
   const loSegs = loY ? monotoneSegments(xs, loY, loM) : null;
-  const runs = activeRuns(vals);
-  let area = "";
-  let stroke = "";
-  for (const [a, b] of runs) {
-    let top = `M${f2(xs[a])} ${f2(hiY[a])}`;
-    for (let i = a; i < b; i++) top += segForward(hiSegs[i]);
-    stroke += top;
-
-    if (loSegs) {
-      area += top + `L${f2(xs[b])} ${f2(loY[b])}`;
-      for (let i = b - 1; i >= a; i--) area += segBackward(loSegs[i]);
-      area += "Z";
-    } else {
-      area += top + `L${f2(xs[b])} ${f2(baseline)}L${f2(xs[a])} ${f2(baseline)}Z`;
-    }
-  }
-  return { area, stroke };
+  const runs = activeRuns(vals, ACTIVE_EPS);
+  return {
+    area: areaFromRuns(xs, runs, loY, loSegs, hiY, hiSegs, baseline),
+    stroke: strokeFromRuns(xs, hiY, hiSegs, runs),
+  };
 }
 
 function stackedLayerPaths(xs, layer, layerIdx, topLayer, loY, loM, hiY, hiM) {
   const n = xs.length;
   if (n === 0) return { area: "", innerStroke: "", topStroke: "" };
   if (n === 1) {
-    if (layer.vals[0] <= 0) return { area: "", innerStroke: "", topStroke: "" };
+    if (layer.vals[0] <= ACTIVE_EPS) return { area: "", innerStroke: "", topStroke: "" };
     const x0 = Math.max(0, xs[0] - 4), x1 = xs[0] + 4;
     const area = `M${f2(x0)} ${f2(hiY[0])}L${f2(x1)} ${f2(hiY[0])}L${f2(x1)} ${f2(loY[0])}L${f2(x0)} ${f2(loY[0])}Z`;
     const line = `M${f2(x0)} ${f2(hiY[0])}L${f2(x1)} ${f2(hiY[0])}`;
@@ -314,16 +346,9 @@ function stackedLayerPaths(xs, layer, layerIdx, topLayer, loY, loM, hiY, hiM) {
   }
   const hiSegs = monotoneSegments(xs, hiY, hiM);
   const loSegs = monotoneSegments(xs, loY, loM);
-  const runs = activeRuns(layer.vals);
-  let area = "";
-  for (const [a, b] of runs) {
-    let top = `M${f2(xs[a])} ${f2(hiY[a])}`;
-    for (let i = a; i < b; i++) top += segForward(hiSegs[i]);
-    area += top + `L${f2(xs[b])} ${f2(loY[b])}`;
-    for (let i = b - 1; i >= a; i--) area += segBackward(loSegs[i]);
-    area += "Z";
-  }
-  const innerStroke = strokeRuns(xs, hiY, hiSegs, i => (layer.vals[i] > 0 || layer.vals[i + 1] > 0) && topLayer[i] !== layerIdx);
+  const runs = activeRuns(layer.vals, ACTIVE_EPS);
+  const area = areaFromRuns(xs, runs, loY, loSegs, hiY, hiSegs, 0);
+  const innerStroke = strokeRuns(xs, hiY, hiSegs, i => (layer.vals[i] > ACTIVE_EPS || layer.vals[i + 1] > ACTIVE_EPS) && topLayer[i] !== layerIdx);
   const topStroke = strokeRuns(xs, hiY, hiSegs, i => topLayer[i] === layerIdx);
   return { area, innerStroke, topStroke };
 }
@@ -691,6 +716,18 @@ function syncCanonicalDots(ctrl) {
   }
 }
 
+function makeStrokePath(color, strokeOpacity, strokeWidth, d = "") {
+  return s("path", {
+    d,
+    fill: "none",
+    style: { stroke: color, strokeOpacity },
+    "stroke-width": strokeWidth,
+    "stroke-linecap": "round",
+    "stroke-linejoin": "round",
+    "vector-effect": "non-scaling-stroke",
+  });
+}
+
 function commitCanonical(svg, ctrl, idPrefix, model, dataSig, yPeak, yHalf, pre) {
   const { mode, n, W, padTop, baseline, plotH, xs, series } = model;
   svg.classList.remove("spline-morphing");
@@ -709,7 +746,7 @@ function commitCanonical(svg, ctrl, idPrefix, model, dataSig, yPeak, yHalf, pre)
     const layers = pre?.layers || buildStackedCurves(xs, series.map(sr => sr.normVals), series.map(sr => sr.tangents));
     const toY = v => baseline - v * plotH;
     const toM = m => -m * plotH;
-    const topLayer = computeTopLayer(layers, n, 0.5 / plotH);
+    const topLayer = computeTopLayer(layers, n, ACTIVE_EPS);
     const dotYsByKey = new Map();
 
     layers.forEach((layer, idx) => {
@@ -723,28 +760,8 @@ function commitCanonical(svg, ctrl, idPrefix, model, dataSig, yPeak, yHalf, pre)
       dotYsByKey.set(sr.key, hiY);
       const { area, innerStroke, topStroke } = stackedLayerPaths(xs, layer, idx, topLayer, loY, loM, hiY, hiM);
       if (area) areaGroup.append(s("path", { d: area, fill: `url(#${gradId})` }));
-      if (innerStroke) {
-        innerStrokeGroup.append(s("path", {
-          d: innerStroke,
-          fill: "none",
-          style: { stroke: sr.color, strokeOpacity: 0.55 },
-          "stroke-width": 0.9,
-          "stroke-linecap": "round",
-          "stroke-linejoin": "round",
-          "vector-effect": "non-scaling-stroke",
-        }));
-      }
-      if (topStroke) {
-        strokeGroup.append(s("path", {
-          d: topStroke,
-          fill: "none",
-          style: { stroke: sr.color, strokeOpacity: 0.94 },
-          "stroke-width": 1.6,
-          "stroke-linecap": "round",
-          "stroke-linejoin": "round",
-          "vector-effect": "non-scaling-stroke",
-        }));
-      }
+      if (innerStroke) innerStrokeGroup.append(makeStrokePath(sr.color, 0.55, 0.9, innerStroke));
+      if (topStroke) strokeGroup.append(makeStrokePath(sr.color, 0.94, 1.6, topStroke));
     });
     if (ctrl) ctrl.stackedCache = { sig: dataSig, dotYsByKey };
   } else {
@@ -756,15 +773,7 @@ function commitCanonical(svg, ctrl, idPrefix, model, dataSig, yPeak, yHalf, pre)
       const tangents = sr.tangents.map(m => -m * plotH);
       const { area, stroke } = bandPaths(xs, sr.normVals, null, null, ys, tangents, baseline);
       const areaPath = area ? s("path", { d: area, fill: `url(#${gradId})`, style: { opacity: sr.opacity } }) : null;
-      const strokePath = stroke ? s("path", {
-        d: stroke,
-        fill: "none",
-        style: { stroke: sr.color, strokeOpacity: sr.strokeOpacity },
-        "stroke-width": sr.strokeWidth,
-        "stroke-linecap": "round",
-        "stroke-linejoin": "round",
-        "vector-effect": "non-scaling-stroke",
-      }) : null;
+      const strokePath = stroke ? makeStrokePath(sr.color, sr.strokeOpacity, sr.strokeWidth, stroke) : null;
       if (areaPath) areaGroup.append(areaPath);
       if (strokePath) strokeGroup.append(strokePath);
       byKey.set(sr.key, { areaPath, strokePath, ys });
@@ -889,10 +898,88 @@ function buildMorphPlan(from, to) {
       toStrokeW: st ? st.strokeWidth : sf.strokeWidth,
       stops: null,
       areaPath: null,
-      innerPath: null,
+      strokePaths: [],
       strokePath: null,
+      enterStrokePath: null,
+      exitStrokePath: null,
+      stayInnerPath: null,
+      exitInnerPath: null,
+      enterInnerPath: null,
+      stayTopPath: null,
+      exitTopPath: null,
+      enterTopPath: null,
     };
   });
+
+  const segCount = m > 1 ? m - 1 : m === 1 ? 1 : 0;
+  const segActive = (vals, op, i) => op > 0 && (
+    m === 1 ? vals[0] > ACTIVE_EPS : (vals[i] > ACTIVE_EPS || vals[i + 1] > ACTIVE_EPS)
+  );
+
+  // Precompute static segment roles so strokes crossfade cleanly to canonical endpoints.
+  if (to.mode === "stacked") {
+    const topA = new Array(segCount).fill(-1);
+    const topB = new Array(segCount).fill(-1);
+    for (let i = 0; i < segCount; i++) {
+      for (let k = items.length - 1; k >= 0; k--) {
+        if (segActive(items[k].valsA, items[k].fromOp, i)) { topA[i] = k; break; }
+      }
+      for (let k = items.length - 1; k >= 0; k--) {
+        if (segActive(items[k].valsB, items[k].toOp, i)) { topB[i] = k; break; }
+      }
+    }
+    for (let k = 0; k < items.length; k++) {
+      const it = items[k];
+      const areaMask = new Array(segCount);
+      const stayTop = new Array(segCount);
+      const exitTop = new Array(segCount);
+      const enterTop = new Array(segCount);
+      const stayInner = new Array(segCount);
+      const exitInner = new Array(segCount);
+      const enterInner = new Array(segCount);
+      for (let i = 0; i < segCount; i++) {
+        const onA = segActive(it.valsA, it.fromOp, i);
+        const onB = segActive(it.valsB, it.toOp, i);
+        const rA = !onA ? 0 : (topA[i] === k ? 2 : 1);
+        const rB = !onB ? 0 : (topB[i] === k ? 2 : 1);
+        areaMask[i] = rA !== 0 || rB !== 0;
+        stayTop[i] = rA === 2 && rB === 2;
+        exitTop[i] = rA === 2 && rB !== 2;
+        enterTop[i] = rA !== 2 && rB === 2;
+        stayInner[i] = rA === 1 && rB === 1;
+        exitInner[i] = rA === 1 && rB !== 1;
+        enterInner[i] = rA !== 1 && rB === 1;
+      }
+      it.areaRuns = maskRuns(areaMask);
+      it.stayTopRuns = maskRuns(stayTop);
+      it.exitTopRuns = maskRuns(exitTop);
+      it.enterTopRuns = maskRuns(enterTop);
+      it.stayInnerRuns = maskRuns(stayInner);
+      it.exitInnerRuns = maskRuns(exitInner);
+      it.enterInnerRuns = maskRuns(enterInner);
+    }
+  } else {
+    for (const it of items) {
+      const areaMask = new Array(segCount);
+      const stay = new Array(segCount);
+      const enter = new Array(segCount);
+      const exit = new Array(segCount);
+      for (let i = 0; i < segCount; i++) {
+        const onA = segActive(it.valsA, it.fromStrokeOp, i);
+        const onB = segActive(it.valsB, it.toStrokeOp, i);
+        const areaA = segActive(it.valsA, it.fromOp, i);
+        const areaB = segActive(it.valsB, it.toOp, i);
+        areaMask[i] = areaA || areaB;
+        stay[i] = onA && onB;
+        enter[i] = !onA && onB;
+        exit[i] = onA && !onB;
+      }
+      it.areaRuns = maskRuns(areaMask);
+      it.stayRuns = maskRuns(stay);
+      it.enterRuns = maskRuns(enter);
+      it.exitRuns = maskRuns(exit);
+    }
+  }
 
   return { sameGrid, m, pGrid, xsFixed, x0A, x1A, x0B, x1B, items };
 }
@@ -922,13 +1009,13 @@ function snapshotModel(anim) {
       const v = Math.max(0, it.valsA[j] + (it.valsB[j] - it.valsA[j]) * e);
       normVals[j] = v;
       tangents[j] = (it.derivsA[j] + (it.derivsB[j] - it.derivsA[j]) * e) * invSpanT;
-      if (v > 0) anyPos = true;
+      if (v > ACTIVE_EPS) anyPos = true;
     }
     if (!anyPos && opacity < 1e-4 && strokeOpacity < 1e-4) continue;
     series.push({
       key: it.key,
       label: it.label,
-      color: it.color,
+      color: it.colorApplied ? it.toColor : it.fromColor,
       normVals,
       tangents,
       opacity,
@@ -959,48 +1046,37 @@ function startMorph(svg, ctrl, idPrefix, fromModel, toModel, dataSig, focusSig, 
 
   plan.items.forEach((it, idx) => {
     const gradId = `${idPrefix}-m-${idx}`;
+    const addStroke = (group, op, width) => {
+      const p = makeStrokePath(it.fromColor, op, width);
+      group.append(p);
+      it.strokePaths.push(p);
+      return p;
+    };
     if (mode === "stacked") {
-      const grad = makeGrad(gradId, padTop, baseline, it.fromColor, 0.34, 0.08);
-      it.stops = [...grad.children];
-      defs.append(grad);
-      it.areaPath = s("path", { d: "", fill: `url(#${gradId})` });
-      it.innerPath = s("path", {
-        d: "",
-        fill: "none",
-        style: { stroke: it.fromColor, strokeOpacity: 0.55 },
-        "stroke-width": 0.9,
-        "stroke-linecap": "round",
-        "stroke-linejoin": "round",
-        "vector-effect": "non-scaling-stroke",
-      });
-      it.strokePath = s("path", {
-        d: "",
-        fill: "none",
-        style: { stroke: it.fromColor, strokeOpacity: 0.94 },
-        "stroke-width": 1.6,
-        "stroke-linecap": "round",
-        "stroke-linejoin": "round",
-        "vector-effect": "non-scaling-stroke",
-      });
-      areaGroup.append(it.areaPath);
-      innerStrokeGroup.append(it.innerPath);
-      strokeGroup.append(it.strokePath);
+      if (it.areaRuns.length) {
+        const grad = makeGrad(gradId, padTop, baseline, it.fromColor, 0.34, 0.08);
+        it.stops = [...grad.children];
+        defs.append(grad);
+        it.areaPath = s("path", { d: "", fill: `url(#${gradId})`, style: { opacity: it.fromOp } });
+        areaGroup.append(it.areaPath);
+      }
+      if (it.stayInnerRuns.length) it.stayInnerPath = addStroke(innerStrokeGroup, 0.55 * it.fromOp, 0.9);
+      if (it.exitInnerRuns.length) it.exitInnerPath = addStroke(innerStrokeGroup, 0.55 * it.fromOp, 0.9);
+      if (it.enterInnerRuns.length) it.enterInnerPath = addStroke(innerStrokeGroup, 0, 0.9);
+      if (it.stayTopRuns.length) it.stayTopPath = addStroke(strokeGroup, 0.94 * it.fromOp, 1.6);
+      if (it.exitTopRuns.length) it.exitTopPath = addStroke(strokeGroup, 0.94 * it.fromOp, 1.6);
+      if (it.enterTopRuns.length) it.enterTopPath = addStroke(strokeGroup, 0, 1.6);
     } else {
-      const grad = makeGrad(gradId, padTop, baseline, it.fromColor, 0.28, 0.025);
-      it.stops = [...grad.children];
-      defs.append(grad);
-      it.areaPath = s("path", { d: "", fill: `url(#${gradId})`, style: { opacity: it.fromOp } });
-      it.strokePath = s("path", {
-        d: "",
-        fill: "none",
-        style: { stroke: it.fromColor, strokeOpacity: it.fromStrokeOp },
-        "stroke-width": it.fromStrokeW,
-        "stroke-linecap": "round",
-        "stroke-linejoin": "round",
-        "vector-effect": "non-scaling-stroke",
-      });
-      areaGroup.append(it.areaPath);
-      strokeGroup.append(it.strokePath);
+      if (it.areaRuns.length) {
+        const grad = makeGrad(gradId, padTop, baseline, it.fromColor, 0.28, 0.025);
+        it.stops = [...grad.children];
+        defs.append(grad);
+        it.areaPath = s("path", { d: "", fill: `url(#${gradId})`, style: { opacity: it.fromOp } });
+        areaGroup.append(it.areaPath);
+      }
+      if (it.stayRuns.length) it.strokePath = addStroke(strokeGroup, it.fromStrokeOp, it.fromStrokeW);
+      if (it.exitRuns.length) it.exitStrokePath = addStroke(strokeGroup, it.fromStrokeOp, it.fromStrokeW);
+      if (it.enterRuns.length) it.enterStrokePath = addStroke(strokeGroup, 0, it.fromStrokeW);
     }
   });
 
@@ -1014,7 +1090,6 @@ function startMorph(svg, ctrl, idPrefix, fromModel, toModel, dataSig, focusSig, 
   const valsAtT = plan.items.map(() => new Array(m));
   const tangentsAtT = plan.items.map(() => new Array(m));
   const opsAtT = new Array(plan.items.length);
-  const topEps = 0.5 / plotH;
   const toY = v => baseline - v * plotH;
   const toM = sl => -sl * plotH;
 
@@ -1032,8 +1107,7 @@ function startMorph(svg, ctrl, idPrefix, fromModel, toModel, dataSig, focusSig, 
       const it = plan.items[k];
       if (e > 0 && !it.colorApplied && it.fromColor !== it.toColor) {
         it.colorApplied = true;
-        if (it.strokePath) it.strokePath.style.stroke = it.toColor;
-        if (it.innerPath) it.innerPath.style.stroke = it.toColor;
+        for (const p of it.strokePaths) p.style.stroke = it.toColor;
         if (it.stops) for (const stEl of it.stops) stEl.style.stopColor = it.toColor;
       }
       const dstV = valsAtT[k];
@@ -1047,25 +1121,51 @@ function startMorph(svg, ctrl, idPrefix, fromModel, toModel, dataSig, focusSig, 
 
     const syncDots = ctrl.hoverIdx >= 0 && ctrl.dotByKey?.size && ctrl.state && ctrl.hoverIdx < ctrl.state.n;
     const hoverX = syncDots ? ctrl.state.xs[ctrl.hoverIdx] : 0;
+    const fadeOut = 1 - e;
 
     if (mode === "stacked") {
       const layers = buildStackedCurves(xsT, valsAtT, tangentsAtT);
-      const topLayer = computeTopLayer(layers, m, topEps, opsAtT);
       for (let k = 0; k < plan.items.length; k++) {
         const it = plan.items[k];
         const layer = layers[k];
         const op = opsAtT[k];
         const loY = layer.loY.map(toY);
-        const loM = layer.loM.map(toM);
         const hiY = layer.hiY.map(toY);
-        const hiM = layer.hiM.map(toM);
-        const { area, innerStroke, topStroke } = stackedLayerPaths(xsT, layer, k, topLayer, loY, loM, hiY, hiM);
-        it.areaPath.setAttribute("d", area);
-        it.areaPath.style.opacity = String(op);
-        it.innerPath.setAttribute("d", innerStroke);
-        it.innerPath.style.strokeOpacity = String(0.55 * op);
-        it.strokePath.setAttribute("d", topStroke);
-        it.strokePath.style.strokeOpacity = String(0.94 * op);
+        const setRole = (path, d, strokeOp) => {
+          if (!path) return;
+          path.setAttribute("d", d);
+          path.style.strokeOpacity = String(strokeOp);
+        };
+        if (m === 1) {
+          const x0 = Math.max(0, xsT[0] - 4), x1 = xsT[0] + 4;
+          const barArea = `M${f2(x0)} ${f2(hiY[0])}L${f2(x1)} ${f2(hiY[0])}L${f2(x1)} ${f2(loY[0])}L${f2(x0)} ${f2(loY[0])}Z`;
+          const barLine = `M${f2(x0)} ${f2(hiY[0])}L${f2(x1)} ${f2(hiY[0])}`;
+          if (it.areaPath) {
+            it.areaPath.setAttribute("d", barArea);
+            it.areaPath.style.opacity = String(op);
+          }
+          setRole(it.stayInnerPath, barLine, 0.55 * op);
+          setRole(it.exitInnerPath, barLine, 0.55 * it.fromOp * fadeOut);
+          setRole(it.enterInnerPath, barLine, 0.55 * it.toOp * e);
+          setRole(it.stayTopPath, barLine, 0.94 * op);
+          setRole(it.exitTopPath, barLine, 0.94 * it.fromOp * fadeOut);
+          setRole(it.enterTopPath, barLine, 0.94 * it.toOp * e);
+        } else if (m > 1 && (it.areaPath || it.strokePaths.length)) {
+          const hiM = layer.hiM.map(toM);
+          const hiSegs = monotoneSegments(xsT, hiY, hiM);
+          if (it.areaPath) {
+            const loM = layer.loM.map(toM);
+            const loSegs = monotoneSegments(xsT, loY, loM);
+            it.areaPath.setAttribute("d", areaFromRuns(xsT, it.areaRuns, loY, loSegs, hiY, hiSegs, 0));
+            it.areaPath.style.opacity = String(op);
+          }
+          if (it.stayInnerPath) setRole(it.stayInnerPath, strokeFromRuns(xsT, hiY, hiSegs, it.stayInnerRuns), 0.55 * op);
+          if (it.exitInnerPath) setRole(it.exitInnerPath, strokeFromRuns(xsT, hiY, hiSegs, it.exitInnerRuns), 0.55 * it.fromOp * fadeOut);
+          if (it.enterInnerPath) setRole(it.enterInnerPath, strokeFromRuns(xsT, hiY, hiSegs, it.enterInnerRuns), 0.55 * it.toOp * e);
+          if (it.stayTopPath) setRole(it.stayTopPath, strokeFromRuns(xsT, hiY, hiSegs, it.stayTopRuns), 0.94 * op);
+          if (it.exitTopPath) setRole(it.exitTopPath, strokeFromRuns(xsT, hiY, hiSegs, it.exitTopRuns), 0.94 * it.fromOp * fadeOut);
+          if (it.enterTopPath) setRole(it.enterTopPath, strokeFromRuns(xsT, hiY, hiSegs, it.enterTopRuns), 0.94 * it.toOp * e);
+        }
         if (syncDots) {
           const dot = ctrl.dotByKey.get(it.key);
           if (dot) {
@@ -1083,15 +1183,36 @@ function startMorph(svg, ctrl, idPrefix, fromModel, toModel, dataSig, focusSig, 
         const tangents = tangentsAtT[k];
         const areaOp = opsAtT[k];
         const strokeOp = it.fromStrokeOp + (it.toStrokeOp - it.fromStrokeOp) * e;
-        const strokeW = it.fromStrokeW + (it.toStrokeW - it.fromStrokeW) * e;
+        const strokeW = (it.fromStrokeW + (it.toStrokeW - it.fromStrokeW) * e).toFixed(2);
         const ys = vals.map(toY);
-        const yTangents = tangents.map(toM);
-        const { area, stroke } = bandPaths(xsT, vals, null, null, ys, yTangents, baseline);
-        it.areaPath.setAttribute("d", area);
-        it.areaPath.style.opacity = String(areaOp);
-        it.strokePath.setAttribute("d", stroke);
-        it.strokePath.style.strokeOpacity = String(strokeOp);
-        it.strokePath.setAttribute("stroke-width", strokeW.toFixed(2));
+        const setStroke = (path, d, op) => {
+          if (!path) return;
+          path.setAttribute("d", d);
+          path.style.strokeOpacity = String(op);
+          path.setAttribute("stroke-width", strokeW);
+        };
+        if (m === 1) {
+          const x0 = Math.max(0, xsT[0] - 4), x1 = xsT[0] + 4;
+          const barArea = `M${f2(x0)} ${f2(ys[0])}L${f2(x1)} ${f2(ys[0])}L${f2(x1)} ${f2(baseline)}L${f2(x0)} ${f2(baseline)}Z`;
+          const barLine = `M${f2(x0)} ${f2(ys[0])}L${f2(x1)} ${f2(ys[0])}`;
+          if (it.areaPath) {
+            it.areaPath.setAttribute("d", barArea);
+            it.areaPath.style.opacity = String(areaOp);
+          }
+          setStroke(it.strokePath, barLine, strokeOp);
+          setStroke(it.exitStrokePath, barLine, it.fromStrokeOp * fadeOut);
+          setStroke(it.enterStrokePath, barLine, it.toStrokeOp * e);
+        } else if (m > 1 && (it.areaPath || it.strokePaths.length)) {
+          const yTangents = tangents.map(toM);
+          const hiSegs = monotoneSegments(xsT, ys, yTangents);
+          if (it.areaPath) {
+            it.areaPath.setAttribute("d", areaFromRuns(xsT, it.areaRuns, null, null, ys, hiSegs, baseline));
+            it.areaPath.style.opacity = String(areaOp);
+          }
+          if (it.strokePath) setStroke(it.strokePath, strokeFromRuns(xsT, ys, hiSegs, it.stayRuns), strokeOp);
+          if (it.exitStrokePath) setStroke(it.exitStrokePath, strokeFromRuns(xsT, ys, hiSegs, it.exitRuns), it.fromStrokeOp * fadeOut);
+          if (it.enterStrokePath) setStroke(it.enterStrokePath, strokeFromRuns(xsT, ys, hiSegs, it.enterRuns), it.toStrokeOp * e);
+        }
         if (syncDots) {
           const dot = ctrl.dotByKey.get(it.key);
           if (dot) {

@@ -242,11 +242,13 @@ export function setInFlight(n, active) {
 function upstreams(accounts, o, buckets) {
   const seen = new Map();
   for (const a of accounts) if (!seen.has(a.upstream)) seen.set(a.upstream, element(a.kind, a.auth));
+  const extra = new Set();
   for (const b of [...buckets, ...(o.quarters || [])]) {
     for (const map of [b.attempts, b.tokens_by_upstream, b.cost_by_upstream]) {
-      for (const name of Object.keys(map || {})) if (!seen.has(name)) seen.set(name, elOf(name));
+      for (const name of Object.keys(map || {})) if (!seen.has(name)) extra.add(name);
     }
   }
+  for (const name of [...extra].sort()) seen.set(name, elOf(name));
   return [...seen].map(([name, el]) => ({ name, el }));
 }
 
