@@ -1,5 +1,5 @@
 import { $, h, fill, element } from "./dom.js";
-import { int, tok, money, pct, hm, now } from "./fmt.js";
+import { int, tok, money, pct, hm, now, tzAbbr } from "./fmt.js";
 import { accountsTable, prompt, elOf } from "./tables.js";
 import { palette, drawActivity, legend } from "./chart.js";
 import { drawClock, setPoolLive } from "./clock.js";
@@ -122,7 +122,8 @@ function patchInFlightCaption(peakInfo) {
   if (!ref) return;
   const peak = peakInfo?.peak || 0;
   morphNumber(ref.b, int(peak), peak);
-  const atTxt = peakInfo?.at ? ` at ${hm(peakInfo.at)}` : "";
+  const abbr = peakInfo?.at ? tzAbbr(peakInfo.at) : "";
+  const atTxt = peakInfo?.at ? ` at ${hm(peakInfo.at)}${abbr ? " " + abbr : ""}` : "";
   if (ref.atNode.nodeValue !== atTxt) ref.atNode.nodeValue = atTxt;
 }
 

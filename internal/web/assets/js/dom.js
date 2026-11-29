@@ -1,4 +1,4 @@
-import { until, span, now, ms, clockFormat, toggleClockFormat, serverTimeZone, tzAbbr } from "./fmt.js";
+import { until, span, now, ms, clockFormat, toggleClockFormat, localTimeZone, serverTimeZone, serverTZAbbr, tzAbbr } from "./fmt.js";
 
 const SVG = "http://www.w3.org/2000/svg";
 
@@ -126,14 +126,21 @@ export async function copy(text, button) {
   setTimeout(() => { button.textContent = label; }, 2000);
 }
 
+const tzLabel = (tz, ab) => (tz && ab && tz !== ab ? `${tz} (${ab})` : tz || ab);
+
 export function syncClockToggle(root = document) {
   const fmt = clockFormat();
   const nextLabel = fmt === "12h" ? "24-hour" : "12-hour";
-  const tz = serverTimeZone();
+  const localTZ = localTimeZone();
   const ab = tzAbbr();
-  const tzPart = tz && ab && tz !== ab ? `${tz} (${ab})` : tz || ab;
-  const title = tzPart
-    ? `Times in ${tzPart} — switch to ${nextLabel} clock`
+  const localPart = tzLabel(localTZ, ab);
+  const srvTZ = serverTimeZone();
+  const srvPart = srvTZ && srvTZ !== localTZ ? tzLabel(srvTZ, serverTZAbbr()) : "";
+  const parts = [];
+  if (localPart) parts.push(`Local time: ${localPart}`);
+  if (srvPart) parts.push(`Server day: ${srvPart}`);
+  const title = parts.length
+    ? `${parts.join(" · ")} — switch to ${nextLabel} clock`
     : `Switch to ${nextLabel} clock`;
   for (const btn of root.querySelectorAll("[data-clock-toggle]")) {
     const fmtEl = btn.querySelector(".clk-fmt");

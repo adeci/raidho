@@ -1068,7 +1068,7 @@ input[type="checkbox"]:checked::before { visibility: visible; }
 .lb li.cur { color: var(--accent); }
 .range { display: flex; gap: 14px; padding: 8px; }
 .range .lb { flex: none; min-width: 10.5em; max-height: none; }
-.range form { display: flex; flex-direction: column; gap: 8px; width: 14em; padding-left: 14px; border-left: 1px solid var(--rule); }
+.range form { display: flex; flex-direction: column; gap: 8px; width: 18em; padding-left: 14px; border-left: 1px solid var(--rule); }
 .range form .btn { align-self: flex-start; }
 .range .error { margin: 0; }
 .range .error:empty { display: none; }

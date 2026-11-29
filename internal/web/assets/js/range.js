@@ -1,6 +1,6 @@
 import { h } from "./dom.js";
 import { Popover, Listbox } from "./pop.js";
-import { now, stamp, zonedParts, zonedDate, parseTimestamp, tzAbbr, clockFormat } from "./fmt.js";
+import { now, stamp, parseTimestamp, tzAbbr, clockFormat } from "./fmt.js";
 
 const QUICK = [
   ["15m", "Last 15 minutes"], ["1h", "Last 1 hour"], ["6h", "Last 6 hours"], ["24h", "Last 24 hours"],
@@ -15,12 +15,12 @@ const label = r => (r.from ? `${stamp(r.from)} to ${r.to ? stamp(r.to) : "now"}`
 function start(since) {
   const t = now();
   if (since === "today") {
-    const p = zonedParts(t);
-    return zonedDate(p.y, p.mo, p.d);
+    const d = new Date(t);
+    return new Date(d.getFullYear(), d.getMonth(), d.getDate());
   }
   if (since === "month") {
-    const p = zonedParts(t);
-    return zonedDate(p.y, p.mo, 1);
+    const d = new Date(t);
+    return new Date(d.getFullYear(), d.getMonth(), 1);
   }
   const m = /^(\d+)([mhd])$/.exec(since);
   const d = m ? new Date(t - m[1] * UNIT[m[2]]) : new Date(since);

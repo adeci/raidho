@@ -1,6 +1,6 @@
 import { s, h, fill, glyph, element } from "./dom.js";
 import { stateSpan, windowNow, windowLevel, windowHours, splitWindows, resetsIn, windowLabel, shortWinTag } from "./tables.js";
-import { now, ms, span, when, pct, int, plural, hm, until, ago, timeFormatSig } from "./fmt.js";
+import { now, ms, span, when, pct, int, plural, hm, until, ago, tzAbbr, timeFormatSig } from "./fmt.js";
 import { showTooltip, hideTooltip } from "./spline.js";
 import { morphNumber } from "./morph.js";
 
@@ -223,7 +223,8 @@ function traffic(quarters, colors, st) {
     const parts = [...colors].map(([name, color]) => [name, color, q.attempts?.[name] || 0]).filter(p => p[2] > 0);
     if (!parts.length) return;
     const total = parts.reduce((acc, p) => acc + p[2], 0);
-    const windowLbl = `${hm(q.t)}–${hm(ms(q.t) + 15 * 60e3)}`;
+    const abbr = tzAbbr(q.t);
+    const windowLbl = `${hm(q.t)}–${hm(ms(q.t) + 15 * 60e3)}${abbr ? " " + abbr : ""}`;
     let r = TRAFFIC_IN;
     const segs = [];
     for (const [, color, n] of parts) {

@@ -1,5 +1,5 @@
 import { h, fill } from "./dom.js";
-import { int, tok, usd, hm, ms, day, shortDate, timeFormatSig } from "./fmt.js";
+import { int, tok, usd, hm, ms, shortDate, tzAbbr, zonedParts, timeFormatSig } from "./fmt.js";
 import { renderSplineChart } from "./spline.js";
 
 // Colors are CSS variables, so a theme switch restyles without a redraw.
@@ -59,11 +59,18 @@ function unitFor(span, bucketMS) {
   return UNIT_LABEL[span] || "min";
 }
 
+function serverDay(t) {
+  const p = zonedParts(t);
+  return p ? `${String(p.y).padStart(4, "0")}-${String(p.mo + 1).padStart(2, "0")}-${String(p.d).padStart(2, "0")}` : "—";
+}
+
 export function bucketLabel(t, bucketMS) {
-  if (bucketMS >= 86400e3) return day(t);
-  if (bucketMS >= 3600e3) return `${shortDate(t)} ${hm(t)}`;
-  if (bucketMS > 60e3) return `${hm(t)}–${hm(ms(t) + bucketMS)}`;
-  return hm(t);
+  if (bucketMS >= 86400e3) return serverDay(t);
+  const abbr = tzAbbr(t);
+  const suf = abbr ? ` ${abbr}` : "";
+  if (bucketMS >= 3600e3) return `${shortDate(t)} ${hm(t)}${suf}`;
+  if (bucketMS > 60e3) return `${hm(t)}–${hm(ms(t) + bucketMS)}${suf}`;
+  return `${hm(t)}${suf}`;
 }
 
 const tsOf = b => (b && typeof b === "object" ? b.t : b);

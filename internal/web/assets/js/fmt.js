@@ -6,7 +6,7 @@ export const ms = t => (t ? new Date(t).getTime() : 0);
 
 const CLOCK_KEY = "raidho-clock";
 let serverTZ = "";
-let serverTZAbbr = "";
+let serverAbbr = "";
 let clockFmt = loadClockFmt();
 const tfListeners = new Set();
 
@@ -31,10 +31,14 @@ applyClockAttr();
 
 let cachedSig = "";
 let fmts = null;
+let cachedServerTZ = "";
+let serverPartsFmt = null;
 
 function resetFormatters() {
   cachedSig = "";
   fmts = null;
+  cachedServerTZ = "";
+  serverPartsFmt = null;
 }
 
 function notifyTimeFormat() {
@@ -62,8 +66,8 @@ export function setServerTime(res) {
     serverTZ = nextTZ;
     changed = true;
   }
-  if (nextAbbr !== serverTZAbbr) {
-    serverTZAbbr = nextAbbr;
+  if (nextAbbr !== serverAbbr) {
+    serverAbbr = nextAbbr;
     changed = true;
   }
   if (changed) {
@@ -85,8 +89,29 @@ export function setClockFormat(fmt) {
 }
 
 export const toggleClockFormat = () => setClockFormat(clockFmt === "12h" ? "24h" : "12h");
+
+export function localTimeZone() {
+  try {
+    return Intl.DateTimeFormat().resolvedOptions().timeZone || "";
+  } catch {
+    return "";
+  }
+}
+
 export const serverTimeZone = () => serverTZ;
-export const timeFormatSig = () => `${serverTZ}|${serverTZAbbr}|${clockFmt}`;
+
+export function serverTZAbbr() {
+  if (serverAbbr) return serverAbbr;
+  if (!serverTZ) return "";
+  try {
+    const part = new Intl.DateTimeFormat("en-US", { timeZone: serverTZ, timeZoneName: "short" })
+      .formatToParts(new Date(now()))
+      .find(p => p.type === "timeZoneName");
+    return part?.value || "";
+  } catch {
+    return "";
+  }
+}
 
 export function onTimeFormatChange(fn) {
   tfListeners.add(fn);
@@ -106,39 +131,47 @@ if (typeof window !== "undefined") {
 }
 
 function fmtCache() {
-  const sig = `${serverTZ}|${clockFmt}`;
-  if (fmts && cachedSig === sig) return fmts;
-  const tzOpt = serverTZ ? { timeZone: serverTZ } : {};
+  if (fmts && cachedSig === clockFmt) return fmts;
   const is12 = clockFmt === "12h";
   fmts = {
     hm: new Intl.DateTimeFormat("en-US", is12
-      ? { ...tzOpt, hour: "numeric", minute: "2-digit", hour12: true }
-      : { ...tzOpt, hour: "2-digit", minute: "2-digit", hourCycle: "h23" }),
+      ? { hour: "numeric", minute: "2-digit", hour12: true }
+      : { hour: "2-digit", minute: "2-digit", hourCycle: "h23" }),
     hms: new Intl.DateTimeFormat("en-US", is12
-      ? { ...tzOpt, hour: "numeric", minute: "2-digit", second: "2-digit", hour12: true }
-      : { ...tzOpt, hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23" }),
-    parts: new Intl.DateTimeFormat("en-US", {
-      ...tzOpt,
-      year: "numeric", month: "2-digit", day: "2-digit",
-      hour: "2-digit", minute: "2-digit", second: "2-digit",
-      hourCycle: "h23",
-    }),
-    shortDate: new Intl.DateTimeFormat("en-US", { ...tzOpt, month: "short", day: "numeric" }),
-    tzShort: new Intl.DateTimeFormat("en-US", { ...tzOpt, timeZoneName: "short" }),
+      ? { hour: "numeric", minute: "2-digit", second: "2-digit", hour12: true }
+      : { hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23" }),
+    shortDate: new Intl.DateTimeFormat("en-US", { month: "short", day: "numeric" }),
+    tzShort: new Intl.DateTimeFormat("en-US", { timeZoneName: "short" }),
   };
-  cachedSig = sig;
+  cachedSig = clockFmt;
   return fmts;
 }
 
-export function tzAbbr() {
-  if (serverTZAbbr) return serverTZAbbr;
+function serverPartsFormat() {
+  if (!serverTZ) return null;
+  if (serverPartsFmt && cachedServerTZ === serverTZ) return serverPartsFmt;
+  serverPartsFmt = new Intl.DateTimeFormat("en-US", {
+    timeZone: serverTZ,
+    year: "numeric", month: "2-digit", day: "2-digit",
+    hour: "2-digit", minute: "2-digit", second: "2-digit",
+    hourCycle: "h23",
+  });
+  cachedServerTZ = serverTZ;
+  return serverPartsFmt;
+}
+
+export function tzAbbr(t = null) {
+  const d = t === null || t === undefined || t === "" ? new Date(now()) : toDate(t);
+  if (!d) return "";
   try {
-    const part = fmtCache().tzShort.formatToParts(new Date(now())).find(p => p.type === "timeZoneName");
+    const part = fmtCache().tzShort.formatToParts(d).find(p => p.type === "timeZoneName");
     return part?.value || "";
   } catch {
     return "";
   }
 }
+
+export const timeFormatSig = () => `${clockFmt}|${localTimeZone()}|${tzAbbr()}|${serverTimeZone()}`;
 
 export const int = n => (n === null || n === undefined ? "—" : Math.round(n).toLocaleString("en-US"));
 export const plural = (n, one, many = one + "s") => `${int(n)} ${n === 1 ? one : many}`;
@@ -214,7 +247,8 @@ const two = n => String(n).padStart(2, "0");
 const cleanSpaces = s => s.replace(/[\u00a0\u202f]/g, " ").replace(/^24:/, "00:");
 
 function toDate(t) {
-  const v = ms(t);
+  if (t === null || t === undefined || t === "") return null;
+  const v = t instanceof Date ? t.getTime() : new Date(t).getTime();
   return Number.isFinite(v) ? new Date(v) : null;
 }
 
@@ -222,7 +256,8 @@ function toDate(t) {
 export function zonedParts(t) {
   const d = toDate(t);
   if (!d) return null;
-  if (!serverTZ) {
+  const fmt = serverPartsFormat();
+  if (!fmt) {
     return {
       y: d.getFullYear(),
       mo: d.getMonth(),
@@ -233,7 +268,7 @@ export function zonedParts(t) {
     };
   }
   const out = {};
-  for (const p of fmtCache().parts.formatToParts(d)) {
+  for (const p of fmt.formatToParts(d)) {
     if (p.type !== "literal") out[p.type] = Number(p.value);
   }
   return {
@@ -255,6 +290,9 @@ function tzOffsetMS(utcMS) {
 export function zonedDate(y, mo, d, H = 0, M = 0, S = 0) {
   if (!serverTZ) return new Date(y, mo, d, H, M, S, 0);
   const target = Date.UTC(y, mo, d, H, M, S, 0);
+  const norm = new Date(target);
+  const ny = norm.getUTCFullYear(), nmo = norm.getUTCMonth(), nd = norm.getUTCDate();
+  const nH = norm.getUTCHours(), nM = norm.getUTCMinutes(), nS = norm.getUTCSeconds();
   const guess = target - tzOffsetMS(target);
   let best = Infinity;
   const seen = new Set();
@@ -264,7 +302,7 @@ export function zonedDate(y, mo, d, H = 0, M = 0, S = 0) {
     seen.add(off);
     const cand = target - off;
     const p = zonedParts(cand);
-    if (p.y === y && p.mo === mo && p.d === d && p.H === H && p.M === M && p.S === S && cand < best) {
+    if (p.y === ny && p.mo === nmo && p.d === nd && p.H === nH && p.M === nM && p.S === nS && cand < best) {
       best = cand;
     }
   }
@@ -272,14 +310,14 @@ export function zonedDate(y, mo, d, H = 0, M = 0, S = 0) {
   return new Date(Math.max(guess, target - tzOffsetMS(guess)));
 }
 
-// parseTimestamp parses 24h ("YYYY-MM-DD HH:MM[:SS]") and 12h ("YYYY-MM-DD h:MM[:SS] AM/PM") in serverTZ.
+// parseTimestamp parses 24h ("YYYY-MM-DD HH:MM[:SS]") and 12h ("YYYY-MM-DD h:MM[:SS] AM/PM") in local time,
+// accepting an optional trailing timezone token (e.g. EST, UTC, GMT-5, GMT+05:30).
 export function parseTimestamp(str) {
   if (typeof str !== "string") return null;
-  const m = /^(\d{4})-(\d{2})-(\d{2})(?:[ T](\d{1,2}):(\d{2})(?::(\d{2}))?(?:\s*([AaPp][Mm]))?)?$/.exec(str.trim());
+  const m = /^(\d{4})-(\d{2})-(\d{2})(?:[ T](\d{1,2}):(\d{2})(?::(\d{2}))?(?:\s*([AaPp][Mm]))?(?:\s+((?:GMT|UTC)[+-]\d{1,2}(?::[0-5]\d)?|[A-Z][A-Za-z]{1,4}))?)?$/.exec(str.trim());
   if (!m) return null;
+  if (m[8] && /^[AaPp][Mm]$/.test(m[8])) return null;
   const y = Number(m[1]), mo = Number(m[2]) - 1, d = Number(m[3]);
-  const check = new Date(Date.UTC(y, mo, d));
-  if (check.getUTCFullYear() !== y || check.getUTCMonth() !== mo || check.getUTCDate() !== d) return null;
   let H = m[4] ? Number(m[4]) : 0;
   const M = m[5] ? Number(m[5]) : 0;
   const S = m[6] ? Number(m[6]) : 0;
@@ -292,8 +330,9 @@ export function parseTimestamp(str) {
   } else if (H > 23) {
     return null;
   }
-  const dt = zonedDate(y, mo, d, H, M, S);
-  return isNaN(dt) ? null : dt;
+  const dt = new Date(y, mo, d, H, M, S, 0);
+  if (isNaN(dt) || dt.getFullYear() !== y || dt.getMonth() !== mo || dt.getDate() !== d) return null;
+  return dt;
 }
 
 export function hm(t) {
@@ -307,8 +346,8 @@ export function hms(t) {
 }
 
 export function day(t) {
-  const p = zonedParts(t);
-  return p ? `${String(p.y).padStart(4, "0")}-${two(p.mo + 1)}-${two(p.d)}` : "—";
+  const d = toDate(t);
+  return d ? `${String(d.getFullYear()).padStart(4, "0")}-${two(d.getMonth() + 1)}-${two(d.getDate())}` : "—";
 }
 
 export function shortDate(t) {
@@ -316,10 +355,29 @@ export function shortDate(t) {
   return d ? fmtCache().shortDate.format(d) : "—";
 }
 
-export const stamp = t => (t ? `${day(t)} ${hm(t)}` : "—");
-export const stampSec = t => (t ? `${day(t)} ${hms(t)}` : "—");
+export function stamp(t) {
+  if (!t) return "—";
+  const d = toDate(t);
+  if (!d) return "—";
+  const abbr = tzAbbr(d);
+  return `${day(d)} ${hm(d)}${abbr ? " " + abbr : ""}`;
+}
+
+export function stampSec(t) {
+  if (!t) return "—";
+  const d = toDate(t);
+  if (!d) return "—";
+  const abbr = tzAbbr(d);
+  return `${day(d)} ${hms(d)}${abbr ? " " + abbr : ""}`;
+}
 
 export function when(t) {
   if (!t) return "—";
-  return day(t) === day(now()) ? hms(t) : stamp(t);
+  const d = toDate(t);
+  if (!d) return "—";
+  if (day(d) === day(now())) {
+    const abbr = tzAbbr(d);
+    return `${hms(d)}${abbr ? " " + abbr : ""}`;
+  }
+  return stamp(d);
 }
