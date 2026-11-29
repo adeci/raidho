@@ -75,8 +75,52 @@ func TestRecentKeepsTheLast80(t *testing.T) {
 		f.End(Entry{RequestID: "r"})
 	}
 	_, recent := f.Snapshot()
-	if len(recent) != recentSize || recent[0].ID != 21 || recent[79].ID != 100 {
+	if len(recent) != RecentSize || recent[0].ID != 21 || recent[79].ID != 100 {
 		t.Errorf("recent holds %d entries, %d..%d", len(recent), recent[0].ID, recent[len(recent)-1].ID)
+	}
+}
+
+func TestSeed(t *testing.T) {
+	f := New(time.Now)
+	events, cancel := f.Subscribe()
+	defer cancel()
+
+	seed := make([]Entry, RecentSize+5)
+	for i := range seed {
+		seed[i] = Entry{RequestID: "s", InFlight: true, Status: 200, Outcome: "completed"}
+	}
+	seed[5].RequestID = "first-kept"
+	seed[len(seed)-1].RequestID = "last-kept"
+	f.Seed(seed)
+
+	select {
+	case ev := <-events:
+		t.Fatalf("Seed published unexpected event %+v", ev)
+	default:
+	}
+
+	active, recent := f.Snapshot()
+	if len(active) != 0 || len(recent) != RecentSize {
+		t.Fatalf("active=%d recent=%d, want 0/%d", len(active), len(recent), RecentSize)
+	}
+	if recent[0].RequestID != "first-kept" || recent[0].ID != 1 || recent[0].InFlight {
+		t.Errorf("recent[0] = %+v", recent[0])
+	}
+	if recent[RecentSize-1].RequestID != "last-kept" || recent[RecentSize-1].ID != RecentSize {
+		t.Errorf("recent[last] = %+v", recent[RecentSize-1])
+	}
+	if peak, _ := f.Peak(); peak != 0 {
+		t.Errorf("peak = %d, want 0", peak)
+	}
+
+	id := f.Start(Entry{RequestID: "live-1"})
+	if id != RecentSize+1 {
+		t.Errorf("first live Start ID = %d, want %d", id, RecentSize+1)
+	}
+	f.End(Entry{ID: id, RequestID: "live-1", Status: 200, Outcome: "completed"})
+	_, recent = f.Snapshot()
+	if len(recent) != RecentSize || recent[RecentSize-1].RequestID != "live-1" || recent[RecentSize-1].ID != RecentSize+1 {
+		t.Errorf("post-live recent tail = %+v", recent[len(recent)-1])
 	}
 }
 

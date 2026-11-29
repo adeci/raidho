@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -405,6 +406,7 @@ func serve(ctx context.Context, args []string) error {
 	}
 	led := ledger.New(st.DB(), now)
 	feed := live.New(now)
+	seedLiveFeed(ctx, log, led, feed)
 	var scrubCfg scrub.Config
 	if cfg.scrubConfig != "" {
 		scrubCfg, err = scrub.LoadConfig(cfg.scrubConfig)
@@ -688,4 +690,47 @@ func upkeepLoop(
 			}
 		}
 	}
+}
+
+func seedLiveFeed(ctx context.Context, log *slog.Logger, led *ledger.Ledger, feed *live.Feed) {
+	attempts, err := led.Attempts(ctx, ledger.Filter{Since: time.Unix(0, 0)}, 0, live.RecentSize)
+	if err != nil {
+		log.Warn("seed live feed", "err", err)
+		return
+	}
+	if len(attempts) == 0 {
+		return
+	}
+	slices.Reverse(attempts)
+	entries := make([]live.Entry, 0, len(attempts))
+	for _, a := range attempts {
+		action := ""
+		if a.ScrubHits > 0 {
+			if a.ErrorCode == "secret_blocked" {
+				action = "block"
+			} else {
+				action = "redact"
+			}
+		}
+		entries = append(entries, live.Entry{
+			RequestID:   a.RequestID,
+			TS:          a.TS,
+			Key:         a.Key,
+			Route:       a.Route,
+			Model:       a.Model,
+			Upstream:    a.Upstream,
+			Account:     a.Account,
+			Sticky:      a.Sticky,
+			TTFTMS:      a.TTFT,
+			Status:      a.Status,
+			Outcome:     a.Outcome,
+			ErrorCode:   a.ErrorCode,
+			DurationMS:  a.Duration,
+			Tokens:      a.Tokens,
+			CostMicros:  a.CostMicros,
+			ScrubHits:   a.ScrubHits,
+			ScrubAction: action,
+		})
+	}
+	feed.Seed(entries)
 }

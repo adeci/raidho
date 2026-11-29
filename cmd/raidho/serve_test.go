@@ -21,6 +21,7 @@ import (
 	"github.com/adeci/raidho/internal/capture"
 	"github.com/adeci/raidho/internal/catalog"
 	"github.com/adeci/raidho/internal/ledger"
+	"github.com/adeci/raidho/internal/live"
 	"github.com/adeci/raidho/internal/metrics"
 	"github.com/adeci/raidho/internal/pool"
 	"github.com/adeci/raidho/internal/prices"
@@ -967,4 +968,62 @@ func TestParseConfigTimezone(t *testing.T) {
 			t.Fatalf("fallback: tz=%q loc=%v warn=%q err=%v", tz, loc, warn, err)
 		}
 	})
+}
+
+func TestSeedLiveFeed(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, filepath.Join(t.TempDir(), "router.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	keyID, err := st.InsertKey(ctx, store.Key{
+		Name: "alex", Hash: []byte("hash-1"), CreatedAt: time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC),
+		Cap: 16, Allow: []string{"*"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t0 := time.Date(2026, 11, 28, 15, 0, 0, 0, time.UTC)
+	led := ledger.New(st.DB(), func() time.Time { return t0 })
+	inTok, outTok, cost, ttft := int64(1200), int64(340), int64(42000), int64(180)
+	rows := []ledger.Row{
+		{
+			RequestID: "r1", TS: t0.Add(-2 * time.Minute), KeyID: keyID, Route: upstream.RouteMessages,
+			Upstream: "claude", Model: "claude-opus-5-5", Status: 200, Outcome: "completed",
+			Duration: 900 * time.Millisecond, TTFT: &ttft,
+			Tokens: usage.Tokens{Input: &inTok, Output: &outTok}, CostMicros: &cost,
+			ScrubHits: 2, ScrubRules: map[string]int{"github_pat": 2},
+		},
+		{
+			RequestID: "r2", TS: t0.Add(-time.Minute), KeyID: keyID, Route: upstream.RouteMessages,
+			Model: "claude-opus-5-5", Status: 400, Outcome: ledger.Rejected, ErrorCode: "secret_blocked",
+			Duration: 4 * time.Millisecond, ScrubHits: 1, ScrubRules: map[string]int{"aws_access_key_id": 1},
+		},
+	}
+	for _, r := range rows {
+		if err := led.Insert(ctx, r); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	feed := live.New(func() time.Time { return t0 })
+	seedLiveFeed(ctx, slog.New(slog.DiscardHandler), led, feed)
+
+	active, recent := feed.Snapshot()
+	if len(active) != 0 || len(recent) != 2 {
+		t.Fatalf("active=%d recent=%d, want 0/2", len(active), len(recent))
+	}
+	if recent[0].RequestID != "r1" || recent[0].Key != "alex" || recent[0].ScrubHits != 2 || recent[0].ScrubAction != "redact" || recent[0].CostMicros == nil || *recent[0].CostMicros != cost {
+		t.Errorf("recent[0] = %+v", recent[0])
+	}
+	if recent[1].RequestID != "r2" || recent[1].Outcome != ledger.Rejected || recent[1].ScrubHits != 1 || recent[1].ScrubAction != "block" {
+		t.Errorf("recent[1] = %+v", recent[1])
+	}
+
+	liveID := feed.Start(live.Entry{RequestID: "r3", Key: "alex", Model: "claude-opus-5-5"})
+	if liveID <= recent[1].ID {
+		t.Errorf("liveID=%d <= seeded max ID=%d", liveID, recent[1].ID)
+	}
 }

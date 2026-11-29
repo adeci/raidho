@@ -12,7 +12,7 @@ import (
 )
 
 const (
-	recentSize     = 80
+	RecentSize     = 80
 	maxSubscribers = 32
 )
 
@@ -116,10 +116,28 @@ func (f *Feed) End(e Entry) {
 	delete(f.active, e.ID)
 	e.InFlight = false
 	f.recent = append(f.recent, e)
-	if len(f.recent) > recentSize {
-		f.recent = f.recent[len(f.recent)-recentSize:]
+	if len(f.recent) > RecentSize {
+		f.recent = f.recent[len(f.recent)-RecentSize:]
 	}
 	f.publish(Event{Type: "end", Entry: e})
+}
+
+// Seed preloads finished entries (oldest first) at startup without publishing.
+func (f *Feed) Seed(entries []Entry) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(entries) > RecentSize {
+		entries = entries[len(entries)-RecentSize:]
+	}
+	for _, e := range entries {
+		f.seq++
+		e.ID = f.seq
+		e.InFlight = false
+		f.recent = append(f.recent, e)
+	}
+	if len(f.recent) > RecentSize {
+		f.recent = f.recent[len(f.recent)-RecentSize:]
+	}
 }
 
 // Snapshot lists both oldest first.
