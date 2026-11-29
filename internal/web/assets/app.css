@@ -612,10 +612,10 @@ svg.spline-morphing stop { transition: stop-color 240ms ease; }
 .usage-focus { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; min-width: 0; max-width: 100%; }
 .focus-pill {
   display: inline-flex; align-items: center; gap: 6px;
-  height: 20px; max-width: min(220px, 100%); padding: 0 7px;
+  height: 22px; max-width: min(220px, 100%); padding: 0 7px;
   border: 1px solid var(--accent-rule); border-radius: 4px;
   background: var(--accent-soft); color: var(--text);
-  font: 500 11.5px/1 var(--mono); cursor: pointer;
+  font: 500 11.5px/1.4 var(--mono); cursor: pointer;
   transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
 }
 .focus-pill:active { background: var(--accent-bg-hover); }
@@ -699,7 +699,7 @@ svg.spline-morphing stop { transition: stop-color 240ms ease; }
   display: flex; align-items: center;
   min-width: 0; height: 33px; padding: 0 8px; margin: 0;
   border: 0; border-radius: 3px; cursor: pointer;
-  font: 500 12px/1 var(--mono); color: var(--text); text-align: left;
+  font: 500 12px/1.4 var(--mono); color: var(--text); text-align: left;
   overflow: hidden; white-space: nowrap;
   background-color: color-mix(in srgb, var(--fc) 14%, var(--panel));
   box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--fc) 26%, var(--rule));
@@ -720,6 +720,7 @@ svg.spline-morphing stop { transition: stop-color 240ms ease; }
   font-weight: 400; font-size: 11.5px;
   box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--fc) 22%, var(--rule));
 }
+.flame-cell.tier2.is-member { font-weight: 500; }
 .flame-cell.tier2.tint-0 { background-color: color-mix(in srgb, var(--fc) 14%, var(--panel)); }
 .flame-cell.tier2.tint-1 { background-color: color-mix(in srgb, var(--fc) 9%, var(--panel)); }
 .flame-cell.tier2.tint-2 { background-color: color-mix(in srgb, var(--fc) 19%, var(--panel)); }
@@ -753,8 +754,12 @@ svg.spline-morphing stop { transition: stop-color 240ms ease; }
     background-color: color-mix(in srgb, var(--fc) 24%, var(--panel));
     box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--fc) 44%, var(--hover-rule));
   }
+  .flame-cell.is-zoom:hover .fl-back { color: var(--text); }
   .flame-cell.is-dim:not(.is-passive):hover { opacity: .60; }
 }
+.flame-cell .fl-back { display: none; flex: none; color: var(--muted); font-weight: 400; }
+.flame-cell.is-zoom .fl-back { display: inline; }
+.flame-cell.is-zoom:active .fl-back { color: var(--text); }
 .flame-cell .fl-dot { flex: none; width: 6px; height: 6px; border-radius: 50%; }
 .flame-cell .fl-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .flame-cell .fl-sep, .flame-cell .fl-pct { flex: none; color: var(--muted); font-weight: 400; }
@@ -825,17 +830,17 @@ svg.spline-morphing stop { transition: stop-color 240ms ease; }
 
 .usage-chart { height: 244px; display: flex; flex-direction: column; min-width: 0; }
 .usage-legend {
-  flex: none; height: 22px; display: flex; align-items: center; gap: 4px;
+  flex: none; height: 24px; display: flex; align-items: center; gap: 4px;
   overflow-x: auto; overflow-y: hidden; scrollbar-width: none; white-space: nowrap;
   font-size: 12px;
 }
 .usage-legend::-webkit-scrollbar { display: none; }
 .u-chip {
   flex: 0 1 auto; display: inline-flex; align-items: center; gap: 5px;
-  min-width: 56px; max-width: 124px; height: 20px; padding: 0 4px; margin: 0;
+  min-width: 56px; max-width: 124px; height: 22px; padding: 0 4px; margin: 0;
   border: 1px solid transparent; border-radius: 3px;
   background: transparent; color: var(--muted);
-  font: 11px/1 var(--mono); cursor: pointer;
+  font: 11px/1.4 var(--mono); cursor: pointer;
   transition: opacity 180ms ease, color 140ms ease, background-color 140ms ease, border-color 140ms ease;
 }
 @media (hover: hover) { .u-chip:hover { color: var(--text); background: var(--hover); } }
@@ -1432,7 +1437,7 @@ footer { color: var(--muted); font-size: 12.5px; display: flex; gap: 18px; flex-
   .feed .h { display: none; }
   .feed .r {
     display: flex; flex-direction: column; align-items: stretch; gap: 3px;
-    padding: 9px 4px 9px 0; cursor: pointer;
+    padding: 9px 14px 9px 0; cursor: pointer;
   }
   .feed .r:focus-visible { outline: 1px solid var(--accent-rule); outline-offset: -1px; }
   .feed .r-main { display: flex; align-items: center; gap: 8px; width: 100%; min-width: 0; }
@@ -1487,14 +1492,14 @@ footer { color: var(--muted); font-size: 12.5px; display: flex; gap: 18px; flex-
   .usage-table th.u-col-cache, .usage-table td.u-col-cache { display: none; }
   .usage-table th.u-col-req { width: 48px; }
   .usage-table th.u-col-tok { width: 60px; }
-  .usage-table th.u-col-cost { width: 76px; }
+  .usage-table th.u-col-cost { width: 86px; }
   .usage-table th, .usage-table td { padding: 9px 4px; }
   .usage-table td.n { font-size: 12px; }
   .usage-table th:first-child, .usage-table td:first-child { padding-left: 0; }
-  .usage-table th:last-child, .usage-table td:last-child { padding-right: 4px; }
+  .usage-table th:last-child, .usage-table td:last-child { padding-right: 14px; }
   .usage-table td.u-bar-cell:last-child {
-    background-size: calc(100% - 4px) 100%, calc(100% - 4px) 2px;
-    background-position: right 4px top, right 4px bottom;
+    background-size: calc(100% - 14px) 100%, calc(100% - 14px) 2px;
+    background-position: right 14px top, right 14px bottom;
   }
   .u-drill { padding: 3px 6px; font-size: 10.5px; min-height: 26px; }
   .usage-legend { height: 34px; gap: 6px; }
@@ -1510,10 +1515,11 @@ footer { color: var(--muted); font-size: 12.5px; display: flex; gap: 18px; flex-
   .models-box table { min-width: 0; width: 100%; table-layout: fixed; }
   .models-box .m-req, .models-box .m-cost, .models-box .m-rel, .models-box .m-fmt { display: none; }
   .models-box th.m-ctx { width: 56px; }
-  .models-box th.m-price { width: 108px; }
+  .models-box th.m-price { width: 118px; }
   .models-box th, .models-box td { padding: 8px 4px; }
   .models-box th:first-child, .models-box td:first-child { padding-left: 0; }
-  .models-box th:last-child, .models-box td:last-child { padding-right: 4px; }
+  .models-box th:last-child, .models-box td:last-child,
+  .models-box th.m-price, .models-box td.m-price { padding-right: 14px; }
 
   /* Heatmap header */
   h2.hm-head { flex-wrap: wrap; gap: 8px; }

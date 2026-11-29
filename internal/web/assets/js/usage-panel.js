@@ -354,11 +354,13 @@ function aggregateChildren(members, label) {
   return { label, requests, tokens, cost_micros, unpriced, members };
 }
 
-function makeFlameCell(isTier1, attrs) {
-  const dotEl = isTier1 ? h("i.fl-dot") : null;
+function makeFlameCell(isTier1, attrs, hasDot = isTier1) {
+  const backEl = isTier1 ? h("span.fl-back", { "aria-hidden": "true" }, "←") : null;
+  const dotEl = hasDot ? h("i.fl-dot") : null;
   const nameEl = h("span.fl-name");
   const pctEl = h("span.fl-pct");
   const inner = h("span.fl-in",
+    backEl,
     dotEl,
     nameEl,
     h("span.fl-meta", h("span.fl-sep", "·"), pctEl));
@@ -512,7 +514,7 @@ export class UsagePanel {
   }
 
   viewModeOf(z = this.zoom) {
-    return z && (z.kind === "other" || (z.kind === "group" && z.fromOther)) ? "other" : "root";
+    return z?.kind === "group" && z.fromOther ? `other-group:${z.label}` : "root";
   }
 
   parentFocus(label) {
@@ -528,6 +530,8 @@ export class UsagePanel {
   setZoomAndFocus(nextZoom, nextFocus, { swapChildOther = false, scrollTable = false } = {}) {
     if (this.viewModeOf(this.zoom) !== this.viewModeOf(nextZoom)) {
       this.pendingFlameSwap = true;
+    } else if ((this.zoom?.kind === "other") !== (nextZoom?.kind === "other")) {
+      this.pendingChildOtherSwap = true;
     }
     if (swapChildOther) this.pendingChildOtherSwap = true;
     if (scrollTable) this.scrollTableToFocus = true;
@@ -542,6 +546,11 @@ export class UsagePanel {
 
   zoomToOther() {
     this.setZoomAndFocus({ kind: "other" }, { kind: "other" }, { scrollTable: true });
+  }
+
+  toggleOther() {
+    if (this.zoom?.kind === "other") return this.clearAll();
+    this.zoomToOther();
   }
 
   zoomToChildOther(parent) {
@@ -1071,9 +1080,10 @@ export class UsagePanel {
     }
 
     const { total, trackW, viewMode } = plan;
-    const inOtherView = viewMode === "other";
+    const inOtherGroupView = viewMode !== "root";
     const activeGroupLabel = this.zoom?.kind === "group" ? this.zoom.label : null;
-    const viewTotal = inOtherView ? plan.rootOtherTotal : total;
+    const isOtherZoomed = this.zoom?.kind === "other";
+    const hasZoom = isOtherZoomed || activeGroupLabel !== null;
 
     const providerColors = by === "model"
       ? palette([...plan.rawFlame]
@@ -1085,31 +1095,18 @@ export class UsagePanel {
       ? (itemColors.get(g.label) || SERIES_PALETTE[fnv1a(g.label) % SERIES_PALETTE.length])
       : (providerColors.get(g.label) || elementShade(elOf(g.upstream || g.label), 0)));
 
-    // Build Tier 1 entries for the active viewMode ("root" or "other").
+    // Build Tier 1 entries: root track (head + other) or single drilled other-member group.
     const entries = [];
-    if (inOtherView) {
-      const oKey = this.foldKey("other");
-      const { head, more } = foldOtherResidual(plan.rootOther, plan.rootOtherTotal, metric, trackW, activeGroupLabel, this.foldMemory.get(oKey));
-      if (plan.rootOther.length && plan.rootOtherTotal) this.rememberFold(oKey, head, more);
-      for (const g of head) {
+    if (inOtherGroupView) {
+      const grp = activeGroupLabel ? plan.groupByLabel.get(activeGroupLabel) : null;
+      if (grp) {
         entries.push({
-          key: `g:${g.label}`,
+          key: `g:${grp.label}`,
           kind: "group",
-          g,
-          children: plan.childrenByLabel.get(g.label) || [],
+          g: grp,
+          children: plan.childrenByLabel.get(grp.label) || [],
           isOther: false,
           isPassive: false,
-        });
-      }
-      if (more.length) {
-        const agg = aggregateGroups(more, `more (${more.length})`, metric);
-        entries.push({
-          key: "more",
-          kind: "more",
-          g: agg,
-          children: agg.children,
-          isOther: true,
-          isPassive: true,
         });
       }
     } else {
@@ -1184,7 +1181,7 @@ export class UsagePanel {
           onpointerenter: e => { if (e.pointerType === "mouse") showTip(e, rec.tip); },
           onpointermove: e => { if (e.pointerType === "mouse") showTip(e, rec.tip); },
           onpointerleave: () => clearTip(),
-        });
+        }, !entry.isOther);
         const childrenEl = h("div.flame-children");
         const groupEl = h("div.flame-group", t1.btn, childrenEl);
         rec.t1 = t1;
@@ -1219,7 +1216,7 @@ export class UsagePanel {
     }
 
     const innerTrackW = Math.max(1, trackW - entries.length * 2);
-    const rawViewShares = entries.map(e => (viewTotal > 0 ? metricVal(e.g, metric) / viewTotal : 0));
+    const rawViewShares = entries.map(e => (inOtherGroupView ? 1 : (total > 0 ? metricVal(e.g, metric) / total : 0)));
     const t1Floors = entries.map(e => (e.isOther
       ? Math.min(36 / innerTrackW, 0.30)
       : Math.min(14 / innerTrackW, 0.15)));
@@ -1231,16 +1228,16 @@ export class UsagePanel {
       const { g, children, isOther, isPassive, kind } = entry;
       const gVal = metricVal(g, metric);
       const rawShareTotal = gVal / total;
-      const rawShareView = rawViewShares[idx];
       const visWeight = visWeights[idx];
       const gColor = isOther ? OTHER_COLOR : groupColorOf(g);
 
-      const isZoomedTarget = activeGroupLabel !== null && kind === "group" && g.label === activeGroupLabel;
-      const isCollapsed = activeGroupLabel !== null && !isZoomedTarget;
+      const isZoomedTarget = (kind === "other" && isOtherZoomed)
+        || (kind === "group" && activeGroupLabel !== null && g.label === activeGroupLabel);
+      const isCollapsed = hasZoom && !isZoomedTarget;
       const targetGroupPx = isZoomedTarget
         ? Math.max(0, trackW - 2)
         : isCollapsed ? 0 : visWeight * innerTrackW;
-      const inChildOther = isZoomedTarget && !!this.zoom?.childOther;
+      const inChildOther = isZoomedTarget && kind === "group" && !!this.zoom?.childOther;
 
       rec.isCollapsed = isCollapsed;
       rec.groupEl.style.flexGrow = isCollapsed ? "0" : isZoomedTarget ? "1" : String(visWeight);
@@ -1264,13 +1261,13 @@ export class UsagePanel {
         || (by === "model" && f?.kind === "item" && children.some(c => c.label === f.key))
         || inChildOther
       );
-      const gDim = !activeGroupLabel && !inOtherView && !!f && !gFocused && !gRelated;
+      const gDim = !hasZoom && !!f && !gFocused && !gRelated;
 
       rec.onClick = isPassive
         ? null
         : kind === "other"
-          ? () => this.zoomToOther()
-          : () => this.toggleParent(g.label, inOtherView);
+          ? () => this.toggleOther()
+          : () => this.toggleParent(g.label, inOtherGroupView);
 
       const gCost = money(g.cost_micros, g.unpriced);
       const gRows = [
@@ -1278,20 +1275,19 @@ export class UsagePanel {
         ["tokens", tok(g.tokens)],
         ["requests", int(g.requests)],
       ];
-      if (inOtherView) gRows.push(["of other", pct1(rawShareView)]);
+      if (inOtherGroupView && plan.rootOtherTotal > 0) gRows.push(["of other", pct1(gVal / plan.rootOtherTotal)]);
       gRows.push(["share", pct1(rawShareTotal)]);
       if (g.unpriced) gRows.push(["unpriced", int(g.unpriced), "warn"]);
       if (g.revoked_at) gRows.push(["status", `revoked ${stamp(g.revoked_at)}`, "dim"]);
 
       let tipMembers = null;
       let moreCount = 0;
-      if (kind === "other" || kind === "more") {
-        const limit = kind === "more" ? 8 : 6;
-        const denom = kind === "more" ? viewTotal : total;
+      if (kind === "other") {
+        const limit = 6;
         tipMembers = g.members.slice(0, limit).map(m => ({
           name: m.label,
           color: groupColorOf(m),
-          val: pct1(denom > 0 ? metricVal(m, metric) / denom : 0),
+          val: pct1(total > 0 ? metricVal(m, metric) / total : 0),
         }));
         moreCount = Math.max(0, g.members.length - limit);
       }
@@ -1304,11 +1300,11 @@ export class UsagePanel {
         hint: isPassive
           ? "listed in usage table"
           : kind === "other"
-            ? `click to expand ${g.members.length} items`
+            ? (isZoomedTarget ? "click or press Esc to zoom out" : `click to expand ${g.members.length} items`)
             : inChildOther
               ? `click to show all models of ${g.label}`
               : isZoomedTarget
-                ? (inOtherView ? "click or press Esc to return to other" : "click or press Esc to zoom out")
+                ? (inOtherGroupView ? "click or press Esc to return to other" : "click or press Esc to zoom out")
                 : "click to zoom in",
       };
 
@@ -1324,29 +1320,33 @@ export class UsagePanel {
       else t1Btn.removeAttribute("tabindex");
 
       if (isCollapsed) {
-        if (rebuilt) patchFlameCell(rec.t1, g.label, "", "none", gColor);
+        if (rebuilt) patchFlameCell(rec.t1, g.label, "", "none", isOther ? null : gColor);
         for (const cRec of rec.children) cRec.cell.btn.setAttribute("tabindex", "-1");
         return;
       }
 
       let t1Fit = "none";
-      let t1Pct = pctCell(rawShareView);
+      let t1Pct = pctCell(rawShareTotal);
       if (isZoomedTarget && targetGroupPx >= 230) {
         t1Fit = "full";
-        if (inChildOther) {
+        if (kind === "other") {
+          t1Pct = `${pct1(rawShareTotal)} of total`;
+        } else if (inChildOther) {
           const m = plan.zoomedChildOther.length;
           const coShare = gVal > 0 ? plan.zoomedChildOtherSum / gVal : 0;
           t1Pct = `other models (${m}) · ${pct1(coShare)} of ${g.label}`;
+        } else if (inOtherGroupView) {
+          t1Pct = `${pct1(rawShareTotal)} of total`;
         } else {
           t1Pct = `100% of selection (${pct1(rawShareTotal)} of total)`;
         }
       } else if (targetGroupPx >= 112) {
         t1Fit = "full";
-        if (inChildOther) t1Pct = `other (${plan.zoomedChildOther.length})`;
+        if (inChildOther) t1Pct = `other models (${plan.zoomedChildOther.length})`;
       } else if (targetGroupPx >= 48) {
         t1Fit = "short";
       }
-      patchFlameCell(rec.t1, g.label, t1Pct, t1Fit, gColor);
+      patchFlameCell(rec.t1, g.label, t1Pct, t1Fit, isOther ? null : gColor);
 
       this.renderGroupChildren(rec, entry, {
         by,
@@ -1355,8 +1355,9 @@ export class UsagePanel {
         trackW,
         targetGroupPx,
         isZoomedTarget,
-        inOtherView,
+        inOtherGroupView,
         inChildOther,
+        groupColorOf,
         plan,
         showTip,
         clearTip,
@@ -1373,15 +1374,16 @@ export class UsagePanel {
   renderGroupChildren(rec, entry, ctx) {
     const { g, children, kind: gKind, isPassive } = entry;
     const {
-      by, metric, total, trackW, targetGroupPx,
-      isZoomedTarget, inOtherView, inChildOther,
-      plan, showTip, clearTip, shouldSwapChildOther,
+      by, metric, total, targetGroupPx,
+      isZoomedTarget, inOtherGroupView, inChildOther,
+      groupColorOf, plan, showTip, clearTip, shouldSwapChildOther,
     } = ctx;
 
+    const isOtherMembers = isZoomedTarget && gKind === "other";
     const childSum = children.reduce((acc, c) => acc + metricVal(c, metric), 0);
     const childSpecs = [];
 
-    if (!children.length || !childSum) {
+    if (!isOtherMembers && (!children.length || !childSum)) {
       if (rec.childrenSig !== "empty") {
         rec.childrenSig = "empty";
         rec.children = [];
@@ -1391,7 +1393,46 @@ export class UsagePanel {
       return;
     }
 
-    if (inChildOther) {
+    if (isOtherMembers) {
+      const oKey = this.foldKey("other");
+      const { head, more } = foldOtherResidual(plan.rootOther, plan.rootOtherTotal, metric, targetGroupPx, null, this.foldMemory.get(oKey));
+      if (plan.rootOther.length && plan.rootOtherTotal) this.rememberFold(oKey, head, more);
+      for (const m of head) {
+        const mVal = metricVal(m, metric);
+        const shareOther = plan.rootOtherTotal > 0 ? mVal / plan.rootOtherTotal : 0;
+        childSpecs.push({
+          key: `om:${m.label}`,
+          kind: "otherMember",
+          c: m,
+          name: m.label,
+          color: groupColorOf(m),
+          hasDot: true,
+          rawShareView: shareOther,
+          rawShareParent: shareOther,
+          rawShareTotal: mVal / total,
+          isOther: false,
+          isPassive: false,
+        });
+      }
+      if (more.length) {
+        const agg = aggregateGroups(more, `more (${more.length})`, metric);
+        const oVal = metricVal(agg, metric);
+        const shareOther = plan.rootOtherTotal > 0 ? oVal / plan.rootOtherTotal : 0;
+        childSpecs.push({
+          key: `om-more:${more.length}`,
+          kind: "otherMore",
+          c: agg,
+          name: agg.label,
+          color: OTHER_COLOR,
+          hasDot: false,
+          rawShareView: shareOther,
+          rawShareParent: shareOther,
+          rawShareTotal: oVal / total,
+          isOther: true,
+          isPassive: true,
+        });
+      }
+    } else if (inChildOther) {
       const tail = plan.zoomedChildOther;
       const tailSum = plan.zoomedChildOtherSum;
       const pinChild = (by === "key" && this.focus?.kind === "leaf" && this.focus.parent === g.label)
@@ -1535,7 +1576,9 @@ export class UsagePanel {
         const cRec = { cell: null, tip: null, onClick: null };
         const cls = sp.isOther
           ? (sp.isPassive ? "is-other is-passive" : "is-other")
-          : modelTint(sp.c.label);
+          : sp.kind === "otherMember"
+            ? "is-member"
+            : modelTint(sp.c.label);
         const cell = makeFlameCell(false, {
           type: "button",
           class: cls,
@@ -1544,13 +1587,13 @@ export class UsagePanel {
           onpointerenter: e => { if (e.pointerType === "mouse") showTip(e, cRec.tip); },
           onpointermove: e => { if (e.pointerType === "mouse") showTip(e, cRec.tip); },
           onpointerleave: () => clearTip(),
-        });
+        }, !!sp.hasDot);
         cRec.cell = cell;
         rec.children.push(cRec);
         return cell.btn;
       });
       fill(rec.childrenEl, childNodes);
-      if (shouldSwapChildOther && isZoomedTarget && !reducedMotion()) {
+      if (shouldSwapChildOther && (isZoomedTarget || gKind === "other") && !reducedMotion()) {
         rec.childrenEl.classList.remove("flame-swap");
         void rec.childrenEl.offsetWidth;
         rec.childrenEl.classList.add("flame-swap");
@@ -1563,8 +1606,10 @@ export class UsagePanel {
     rec.childrenEl.classList.toggle("tight", tightChildren);
     const childTrackPx = Math.max(1, targetGroupPx - (tightChildren ? 0 : Math.max(0, nChildren - 1) * 2));
     const cFloors = childSpecs.map(sp => (sp.isOther
-      ? Math.min(32 / childTrackPx, 0.30)
-      : Math.min(10 / childTrackPx, 0.15)));
+      ? Math.min(36 / childTrackPx, 0.30)
+      : sp.kind === "otherMember"
+        ? Math.min(14 / childTrackPx, 0.15)
+        : Math.min(10 / childTrackPx, 0.15)));
     const cWeights = normalizeVisualWeights(childSpecs.map(sp => sp.rawShareView), cFloors);
     const f = this.focus;
     const cParentOnly = (by === "key" && f?.kind === "item" && f.key === g.label)
@@ -1577,17 +1622,17 @@ export class UsagePanel {
       const cVal = metricVal(c, metric);
       const cWeight = cWeights[ci];
       const cPx = cWeight * childTrackPx;
-      const cColor = isOther ? OTHER_COLOR : modelShade(c, g.upstream || g.label);
+      const cColor = sp.color || (isOther ? OTHER_COLOR : modelShade(c, g.upstream || g.label));
 
       let cDirect = false;
       let cFocused = false;
       let cDim = false;
-      if (gKind === "other") {
-        cFocused = f?.kind === "other";
-        cDim = !!f && !cFocused;
-      } else if (inOtherView && !isZoomedTarget) {
+      if (isOtherMembers) {
         cFocused = false;
         cDim = false;
+      } else if (gKind === "other") {
+        cFocused = f?.kind === "other";
+        cDim = !!f && !cFocused;
       } else if (cKind === "model") {
         const cTarget = by === "key"
           ? { kind: "leaf", parent: g.label, model: c.label }
@@ -1610,14 +1655,16 @@ export class UsagePanel {
 
       if (sp.isPassive) {
         cRec.onClick = null;
+      } else if (cKind === "otherMember") {
+        cRec.onClick = () => this.toggleParent(c.label, true);
       } else if (gKind === "other") {
         cRec.onClick = () => this.zoomToOther();
       } else if (cKind === "childOther") {
         cRec.onClick = () => this.zoomToChildOther(g.label);
       } else if (cKind === "summary" || cKind === "unzoomedOther") {
-        cRec.onClick = () => this.toggleParent(g.label, inOtherView);
+        cRec.onClick = () => this.toggleParent(g.label, inOtherGroupView);
       } else {
-        cRec.onClick = () => this.toggleLeaf(g.label, c.label, inOtherView);
+        cRec.onClick = () => this.toggleLeaf(g.label, c.label, inOtherGroupView);
       }
 
       const cCost = money(c.cost_micros, c.unpriced);
@@ -1626,14 +1673,23 @@ export class UsagePanel {
         ["tokens", tok(c.tokens)],
         ["requests", int(c.requests)],
       ];
-      if (inChildOther) cRows.push(["of other", pct1(rawShareView)]);
+      if (isOtherMembers || inChildOther) cRows.push(["of other", pct1(rawShareView)]);
       cRows.push(["of total", pct1(rawShareTotal)]);
-      if (cKind !== "summary") cRows.push([`of ${g.label}`, pct1(rawShareParent)]);
+      if (!isOtherMembers && cKind !== "summary") cRows.push([`of ${g.label}`, pct1(rawShareParent)]);
       if (c.unpriced) cRows.push(["unpriced", int(c.unpriced), "warn"]);
+      if (c.revoked_at) cRows.push(["status", `revoked ${stamp(c.revoked_at)}`, "dim"]);
 
       let tipMembers = null;
       let moreCount = 0;
-      if (cKind === "summary" || cKind === "unzoomedOther" || cKind === "childOther" || cKind === "childMore") {
+      if (cKind === "otherMore") {
+        const limit = 8;
+        tipMembers = c.members.slice(0, limit).map(m => ({
+          name: m.label,
+          color: groupColorOf(m),
+          val: pct1(plan.rootOtherTotal > 0 ? metricVal(m, metric) / plan.rootOtherTotal : 0),
+        }));
+        moreCount = Math.max(0, c.members.length - limit);
+      } else if (cKind === "summary" || cKind === "unzoomedOther" || cKind === "childOther" || cKind === "childMore") {
         const limit = cKind === "childOther" || cKind === "childMore" ? 8 : 6;
         const denom = cKind === "childMore" ? plan.zoomedChildOtherSum : childSum;
         tipMembers = c.members.slice(0, limit).map(m => ({
@@ -1645,21 +1701,23 @@ export class UsagePanel {
       }
 
       cRec.tip = {
-        title: cKind === "summary" ? `${g.label} · ${name}` : `${g.label} › ${c.label}`,
+        title: isOtherMembers ? c.label : cKind === "summary" ? `${g.label} · ${name}` : `${g.label} › ${c.label}`,
         rows: cRows,
         members: tipMembers,
         moreCount,
         hint: sp.isPassive
           ? "listed in usage table"
-          : gKind === "other"
-            ? `click to expand ${g.members.length} items`
-            : cKind === "childOther"
-              ? `click to expand ${c.members.length} models`
-              : cKind === "summary" || cKind === "unzoomedOther"
-                ? `click to zoom into ${g.label}`
-                : cDirect
-                  ? "click to clear model focus"
-                  : "click to focus model",
+          : cKind === "otherMember"
+            ? `click to zoom into ${c.label}`
+            : gKind === "other"
+              ? `click to expand ${g.members.length} items`
+              : cKind === "childOther"
+                ? `click to expand ${c.members.length} models`
+                : cKind === "summary" || cKind === "unzoomedOther"
+                  ? `click to zoom into ${g.label}`
+                  : cDirect
+                    ? "click to clear model focus"
+                    : "click to focus model",
       };
 
       const btn = cRec.cell.btn;
@@ -1668,18 +1726,22 @@ export class UsagePanel {
       btn.classList.toggle("is-focus", cDirect || (!isZoomedTarget && cFocused));
       btn.classList.toggle("is-dim", cDim);
       btn.setAttribute("aria-pressed", String(cDirect));
-      btn.setAttribute("aria-label", `${g.label} › ${c.label}: ${formatMetric(metric, cVal)} (${pct1(rawShareTotal)})`);
+      btn.setAttribute("aria-label", isOtherMembers
+        ? `${c.label}: ${formatMetric(metric, cVal)} (${pct1(rawShareTotal)})`
+        : `${g.label} › ${c.label}: ${formatMetric(metric, cVal)} (${pct1(rawShareTotal)})`);
       btn.removeAttribute("tabindex");
 
       const pctText = cKind === "summary"
         ? ""
-        : inChildOther
+        : (isOtherMembers || inChildOther)
           ? pctCell(rawShareView)
-          : (isZoomedTarget || inOtherView ? pctCell(rawShareParent) : pctCell(rawShareTotal));
+          : (isZoomedTarget ? pctCell(rawShareParent) : pctCell(rawShareTotal));
       const cFit = cKind === "summary"
         ? (cPx >= 44 ? "short" : "none")
-        : cPx >= 108 ? "full" : cPx >= 44 ? "short" : "none";
-      patchFlameCell(cRec.cell, name, pctText, cFit);
+        : cKind === "otherMember"
+          ? (cPx >= 112 ? "full" : cPx >= 48 ? "short" : "none")
+          : (cPx >= 108 ? "full" : cPx >= 44 ? "short" : "none");
+      patchFlameCell(cRec.cell, name, pctText, cFit, sp.hasDot ? cColor : null);
     });
   }
 
