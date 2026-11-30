@@ -7,8 +7,8 @@ import { morphNumber } from "./morph.js";
 // The pool clock is a unified 270° runway dial (0% … 100% clockwise from 12
 // o'clock to 9 o'clock). Because 0%→100% of a weekly quota and 0d→7d until
 // reset share the exact same linear scale, an outer 1d–7d chapter ring pairs
-// with a reset-time diamond on each account's track: a bar reaching past its
-// diamond has enough quota to last until reset; stopping short shows a dashed
+// with a hairline reset tick on each account's track: a bar reaching past its
+// tick has enough quota to last until reset; stopping short shows a dashed
 // amber shortfall. The open top-left quadrant holds untruncated account labels.
 const C = 170, HOUR = 3600e3;
 const SWEEP = 270;
@@ -241,13 +241,15 @@ function ringLabel(a, r, size) {
     style: { fill: a.state === "cooling" ? "var(--warn)" : "var(--ring-label)" } }, text);
 }
 
-function diamondTransform(r, deg) {
-  const [dx, dy] = pt(r, deg);
-  return { dx, dy, x: f2(dx - 3.4), y: f2(dy - 3.4), rot: `rotate(${(deg + 45).toFixed(1)} ${f2(dx)} ${f2(dy)})` };
+function resetTickCoords(r, width, deg) {
+  const half = width * 0.76;
+  const [x1, y1] = pt(r - half, deg);
+  const [x2, y2] = pt(r + half, deg);
+  return { x1: f2(x1), y1: f2(y1), x2: f2(x2), y2: f2(y2) };
 }
 
 function ringBand(r, width, a, w, t0, healthyColor, cls, opts = {}) {
-  const { withEmber = false, withRunway = false, filters = null } = opts;
+  const { withLive = false, withRunway = false } = opts;
   const left = leftOf(w);
   const tint = winTint(a, w, healthyColor);
   const fullD = arc(r, 0, SWEEP);
@@ -255,46 +257,30 @@ function ringBand(r, width, a, w, t0, healthyColor, cls, opts = {}) {
   const vis = left > 0 ? "visible" : "hidden";
   const qDeg = Math.max(0.8, (left || 0) * SWEEP);
   const activeD = left > 0 ? arc(r, 0, qDeg) : "";
-  const [tx, ty] = pt(r, qDeg);
+  const rimR = r + width * 0.5 + 2.4;
+  const rimD = left > 0 ? arc(rimR, 0, qDeg) : "";
 
   const track = s("path", { class: "clk-track", d: fullD, fill: "none", style: { stroke: "var(--ring-track)" }, "stroke-width": f2(width) });
 
-  let emberUnder = null, emberOver = null, emberHalo = null, emberCore = null, emberTipGlow = null, emberTipDot = null;
-  if (withEmber && filters) {
-    emberHalo = s("path", {
-      class: "clk-energy-anim clk-ember-halo",
-      d: activeD,
+  let liveEnv = null, liveSheen = null, liveRim = null;
+  if (withLive) {
+    liveRim = s("path", {
+      class: "clk-energy-anim clk-live-rim",
+      d: rimD,
       fill: "none",
-      filter: `url(#${filters.fWide})`,
       visibility: vis,
-      "stroke-width": f2(width + 6.2),
-      "stroke-linecap": "round",
+      "stroke-width": "1.15",
       "aria-hidden": "true",
     });
-    emberUnder = s("g", { class: "clk-energy-env" }, emberHalo);
-
-    emberCore = s("path", {
-      class: "clk-energy-anim clk-ember-core",
+    liveSheen = s("path", {
+      class: "clk-energy-anim clk-live-sheen",
       d: activeD,
       fill: "none",
       visibility: vis,
-      "stroke-width": f2(Math.max(1.8, width * 0.34)),
+      "stroke-width": f2(width),
       "aria-hidden": "true",
     });
-    emberTipGlow = s("circle", {
-      class: "clk-energy-anim clk-ember-tip",
-      cx: f2(tx), cy: f2(ty), r: f2(width * 1.02),
-      filter: `url(#${filters.fSoft})`,
-      visibility: vis,
-      "aria-hidden": "true",
-    });
-    emberTipDot = s("circle", {
-      class: "clk-energy-anim clk-ember-tip",
-      cx: f2(tx), cy: f2(ty), r: f2(Math.max(2, width * 0.38)),
-      visibility: vis,
-      "aria-hidden": "true",
-    });
-    emberOver = s("g", { class: "clk-energy-env" }, emberCore, emberTipGlow, emberTipDot);
+    liveEnv = s("g", { class: "clk-energy-env" }, liveRim, liveSheen);
   }
 
   const main = s("path", {
@@ -308,9 +294,9 @@ function ringBand(r, width, a, w, t0, healthyColor, cls, opts = {}) {
     "stroke-width": f2(width),
   });
 
-  // Runway reset diamond + amber shortfall gap when quota left < cycle time left.
-  let shortfall = null, diamond = null;
-  let shortD = "", shortVis = "hidden", diaVis = "hidden", diaCol = "var(--brand)", diaKey = "";
+  // Runway hairline reset tick + dashed amber shortfall gap when quota left < cycle time left.
+  let shortfall = null, resetMark = null;
+  let shortD = "", shortVis = "hidden", markVis = "hidden", markKey = "";
   if (withRunway) {
     const tFrac = cycleLeftFrac(w, t0);
     if (tFrac != null) {
@@ -320,10 +306,10 @@ function ringBand(r, width, a, w, t0, healthyColor, cls, opts = {}) {
         shortD = arc(r, Math.max(0.5, left * SWEEP), tDeg);
         shortVis = "visible";
       }
-      diaVis = "visible";
-      diaCol = behind ? "var(--warn)" : "var(--brand)";
-      const dm = diamondTransform(r, tDeg);
-      diaKey = `${dm.x}:${dm.y}:${diaCol}`;
+      markVis = "visible";
+      const markCol = behind ? "var(--warn)" : "var(--reset-tick)";
+      const tc = resetTickCoords(r, width, tDeg);
+      markKey = `${tc.x1}:${tc.y1}:${tc.x2}:${tc.y2}:${markCol}`;
       shortfall = s("path", {
         class: "clk-shortfall",
         d: shortD,
@@ -333,28 +319,27 @@ function ringBand(r, width, a, w, t0, healthyColor, cls, opts = {}) {
         "stroke-dasharray": "2.6 2.2",
         "aria-hidden": "true",
       });
-      diamond = s("rect", {
+      resetMark = s("line", {
         class: "clk-reset-mark",
-        x: dm.x, y: dm.y, width: 6.8, height: 6.8, rx: 1,
-        transform: dm.rot,
-        visibility: diaVis,
-        style: { fill: diaCol },
+        x1: tc.x1, y1: tc.y1, x2: tc.x2, y2: tc.y2,
+        visibility: markVis,
+        style: { stroke: markCol },
         "aria-hidden": "true",
       });
     } else {
       shortfall = s("path", { class: "clk-shortfall", d: "", fill: "none", visibility: "hidden", "stroke-width": f2(width), "stroke-dasharray": "2.6 2.2", "aria-hidden": "true" });
-      diamond = s("rect", { class: "clk-reset-mark", x: 0, y: 0, width: 6.8, height: 6.8, rx: 1, visibility: "hidden", style: { fill: "var(--brand)" }, "aria-hidden": "true" });
+      resetMark = s("line", { class: "clk-reset-mark", x1: 0, y1: 0, x2: 0, y2: 0, visibility: "hidden", style: { stroke: "var(--reset-tick)" }, "aria-hidden": "true" });
     }
   }
 
-  const nodes = [track, emberUnder, main, emberOver, shortfall, diamond].filter(Boolean);
+  const nodes = [track, main, liveEnv, shortfall, resetMark].filter(Boolean);
   return {
     nodes,
     tint,
     ref: {
-      r, healthyColor, main, off, tint, vis, activeD,
-      emberHalo, emberCore, emberTipGlow, emberTipDot,
-      shortfall, diamond, shortD, shortVis, diaVis, diaKey,
+      r, width, rimR, healthyColor, main, off, tint, vis, activeD,
+      liveSheen, liveRim,
+      shortfall, resetMark, shortD, shortVis, markVis, markKey,
     },
   };
 }
@@ -374,30 +359,20 @@ function patchRingBand(ref, a, w, t0) {
   }
   if (vis !== ref.vis) {
     ref.main.setAttribute("visibility", vis);
-    ref.emberHalo?.setAttribute("visibility", vis);
-    ref.emberCore?.setAttribute("visibility", vis);
-    ref.emberTipGlow?.setAttribute("visibility", vis);
-    ref.emberTipDot?.setAttribute("visibility", vis);
+    ref.liveSheen?.setAttribute("visibility", vis);
+    ref.liveRim?.setAttribute("visibility", vis);
     ref.vis = vis;
   }
-  if (ref.emberHalo) {
+  if (ref.liveSheen) {
     const qDeg = Math.max(0.8, (left || 0) * SWEEP);
     const activeD = left > 0 ? arc(ref.r, 0, qDeg) : "";
     if (activeD !== ref.activeD) {
-      ref.emberHalo.setAttribute("d", activeD);
-      ref.emberCore.setAttribute("d", activeD);
-      if (left > 0) {
-        const [tx, ty] = pt(ref.r, qDeg);
-        const fx = f2(tx), fy = f2(ty);
-        ref.emberTipGlow.setAttribute("cx", fx);
-        ref.emberTipGlow.setAttribute("cy", fy);
-        ref.emberTipDot.setAttribute("cx", fx);
-        ref.emberTipDot.setAttribute("cy", fy);
-      }
+      ref.liveSheen.setAttribute("d", activeD);
+      ref.liveRim.setAttribute("d", left > 0 ? arc(ref.rimR, 0, qDeg) : "");
       ref.activeD = activeD;
     }
   }
-  if (ref.diamond) {
+  if (ref.resetMark) {
     const tFrac = cycleLeftFrac(w, t0);
     if (tFrac != null) {
       const tDeg = tFrac * SWEEP;
@@ -412,35 +387,36 @@ function patchRingBand(ref, a, w, t0) {
         ref.shortfall.setAttribute("visibility", shortVis);
         ref.shortVis = shortVis;
       }
-      const diaCol = behind ? "var(--warn)" : "var(--brand)";
-      const dm = diamondTransform(ref.r, tDeg);
-      const diaKey = `${dm.x}:${dm.y}:${diaCol}`;
-      if (diaKey !== ref.diaKey) {
-        ref.diamond.setAttribute("x", dm.x);
-        ref.diamond.setAttribute("y", dm.y);
-        ref.diamond.setAttribute("transform", dm.rot);
-        ref.diamond.style.fill = diaCol;
-        ref.diaKey = diaKey;
+      const markCol = behind ? "var(--warn)" : "var(--reset-tick)";
+      const tc = resetTickCoords(ref.r, ref.width, tDeg);
+      const markKey = `${tc.x1}:${tc.y1}:${tc.x2}:${tc.y2}:${markCol}`;
+      if (markKey !== ref.markKey) {
+        ref.resetMark.setAttribute("x1", tc.x1);
+        ref.resetMark.setAttribute("y1", tc.y1);
+        ref.resetMark.setAttribute("x2", tc.x2);
+        ref.resetMark.setAttribute("y2", tc.y2);
+        ref.resetMark.style.stroke = markCol;
+        ref.markKey = markKey;
       }
-      if (ref.diaVis !== "visible") {
-        ref.diamond.setAttribute("visibility", "visible");
-        ref.diaVis = "visible";
+      if (ref.markVis !== "visible") {
+        ref.resetMark.setAttribute("visibility", "visible");
+        ref.markVis = "visible";
       }
     } else {
       if (ref.shortVis !== "hidden") {
         ref.shortfall.setAttribute("visibility", "hidden");
         ref.shortVis = "hidden";
       }
-      if (ref.diaVis !== "hidden") {
-        ref.diamond.setAttribute("visibility", "hidden");
-        ref.diaVis = "hidden";
+      if (ref.markVis !== "hidden") {
+        ref.resetMark.setAttribute("visibility", "hidden");
+        ref.markVis = "hidden";
       }
     }
   }
   return tint;
 }
 
-function rings(items, t0, filters, st) {
+function rings(items, t0, st) {
   const kids = [];
   const pitch = Math.min(18, (RINGS_OUT - RINGS_IN) / Math.max(items.length, 1));
   const mainW = Math.min(6.4, Math.max(4.8, pitch * 0.4));
@@ -453,7 +429,7 @@ function rings(items, t0, filters, st) {
     const rMain = sub ? rMid + pairH / 2 - mainW / 2 : rMid;
     const rSub = rMid - pairH / 2 + subW / 2;
 
-    const mainBand = ringBand(rMain, mainW, a, primary, t0, "var(--ok)", "clk-arc-main", { withEmber: true, withRunway: true, filters });
+    const mainBand = ringBand(rMain, mainW, a, primary, t0, "var(--ok)", "clk-arc-main", { withLive: true, withRunway: true });
     const subBand = sub ? ringBand(rSub, subW, a, sub, t0, "var(--accent)", "clk-arc-sub") : null;
     const lbl = ringLabel(a, rMid, size);
 
@@ -735,7 +711,7 @@ function legend(items, dialed, rest, t0) {
   return h("div.legend",
     dialed.length ? h("span", h("i", { style: { background: "var(--ok)" } }), subNames.length ? "% left (main)" : "% left") : null,
     subNames.length ? h("span", h("i", { style: { background: "var(--accent)", height: "4px", verticalAlign: "2px" } }), subNames.length === 1 ? `${subNames[0]} window` : "short window") : null,
-    hasReset ? h("span", h("i.clk-leg-dia"), "reset time (bar past mark = on pace)") : null,
+    hasReset ? h("span", h("i.clk-leg-mark"), "reset mark") : null,
     hasShortfall ? h("span", h("i.clk-leg-short"), "shortfall") : null,
     hasWarn ? h("span", h("i", { style: { background: "var(--warn)" } }), "under 30% or cooling") : null,
     hasBad ? h("span", h("i", { style: { background: "var(--bad)" } }), "under 10% / depleted") : null,
@@ -923,20 +899,15 @@ export function drawClock(el, { accounts, active }) {
 
   const id = ++svgSeq;
   const clipId = `clk-hub-clip-${id}`;
-  const filters = { fSoft: `clk-glow-soft-${id}`, fWide: `clk-glow-wide-${id}` };
   const defs = s("defs", null,
-    s("clipPath", { id: clipId }, s("rect", { x: C - 30, y: C - 16, width: 60, height: 19 })),
-    s("filter", { id: filters.fSoft, filterUnits: "userSpaceOnUse", x: -12, y: -12, width: 364, height: 364 },
-      s("feGaussianBlur", { stdDeviation: 3.2 })),
-    s("filter", { id: filters.fWide, filterUnits: "userSpaceOnUse", x: -12, y: -12, width: 364, height: 364 },
-      s("feGaussianBlur", { stdDeviation: 5.2 }))
+    s("clipPath", { id: clipId }, s("rect", { x: C - 30, y: C - 16, width: 60, height: 19 }))
   );
 
   const hubCur = s("text", { class: "clk-hub-cur", x: C, y: C - 1.5, "text-anchor": "middle" }, st.hubText);
   const hubNumG = s("g", { class: "clk-hub-num", "clip-path": `url(#${clipId})` }, hubCur);
   const hubGroup = s("g", { class: "clk-hub is-settled" },
     s("g", { class: "clk-hub-env" },
-      s("circle", { class: "clk-hub-glow", cx: C, cy: C, r: 26.5, fill: "none", filter: `url(#${filters.fSoft})` })),
+      s("circle", { class: "clk-hub-glow", cx: C, cy: C, r: 27.5, fill: "none" })),
     s("circle", { class: "clk-hub-bg", cx: C, cy: C, r: 24 }),
     hubNumG,
     label(C, C + 10.5, "ready", { "font-size": 8.5 }));
@@ -947,7 +918,7 @@ export function drawClock(el, { accounts, active }) {
   const svg = s("svg", { viewBox: "-6 -6 352 352", role: "img", "aria-label": `Pool clock: ${healthy} of ${accounts.length} accounts ready` },
     defs,
     dial(showWeekChapter),
-    rings(dialed, t0, filters, st),
+    rings(dialed, t0, st),
     s("line", { x1: C, y1: C - 24, x2: C, y2: 18, style: { stroke: "var(--accent)" }, "stroke-width": 1.5 }),
     label(C, 11.5, showWeekChapter ? "0% · now" : "0%", { "font-size": 9, style: { fill: "var(--accent)" } }),
     hubGroup);

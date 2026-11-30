@@ -1695,10 +1695,40 @@ function layoutBarColumns(n, W, padTop, baseline, plotH, valsBySeries, opsBySeri
   return { bodyD, capD, stayCapD, enterCapD, exitCapD };
 }
 
-function buildBarModel(n, W, H, padTop, baseline, plotH, scale, peak, active) {
+function barTrendPath(n, W, padTop, baseline, plotH, valsBySeries, opsBySeries) {
+  const K = valsBySeries.length;
+  if (n < 2 || K === 0) return "";
+  const totals = new Array(n).fill(0);
+  let peak = 0;
+  for (let i = 0; i < n; i++) {
+    let sum = 0;
+    for (let k = 0; k < K; k++) {
+      const op = opsBySeries ? opsBySeries[k] : 1;
+      if (op <= 1e-4) continue;
+      sum += op * Math.max(0, valsBySeries[k][i]);
+    }
+    totals[i] = sum;
+    if (sum > peak) peak = sum;
+  }
+  if (peak <= 0.002) return "";
+  const sm = smoothSeries(totals, "wide");
+  const runs = activeRuns(sm, 0.0015);
+  if (!runs.length) return "";
+  const xs = new Array(n);
+  const ys = new Array(n);
+  for (let i = 0; i < n; i++) {
+    xs[i] = ((i + 0.5) / n) * W;
+    ys[i] = Math.max(padTop, baseline - sm[i] * plotH);
+  }
+  const ms = monotoneTangents(xs, ys);
+  const segs = monotoneSegments(xs, ys, ms);
+  return strokeFromRuns(xs, ys, segs, runs);
+}
+
+function buildBarModel(n, W, H, padTop, baseline, plotH, scale, peak, active, trend = true) {
   return {
     kind: "bar",
-    n, W, H, padTop, baseline, plotH, scale, peak,
+    n, W, H, padTop, baseline, plotH, scale, peak, trend: !!trend,
     series: active.map(sr => ({
       key: sr.key,
       label: sr.label,
@@ -1710,7 +1740,7 @@ function buildBarModel(n, W, H, padTop, baseline, plotH, scale, peak, active) {
 }
 
 function commitBarCanonical(svg, ctrl, idPrefix, model, dataSig, yPeak, yHalf) {
-  const { n, W, padTop, baseline, plotH, series } = model;
+  const { n, W, padTop, baseline, plotH, series, trend } = model;
   svg.classList.remove("spline-morphing");
   if (ctrl) {
     ctrl.overlayCache = null;
@@ -1722,21 +1752,29 @@ function commitBarCanonical(svg, ctrl, idPrefix, model, dataSig, yPeak, yHalf) {
   const grid = makeGrid(W, yPeak, yHalf, baseline);
   const bodyGroup = s("g", { class: "bar-bodies" });
   const capGroup = s("g", { class: "bar-caps" });
+  const trendGroup = s("g", { class: "bar-trend" });
 
-  const { bodyD, capD } = layoutBarColumns(
-    n, W, padTop, baseline, plotH,
-    series.map(sr => sr.normVals),
-    null, null, null,
-  );
+  const normSeries = series.map(sr => sr.normVals);
+  const { bodyD, capD } = layoutBarColumns(n, W, padTop, baseline, plotH, normSeries, null, null, null);
 
   series.forEach((sr, idx) => {
     const gradId = `${idPrefix}-b-${idx}`;
-    defs.append(makeGrad(gradId, padTop, baseline, sr.color, 0.90, 0.54));
+    defs.append(makeGrad(gradId, padTop, baseline, sr.color, 0.84, 0.46));
     if (bodyD[idx]) bodyGroup.append(s("path", { d: bodyD[idx], fill: `url(#${gradId})` }));
-    if (capD[idx]) capGroup.append(makeStrokePath(sr.color, 0.95, 1.25, capD[idx]));
+    if (capD[idx]) capGroup.append(makeStrokePath(sr.color, 0.86, 1.15, capD[idx]));
   });
 
-  fill(svg, defs, grid, bodyGroup, capGroup);
+  if (trend) {
+    const td = barTrendPath(n, W, padTop, baseline, plotH, normSeries, null);
+    if (td) {
+      trendGroup.append(
+        makeStrokePath("var(--bg)", 0.55, 3.2, td),
+        makeStrokePath("var(--bar-trend)", 1, 1.5, td),
+      );
+    }
+  }
+
+  fill(svg, defs, grid, bodyGroup, capGroup, trendGroup);
   if (ctrl) {
     ctrl.lastModel = model;
     ctrl.barCache = { sig: dataSig };
@@ -1851,6 +1889,7 @@ function snapshotBarModel(anim) {
     n: m, W, H, padTop, baseline, plotH,
     scale: anim.toModel.scale,
     peak: series.length ? Math.max(anim.toModel.peak, 1e-9) : 0,
+    trend: anim.toModel.trend,
     series,
   };
 }
@@ -1858,28 +1897,36 @@ function snapshotBarModel(anim) {
 function startBarMorph(svg, ctrl, idPrefix, fromModel, toModel, dataSig, yPeak, yHalf, duration) {
   ensureVisListener();
   const plan = buildBarMorphPlan(fromModel, toModel);
-  const { W, H, padTop, baseline, plotH } = toModel;
+  const { W, H, padTop, baseline, plotH, trend } = toModel;
 
   const defs = s("defs");
   const grid = makeGrid(W, yPeak, yHalf, baseline);
   const bodyGroup = s("g", { class: "bar-bodies" });
   const capGroup = s("g", { class: "bar-caps" });
+  const trendGroup = s("g", { class: "bar-trend" });
+  let trendCase = null;
+  let trendLine = null;
+  if (trend) {
+    trendCase = makeStrokePath("var(--bg)", 0.55, 3.2);
+    trendLine = makeStrokePath("var(--bar-trend)", 1, 1.5);
+    trendGroup.append(trendCase, trendLine);
+  }
 
   plan.items.forEach((it, idx) => {
     const gradId = `${idPrefix}-bm-${idx}`;
-    const grad = makeGrad(gradId, padTop, baseline, it.fromColor, 0.90, 0.54);
+    const grad = makeGrad(gradId, padTop, baseline, it.fromColor, 0.84, 0.46);
     it.stops = [...grad.children];
     defs.append(grad);
     it.bodyPath = s("path", { d: "", fill: `url(#${gradId})`, style: { opacity: it.fromOp } });
     bodyGroup.append(it.bodyPath);
     const addCap = op => {
-      const p = makeStrokePath(it.fromColor, op, 1.25);
+      const p = makeStrokePath(it.fromColor, op, 1.15);
       capGroup.append(p);
       it.capPaths.push(p);
       return p;
     };
-    if (it.hasStay) it.stayCapPath = addCap(0.95 * it.fromOp);
-    if (it.hasExit) it.exitCapPath = addCap(0.95 * it.fromOp);
+    if (it.hasStay) it.stayCapPath = addCap(0.86 * it.fromOp);
+    if (it.hasExit) it.exitCapPath = addCap(0.86 * it.fromOp);
     if (it.hasEnter) it.enterCapPath = addCap(0);
   });
 
@@ -1887,7 +1934,7 @@ function startBarMorph(svg, ctrl, idPrefix, fromModel, toModel, dataSig, yPeak, 
   ctrl.stackedCache = null;
   ctrl.barCache = null;
   svg.classList.add("spline-morphing");
-  fill(svg, defs, grid, bodyGroup, capGroup);
+  fill(svg, defs, grid, bodyGroup, capGroup, trendGroup);
 
   const m = plan.m;
   const valsAtT = plan.items.map(() => new Array(m));
@@ -1922,16 +1969,21 @@ function startBarMorph(svg, ctrl, idPrefix, fromModel, toModel, dataSig, yPeak, 
       it.bodyPath.style.opacity = String(op);
       if (it.stayCapPath) {
         it.stayCapPath.setAttribute("d", stayCapD[k]);
-        it.stayCapPath.style.strokeOpacity = String(0.95 * op);
+        it.stayCapPath.style.strokeOpacity = String(0.86 * op);
       }
       if (it.exitCapPath) {
         it.exitCapPath.setAttribute("d", exitCapD[k]);
-        it.exitCapPath.style.strokeOpacity = String(0.95 * it.fromOp * fadeOut);
+        it.exitCapPath.style.strokeOpacity = String(0.86 * it.fromOp * fadeOut);
       }
       if (it.enterCapPath) {
         it.enterCapPath.setAttribute("d", enterCapD[k]);
-        it.enterCapPath.style.strokeOpacity = String(0.95 * it.toOp * e);
+        it.enterCapPath.style.strokeOpacity = String(0.86 * it.toOp * e);
       }
+    }
+    if (trendLine) {
+      const td = barTrendPath(m, W, padTop, baseline, plotH, valsAtT, opsAtT);
+      trendCase.setAttribute("d", td);
+      trendLine.setAttribute("d", td);
     }
   };
 
@@ -1994,6 +2046,7 @@ export function renderBarChart(svg, opts) {
     padBottom = 4,
     niceScale = "req",
     headroom = 1.12,
+    trend = true,
     duration = 360,
     unitKey = null,
     formatValue = v => String(v),
@@ -2077,7 +2130,7 @@ export function renderBarChart(svg, opts) {
     return { peak, scale };
   }
 
-  const toModel = buildBarModel(n, W, H, padTop, baseline, plotH, scale, peak, active);
+  const toModel = buildBarModel(n, W, H, padTop, baseline, plotH, scale, peak, active, trend);
   if (ctrl) {
     ctrl.state = nextState;
     syncCtrlHover(ctrl, wrap, svg, prevN, n);
