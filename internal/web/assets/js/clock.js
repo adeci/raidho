@@ -4,12 +4,10 @@ import { now, ms, span, when, pct, int, until, ago, timeFormatSig } from "./fmt.
 import { showTooltip, hideTooltip } from "./spline.js";
 import { morphNumber } from "./morph.js";
 
-// The pool clock is a unified 270° runway dial (0% … 100% clockwise from 12
-// o'clock to 9 o'clock). Because 0%→100% of a weekly quota and 0d→7d until
-// reset share the exact same linear scale, an outer 1d–7d chapter ring pairs
-// with a hairline reset tick on each account's track: a bar reaching past its
-// tick has enough quota to last until reset; stopping short shows a dashed
-// amber shortfall. The open top-left quadrant holds untruncated account labels.
+// The pool clock is a unified 270° dial (0% … 100% clockwise from 12 o'clock
+// to 9 o'clock). An outer 1d–7d chapter ring pairs with a neutral hairline
+// reset tick on each account's track to show when its window refills, while
+// the open top-left quadrant holds untruncated account labels.
 const C = 170, HOUR = 3600e3;
 const SWEEP = 270;
 const RINGS_OUT = 100, RINGS_IN = 30;
@@ -90,7 +88,7 @@ function arcOffset(left) {
 }
 
 function accountTooltip(item, liveRec, t0, touchHint = false) {
-  const { a, ws, primary } = item;
+  const { a, ws } = item;
   const head = a.plan ? `${a.alias} · ${a.plan}` : a.alias;
   const rows = [];
   if (a.state !== "healthy") {
@@ -112,13 +110,6 @@ function accountTooltip(item, liveRec, t0, touchHint = false) {
     if (shortWin) rows.push(qRow(shortWin));
     if (longWin) rows.push(qRow(longWin));
     for (const w of extraWins) rows.push(qRow(w));
-    const tFrac = cycleLeftFrac(primary, t0);
-    const qLeft = leftOf(primary);
-    if (tFrac != null && qLeft != null) {
-      const delta = Math.round((qLeft - tFrac) * 100);
-      const paceTxt = delta < -1 ? `${delta}% behind reset` : delta > 1 ? `+${delta}% ahead of reset` : "on pace for reset";
-      rows.push(h("div.tip-row", h("span.tip-name.dim", "runway"), h("span.tip-val", { class: delta < -1 ? "warn" : "ok" }, paceTxt)));
-    }
   }
   const obsAt = a.quota?.observed_at || a.quota?.polled_at || "";
   if (obsAt) {
@@ -294,52 +285,34 @@ function ringBand(r, width, a, w, t0, healthyColor, cls, opts = {}) {
     "stroke-width": f2(width),
   });
 
-  // Runway hairline reset tick + dashed amber shortfall gap when quota left < cycle time left.
-  let shortfall = null, resetMark = null;
-  let shortD = "", shortVis = "hidden", markVis = "hidden", markKey = "";
+  // Neutral hairline reset tick showing when the window refills on the 0–7d axis.
+  let resetMark = null;
+  let markVis = "hidden", markKey = "";
   if (withRunway) {
     const tFrac = cycleLeftFrac(w, t0);
     if (tFrac != null) {
-      const tDeg = tFrac * SWEEP;
-      const behind = left != null && left < tFrac - 0.015;
-      if (behind) {
-        shortD = arc(r, Math.max(0.5, left * SWEEP), tDeg);
-        shortVis = "visible";
-      }
+      const tc = resetTickCoords(r, width, tFrac * SWEEP);
       markVis = "visible";
-      const markCol = behind ? "var(--warn)" : "var(--reset-tick)";
-      const tc = resetTickCoords(r, width, tDeg);
-      markKey = `${tc.x1}:${tc.y1}:${tc.x2}:${tc.y2}:${markCol}`;
-      shortfall = s("path", {
-        class: "clk-shortfall",
-        d: shortD,
-        fill: "none",
-        visibility: shortVis,
-        "stroke-width": f2(width),
-        "stroke-dasharray": "2.6 2.2",
-        "aria-hidden": "true",
-      });
+      markKey = `${tc.x1}:${tc.y1}:${tc.x2}:${tc.y2}`;
       resetMark = s("line", {
         class: "clk-reset-mark",
         x1: tc.x1, y1: tc.y1, x2: tc.x2, y2: tc.y2,
         visibility: markVis,
-        style: { stroke: markCol },
         "aria-hidden": "true",
       });
     } else {
-      shortfall = s("path", { class: "clk-shortfall", d: "", fill: "none", visibility: "hidden", "stroke-width": f2(width), "stroke-dasharray": "2.6 2.2", "aria-hidden": "true" });
-      resetMark = s("line", { class: "clk-reset-mark", x1: 0, y1: 0, x2: 0, y2: 0, visibility: "hidden", style: { stroke: "var(--reset-tick)" }, "aria-hidden": "true" });
+      resetMark = s("line", { class: "clk-reset-mark", x1: 0, y1: 0, x2: 0, y2: 0, visibility: "hidden", "aria-hidden": "true" });
     }
   }
 
-  const nodes = [track, main, liveEnv, shortfall, resetMark].filter(Boolean);
+  const nodes = [track, main, liveEnv, resetMark].filter(Boolean);
   return {
     nodes,
     tint,
     ref: {
       r, width, rimR, healthyColor, main, off, tint, vis, activeD,
       liveSheen, liveRim,
-      shortfall, resetMark, shortD, shortVis, markVis, markKey,
+      resetMark, markVis, markKey,
     },
   };
 }
@@ -375,42 +348,22 @@ function patchRingBand(ref, a, w, t0) {
   if (ref.resetMark) {
     const tFrac = cycleLeftFrac(w, t0);
     if (tFrac != null) {
-      const tDeg = tFrac * SWEEP;
-      const behind = left != null && left < tFrac - 0.015;
-      const shortD = behind ? arc(ref.r, Math.max(0.5, left * SWEEP), tDeg) : "";
-      const shortVis = behind ? "visible" : "hidden";
-      if (shortD !== ref.shortD) {
-        ref.shortfall.setAttribute("d", shortD);
-        ref.shortD = shortD;
-      }
-      if (shortVis !== ref.shortVis) {
-        ref.shortfall.setAttribute("visibility", shortVis);
-        ref.shortVis = shortVis;
-      }
-      const markCol = behind ? "var(--warn)" : "var(--reset-tick)";
-      const tc = resetTickCoords(ref.r, ref.width, tDeg);
-      const markKey = `${tc.x1}:${tc.y1}:${tc.x2}:${tc.y2}:${markCol}`;
+      const tc = resetTickCoords(ref.r, ref.width, tFrac * SWEEP);
+      const markKey = `${tc.x1}:${tc.y1}:${tc.x2}:${tc.y2}`;
       if (markKey !== ref.markKey) {
         ref.resetMark.setAttribute("x1", tc.x1);
         ref.resetMark.setAttribute("y1", tc.y1);
         ref.resetMark.setAttribute("x2", tc.x2);
         ref.resetMark.setAttribute("y2", tc.y2);
-        ref.resetMark.style.stroke = markCol;
         ref.markKey = markKey;
       }
       if (ref.markVis !== "visible") {
         ref.resetMark.setAttribute("visibility", "visible");
         ref.markVis = "visible";
       }
-    } else {
-      if (ref.shortVis !== "hidden") {
-        ref.shortfall.setAttribute("visibility", "hidden");
-        ref.shortVis = "hidden";
-      }
-      if (ref.markVis !== "hidden") {
-        ref.resetMark.setAttribute("visibility", "hidden");
-        ref.markVis = "hidden";
-      }
+    } else if (ref.markVis !== "hidden") {
+      ref.resetMark.setAttribute("visibility", "hidden");
+      ref.markVis = "hidden";
     }
   }
   return tint;
@@ -683,11 +636,6 @@ function itemRowSig(it, t0) {
 function legend(items, dialed, rest, t0) {
   const subNames = [...new Set(dialed.filter(it => it.sub).map(it => it.sub.name))];
   const hasReset = dialed.some(it => cycleLeftFrac(it.primary, t0) != null);
-  const hasShortfall = dialed.some(it => {
-    const f = cycleLeftFrac(it.primary, t0);
-    const l = leftOf(it.primary);
-    return f != null && l != null && l < f - 0.015;
-  });
   const levels = new Set(items.flatMap(it => it.ws.map(windowLevel)));
   const hasWarn = levels.has("low") || items.some(it => it.a.state === "cooling");
   const hasBad = levels.has("out");
@@ -712,7 +660,6 @@ function legend(items, dialed, rest, t0) {
     dialed.length ? h("span", h("i", { style: { background: "var(--ok)" } }), subNames.length ? "% left (main)" : "% left") : null,
     subNames.length ? h("span", h("i", { style: { background: "var(--accent)", height: "4px", verticalAlign: "2px" } }), subNames.length === 1 ? `${subNames[0]} window` : "short window") : null,
     hasReset ? h("span", h("i.clk-leg-mark"), "reset mark") : null,
-    hasShortfall ? h("span", h("i.clk-leg-short"), "shortfall") : null,
     hasWarn ? h("span", h("i", { style: { background: "var(--warn)" } }), "under 30% or cooling") : null,
     hasBad ? h("span", h("i", { style: { background: "var(--bad)" } }), "under 10% / depleted") : null,
     ageEl,

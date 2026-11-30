@@ -507,8 +507,7 @@ svg.spline-morphing stop { transition: stop-color 240ms ease; }
 .clk-ring.is-hover .clk-label { fill: var(--text) !important; }
 .clk-ring.is-dim { opacity: .38; }
 .clk-arc { transition: stroke-dashoffset 280ms cubic-bezier(0.22, 1, 0.36, 1), stroke 220ms ease; }
-.clk-shortfall { stroke: var(--warn); opacity: .45; pointer-events: none; }
-.clk-reset-mark { stroke-width: 1.7; stroke-linecap: butt; pointer-events: none; transition: stroke 220ms ease; }
+.clk-reset-mark { stroke: var(--reset-tick); stroke-width: 1.7; stroke-linecap: butt; pointer-events: none; }
 
 /* Zero-snap crisp live pulse: flat vector sheen + concentric outer hairline inside an
    opacity envelope (420ms in / 960ms cool-down) — no blur, no abrupt stop on idle. */
@@ -560,11 +559,6 @@ svg.spline-morphing stop { transition: stop-color 240ms ease; }
   width: 2px; height: 10px; border-radius: 0;
   background: var(--reset-tick); vertical-align: -1px;
   margin: 0 6px 0 2px;
-}
-.clock .legend i.clk-leg-short {
-  width: 11px; height: 0; border-top: 2px dashed var(--warn);
-  background: transparent; vertical-align: 3px;
-  margin-right: 5px;
 }
 .bar-trend { pointer-events: none; }
 /* As tall as the dial at most: the table gives way to the legend and scrolls. */
