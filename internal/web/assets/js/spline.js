@@ -1695,9 +1695,9 @@ function layoutBarColumns(n, W, padTop, baseline, plotH, valsBySeries, opsBySeri
   return { bodyD, capD, stayCapD, enterCapD, exitCapD };
 }
 
-function barTrendPath(n, W, padTop, baseline, plotH, valsBySeries, opsBySeries) {
+function barTrendPaths(n, W, padTop, baseline, plotH, valsBySeries, opsBySeries) {
   const K = valsBySeries.length;
-  if (n < 2 || K === 0) return "";
+  if (n < 2 || K === 0) return { stroke: "", area: "" };
   const totals = new Array(n).fill(0);
   let peak = 0;
   for (let i = 0; i < n; i++) {
@@ -1710,10 +1710,10 @@ function barTrendPath(n, W, padTop, baseline, plotH, valsBySeries, opsBySeries) 
     totals[i] = sum;
     if (sum > peak) peak = sum;
   }
-  if (peak <= 0.002) return "";
+  if (peak <= 0.002) return { stroke: "", area: "" };
   const sm = smoothSeries(totals, "wide");
   const runs = activeRuns(sm, 0.0015);
-  if (!runs.length) return "";
+  if (!runs.length) return { stroke: "", area: "" };
   const xs = new Array(n);
   const ys = new Array(n);
   for (let i = 0; i < n; i++) {
@@ -1722,7 +1722,10 @@ function barTrendPath(n, W, padTop, baseline, plotH, valsBySeries, opsBySeries) 
   }
   const ms = monotoneTangents(xs, ys);
   const segs = monotoneSegments(xs, ys, ms);
-  return strokeFromRuns(xs, ys, segs, runs);
+  return {
+    stroke: strokeFromRuns(xs, ys, segs, runs),
+    area: areaFromRuns(xs, runs, null, null, ys, segs, baseline),
+  };
 }
 
 function buildBarModel(n, W, H, padTop, baseline, plotH, scale, peak, active, trend = true) {
@@ -1750,31 +1753,31 @@ function commitBarCanonical(svg, ctrl, idPrefix, model, dataSig, yPeak, yHalf) {
 
   const defs = s("defs");
   const grid = makeGrid(W, yPeak, yHalf, baseline);
+  const trendGroup = s("g", { class: "bar-trend" });
   const bodyGroup = s("g", { class: "bar-bodies" });
   const capGroup = s("g", { class: "bar-caps" });
-  const trendGroup = s("g", { class: "bar-trend" });
 
   const normSeries = series.map(sr => sr.normVals);
   const { bodyD, capD } = layoutBarColumns(n, W, padTop, baseline, plotH, normSeries, null, null, null);
 
-  series.forEach((sr, idx) => {
-    const gradId = `${idPrefix}-b-${idx}`;
-    defs.append(makeGrad(gradId, padTop, baseline, sr.color, 0.84, 0.46));
-    if (bodyD[idx]) bodyGroup.append(s("path", { d: bodyD[idx], fill: `url(#${gradId})` }));
-    if (capD[idx]) capGroup.append(makeStrokePath(sr.color, 0.86, 1.15, capD[idx]));
-  });
-
   if (trend) {
-    const td = barTrendPath(n, W, padTop, baseline, plotH, normSeries, null);
-    if (td) {
-      trendGroup.append(
-        makeStrokePath("var(--bg)", 0.55, 3.2, td),
-        makeStrokePath("var(--bar-trend)", 1, 1.5, td),
-      );
+    const { stroke, area } = barTrendPaths(n, W, padTop, baseline, plotH, normSeries, null);
+    if (area || stroke) {
+      const veilId = `${idPrefix}-bv`;
+      defs.append(makeGrad(veilId, padTop, baseline, "var(--brand)", 0.14, 0.01));
+      if (area) trendGroup.append(s("path", { d: area, fill: `url(#${veilId})` }));
+      if (stroke) trendGroup.append(makeStrokePath("var(--brand)", 0.55, 1.35, stroke));
     }
   }
 
-  fill(svg, defs, grid, bodyGroup, capGroup, trendGroup);
+  series.forEach((sr, idx) => {
+    const gradId = `${idPrefix}-b-${idx}`;
+    defs.append(makeGrad(gradId, padTop, baseline, sr.color, 0.88, 0.50));
+    if (bodyD[idx]) bodyGroup.append(s("path", { d: bodyD[idx], fill: `url(#${gradId})` }));
+    if (capD[idx]) capGroup.append(makeStrokePath(sr.color, 0.88, 1.15, capD[idx]));
+  });
+
+  fill(svg, defs, grid, trendGroup, bodyGroup, capGroup);
   if (ctrl) {
     ctrl.lastModel = model;
     ctrl.barCache = { sig: dataSig };
@@ -1901,20 +1904,22 @@ function startBarMorph(svg, ctrl, idPrefix, fromModel, toModel, dataSig, yPeak, 
 
   const defs = s("defs");
   const grid = makeGrid(W, yPeak, yHalf, baseline);
+  const trendGroup = s("g", { class: "bar-trend" });
   const bodyGroup = s("g", { class: "bar-bodies" });
   const capGroup = s("g", { class: "bar-caps" });
-  const trendGroup = s("g", { class: "bar-trend" });
-  let trendCase = null;
+  let trendArea = null;
   let trendLine = null;
   if (trend) {
-    trendCase = makeStrokePath("var(--bg)", 0.55, 3.2);
-    trendLine = makeStrokePath("var(--bar-trend)", 1, 1.5);
-    trendGroup.append(trendCase, trendLine);
+    const veilId = `${idPrefix}-bvm`;
+    defs.append(makeGrad(veilId, padTop, baseline, "var(--brand)", 0.14, 0.01));
+    trendArea = s("path", { d: "", fill: `url(#${veilId})` });
+    trendLine = makeStrokePath("var(--brand)", 0.55, 1.35);
+    trendGroup.append(trendArea, trendLine);
   }
 
   plan.items.forEach((it, idx) => {
     const gradId = `${idPrefix}-bm-${idx}`;
-    const grad = makeGrad(gradId, padTop, baseline, it.fromColor, 0.84, 0.46);
+    const grad = makeGrad(gradId, padTop, baseline, it.fromColor, 0.88, 0.50);
     it.stops = [...grad.children];
     defs.append(grad);
     it.bodyPath = s("path", { d: "", fill: `url(#${gradId})`, style: { opacity: it.fromOp } });
@@ -1925,8 +1930,8 @@ function startBarMorph(svg, ctrl, idPrefix, fromModel, toModel, dataSig, yPeak, 
       it.capPaths.push(p);
       return p;
     };
-    if (it.hasStay) it.stayCapPath = addCap(0.86 * it.fromOp);
-    if (it.hasExit) it.exitCapPath = addCap(0.86 * it.fromOp);
+    if (it.hasStay) it.stayCapPath = addCap(0.88 * it.fromOp);
+    if (it.hasExit) it.exitCapPath = addCap(0.88 * it.fromOp);
     if (it.hasEnter) it.enterCapPath = addCap(0);
   });
 
@@ -1934,7 +1939,7 @@ function startBarMorph(svg, ctrl, idPrefix, fromModel, toModel, dataSig, yPeak, 
   ctrl.stackedCache = null;
   ctrl.barCache = null;
   svg.classList.add("spline-morphing");
-  fill(svg, defs, grid, bodyGroup, capGroup, trendGroup);
+  fill(svg, defs, grid, trendGroup, bodyGroup, capGroup);
 
   const m = plan.m;
   const valsAtT = plan.items.map(() => new Array(m));
@@ -1969,21 +1974,21 @@ function startBarMorph(svg, ctrl, idPrefix, fromModel, toModel, dataSig, yPeak, 
       it.bodyPath.style.opacity = String(op);
       if (it.stayCapPath) {
         it.stayCapPath.setAttribute("d", stayCapD[k]);
-        it.stayCapPath.style.strokeOpacity = String(0.86 * op);
+        it.stayCapPath.style.strokeOpacity = String(0.88 * op);
       }
       if (it.exitCapPath) {
         it.exitCapPath.setAttribute("d", exitCapD[k]);
-        it.exitCapPath.style.strokeOpacity = String(0.86 * it.fromOp * fadeOut);
+        it.exitCapPath.style.strokeOpacity = String(0.88 * it.fromOp * fadeOut);
       }
       if (it.enterCapPath) {
         it.enterCapPath.setAttribute("d", enterCapD[k]);
-        it.enterCapPath.style.strokeOpacity = String(0.86 * it.toOp * e);
+        it.enterCapPath.style.strokeOpacity = String(0.88 * it.toOp * e);
       }
     }
     if (trendLine) {
-      const td = barTrendPath(m, W, padTop, baseline, plotH, valsAtT, opsAtT);
-      trendCase.setAttribute("d", td);
-      trendLine.setAttribute("d", td);
+      const { stroke, area } = barTrendPaths(m, W, padTop, baseline, plotH, valsAtT, opsAtT);
+      trendArea.setAttribute("d", area);
+      trendLine.setAttribute("d", stroke);
     }
   };
 

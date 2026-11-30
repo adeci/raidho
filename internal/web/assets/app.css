@@ -62,7 +62,6 @@
   --ring-track: #161a25;
   --ring-label: #a8a5b3;
   --reset-tick: rgba(216, 212, 199, .78);
-  --bar-trend: rgba(216, 212, 199, .78);
   --hm-0: #161a24;
   --hm-1: #3f311c;
   --hm-2: #725529;
@@ -136,7 +135,6 @@
   --ring-track: #e2d9c7;
   --ring-label: #574f41;
   --reset-tick: rgba(38, 34, 27, .68);
-  --bar-trend: rgba(38, 34, 27, .68);
   --hm-0: #e5ddc9;
   --hm-1: #dfc99b;
   --hm-2: #cca45e;
