@@ -24,6 +24,7 @@
   --accent-soft: rgba(147, 132, 214, .16);
   --ok: #55a394;
   --warn: #e0a03c;
+  --warn-bright: #ffd080;
   --bad: #d2583e;
   --info: #58a6ff;
   --cost: #f3c79c;
@@ -97,6 +98,7 @@
   --accent-soft: rgba(85, 67, 173, .10);
   --ok: #21665a;
   --warn: #7f4f00;
+  --warn-bright: #c98512;
   --bad: #a3361d;
   --info: #1a5cad;
   --cost: #7f4f17;
@@ -497,37 +499,80 @@ svg.spline-morphing stop { transition: stop-color 240ms ease; }
 #apm-legend i { margin-right: 5px; }
 
 .clock { display: flex; flex-wrap: wrap; gap: 10px; align-items: flex-start; }
-.clock > svg { width: 296px; height: 296px; flex: none; }
+.clock > svg { width: 296px; height: 296px; flex: none; overflow: visible; }
 .clock > svg text { font-family: var(--mono); fill: var(--muted); }
-.clk-bar-seg { opacity: .85; transition: opacity 120ms ease; }
-.clk-bar.is-hover .clk-bar-seg { opacity: 1; }
 .clk-ring { cursor: pointer; transition: opacity 150ms ease; }
 .clk-ring:focus-visible { outline: none; }
 .clk-ring:focus-visible .clk-label,
 .clk-ring.is-hover .clk-label { fill: var(--text) !important; }
 .clk-ring.is-dim { opacity: .38; }
-.clk-arc { transition: stroke-dashoffset 280ms cubic-bezier(0.22, 1, 0.36, 1), stroke 180ms ease; }
-.clk-arc-glow { opacity: 0; pointer-events: none; transition: opacity 180ms ease, stroke-dashoffset 280ms cubic-bezier(0.22, 1, 0.36, 1), stroke 180ms ease; }
-.clk-arc-flow {
+.clk-arc { transition: stroke-dashoffset 280ms cubic-bezier(0.22, 1, 0.36, 1), stroke 220ms ease; }
+.clk-shortfall { stroke: var(--warn); opacity: .45; pointer-events: none; }
+.clk-reset-mark { stroke: var(--bg); stroke-width: 1.3; pointer-events: none; transition: fill 220ms ease; }
+
+/* Zero-snap Alchemical Ember Breath: outer envelope fades smoothly (420ms in / 960ms cool-down)
+   while inner breathing keyframes stay running until settled. */
+.clk-energy-env {
   opacity: 0; pointer-events: none;
-  stroke: var(--ring-flow);
-  stroke-dasharray: 22 108;
-  stroke-dashoffset: 24;
-  transition: opacity 150ms ease;
+  transition: opacity 960ms cubic-bezier(0.22, 1, 0.36, 1);
 }
-.clk-ring.live-wait .clk-arc-glow { opacity: .20; animation: clk-wait-glow 2s ease-in-out infinite; }
-.clk-ring.live-wait .clk-arc-main { animation: clk-wait-breathe 2s ease-in-out infinite; }
-.clk-ring.live-stream .clk-arc-glow { opacity: .26; }
-.clk-ring.live-stream .clk-arc-flow { opacity: 1; animation: clk-arc-flow 1.85s linear infinite; }
-.clk-hub-bg { fill: var(--panel); stroke: var(--brand); transition: stroke 160ms ease; }
-.clk-hub-glow { stroke-width: 2; opacity: 0; pointer-events: none; transition: opacity 160ms ease; }
+.clk-ring.live-active .clk-energy-env {
+  opacity: 1;
+  transition: opacity 420ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+.clk-ring.is-settled .clk-energy-anim { animation-play-state: paused; }
+.clk-ember-halo {
+  stroke: var(--ring-tint, var(--ok));
+  transition: stroke 480ms ease;
+  animation: clk-ember-halo 2.4s ease-in-out infinite;
+}
+.clk-ring.live-wait .clk-ember-halo { stroke: var(--warn); animation-duration: 3.1s; }
+.clk-ember-core {
+  stroke: color-mix(in srgb, var(--ring-tint, var(--ok)) 30%, #fffdf7);
+  stroke-linecap: round;
+  transition: stroke 480ms ease;
+  animation: clk-ember-core 2.4s ease-in-out infinite;
+}
+.clk-ring.live-wait .clk-ember-core { stroke: var(--warn-bright); animation-duration: 3.1s; }
+.clk-ember-tip {
+  fill: color-mix(in srgb, var(--ring-tint, var(--ok)) 45%, #fffdf7);
+  transition: fill 480ms ease;
+  animation: clk-ember-tip 2.4s ease-in-out infinite;
+}
+.clk-ring.live-wait .clk-ember-tip { fill: var(--warn-bright); animation-duration: 3.1s; }
+
+.clk-hub-bg { fill: var(--panel); stroke: var(--brand); transition: stroke 500ms ease; }
+.clk-hub-env {
+  opacity: 0; pointer-events: none;
+  transition: opacity 960ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+.clk-hub.is-live .clk-hub-env {
+  opacity: 1;
+  transition: opacity 420ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+.clk-hub-glow {
+  stroke: var(--ok); stroke-width: 2.2;
+  transition: stroke 480ms ease;
+  animation: clk-hub-pulse 2.4s ease-in-out infinite;
+}
+.clk-hub.is-settled .clk-hub-glow { animation-play-state: paused; }
 .clock > svg .clk-hub-cur, .clock > svg .clk-hub-out { fill: var(--text); font-size: 14px; font-variant-numeric: tabular-nums; }
 .clk-hub-num.is-anim text { transition: transform 280ms cubic-bezier(0.22, 1, 0.36, 1), opacity 240ms cubic-bezier(0.22, 1, 0.36, 1); }
-.clk-hub.is-live .clk-hub-glow { opacity: .35; }
 .clk-hub.is-waiting .clk-hub-bg { stroke: var(--warn); }
-.clk-hub.is-waiting .clk-hub-glow { stroke: var(--warn); animation: clk-hub-pulse 1.8s ease-in-out infinite; }
+.clk-hub.is-waiting .clk-hub-glow { stroke: var(--warn); animation-duration: 3.1s; }
 .clk-hub.is-streaming .clk-hub-bg { stroke: var(--ok); }
-.clk-hub.is-streaming .clk-hub-glow { stroke: var(--ok); animation: clk-hub-pulse 1.4s ease-in-out infinite; }
+.clk-hub.is-streaming .clk-hub-glow { stroke: var(--ok); }
+
+.clock .legend i.clk-leg-dia {
+  width: 7px; height: 7px; border-radius: 1px;
+  background: var(--brand); transform: rotate(45deg);
+  margin: 0 6px 0 1px;
+}
+.clock .legend i.clk-leg-short {
+  width: 11px; height: 0; border-top: 2px dashed var(--warn);
+  background: transparent; vertical-align: 3px;
+  margin-right: 5px;
+}
 /* As tall as the dial at most: the table gives way to the legend and scrolls. */
 .clock .key { flex: 1 1 300px; min-width: 0; max-height: 296px; display: flex; flex-direction: column; }
 .clock .tbl { min-height: 0; overflow-y: auto; scrollbar-width: thin; scrollbar-color: var(--scrollbar) transparent; }
@@ -546,10 +591,10 @@ svg.spline-morphing stop { transition: stop-color 240ms ease; }
 .clk-alias { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .clk-live-dot {
   flex: none; width: 6px; height: 6px; border-radius: 50%; margin-left: 5px;
-  opacity: 0; pointer-events: none; transition: opacity 140ms ease;
+  opacity: 0; pointer-events: none; transition: opacity 520ms ease, background-color 320ms ease;
 }
-.clock tr.live-wait .clk-live-dot { background: var(--warn); opacity: 1; animation: pulse 1.2s infinite; }
-.clock tr.live-stream .clk-live-dot { background: var(--ok); opacity: 1; animation: pulse 1s infinite; }
+.clock tr.live-wait .clk-live-dot { background: var(--warn); opacity: 1; animation: pulse 1.6s ease-in-out infinite; }
+.clock tr.live-stream .clk-live-dot { background: var(--ok); opacity: 1; animation: pulse 1.4s ease-in-out infinite; }
 .clock td.clk-acct > .sub { padding-left: 16px; }
 .clock .sub { font-size: 11px; overflow: hidden; text-overflow: ellipsis; }
 .clock tr.stale td.clk-q { opacity: .6; }
@@ -1237,18 +1282,16 @@ footer { color: var(--muted); font-size: 12.5px; display: flex; gap: 18px; flex-
 @keyframes strip-swap { from { opacity: .2; } to { opacity: 1; } }
 @keyframes axis-in-wider { from { opacity: 0; transform: translateX(-8px); } to { opacity: 1; transform: translateX(0); } }
 @keyframes axis-in-narrower { from { opacity: 0; transform: translateX(8px); } to { opacity: 1; transform: translateX(0); } }
-@keyframes clk-wait-breathe { 0%, 100% { opacity: 1; } 50% { opacity: .64; } }
-@keyframes clk-wait-glow { 0%, 100% { opacity: .08; } 50% { opacity: .26; } }
-@keyframes clk-arc-flow {
-  0% { stroke-dashoffset: 24; opacity: 0; }
-  14% { opacity: 1; }
-  82% { opacity: 1; }
-  100% { stroke-dashoffset: -102; opacity: 0; }
-}
-@keyframes clk-hub-pulse { 0%, 100% { opacity: .18; } 50% { opacity: .62; } }
+@keyframes clk-ember-halo { 0%, 100% { opacity: .26; } 50% { opacity: .86; } }
+@keyframes clk-ember-core { 0%, 100% { opacity: .18; } 50% { opacity: .66; } }
+@keyframes clk-ember-tip { 0%, 100% { opacity: .36; } 50% { opacity: .95; } }
+@keyframes clk-hub-pulse { 0%, 100% { opacity: .24; stroke-width: 1.6; } 50% { opacity: .72; stroke-width: 3.3; } }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation: none !important; transition: none !important; }
-  .clk-ring.live-stream .clk-arc-flow { opacity: 0; }
+  .clk-ring.live-active .clk-ember-halo { opacity: .52; }
+  .clk-ring.live-active .clk-ember-core { opacity: .40; }
+  .clk-ring.live-active .clk-ember-tip { opacity: .75; }
+  .clk-hub.is-live .clk-hub-glow { opacity: .46; }
 }
 @media (max-width: 1260px) {
   .wrap {
