@@ -156,3 +156,46 @@ func TestPrepareStripsMaxOutputTokens(t *testing.T) {
 		t.Errorf("store not set to false: %s", got)
 	}
 }
+
+func TestPrepareDefaultsAdditionalToolsStrict(t *testing.T) {
+	const body = `{"model":"gpt-6.2-sol","input":[{"type":"additional_tools","role":"developer","tools":[{"type":"function","name":"omit_me","description":"a < b & c","parameters":{"type":"object"}},{"type":"function","name":"keep_true","strict":true,"parameters":{"type":"object"}},{"type":"function","name":"keep_false","strict":false,"parameters":{"type":"object"}},{"type":"function","name":"keep_null","strict":null,"parameters":{"type":"object"}},{"type":"custom","name":"grammar_tool","format":{"type":"grammar"}}]},{"type":"message","role":"user","content":[{"type":"input_text","text":"hi"}]}],"stream":true}`
+	req, err := newTest("", "").Prepare(context.Background(), codexCLIRequest(body), account)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := io.ReadAll(req.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(got, []byte(`"a < b & c"`)) {
+		t.Errorf("escaped HTML in additional_tools: %s", got)
+	}
+	var sent struct {
+		Input []struct {
+			Type  string           `json:"type"`
+			Tools []map[string]any `json:"tools"`
+		} `json:"input"`
+	}
+	if err := json.Unmarshal(got, &sent); err != nil {
+		t.Fatal(err)
+	}
+	tools := sent.Input[0].Tools
+	if len(tools) != 5 {
+		t.Fatalf("got %d tools, want 5", len(tools))
+	}
+	if v, ok := tools[0]["strict"]; !ok || v != false {
+		t.Errorf("omit_me strict = (%v, %v), want (false, true)", v, ok)
+	}
+	if v, ok := tools[1]["strict"]; !ok || v != true {
+		t.Errorf("keep_true strict = (%v, %v), want (true, true)", v, ok)
+	}
+	if v, ok := tools[2]["strict"]; !ok || v != false {
+		t.Errorf("keep_false strict = (%v, %v), want (false, true)", v, ok)
+	}
+	if v, ok := tools[3]["strict"]; !ok || v != nil {
+		t.Errorf("keep_null strict = (%v, %v), want (nil, true)", v, ok)
+	}
+	if _, ok := tools[4]["strict"]; ok {
+		t.Errorf("grammar_tool unexpectedly gained strict: %v", tools[4])
+	}
+}

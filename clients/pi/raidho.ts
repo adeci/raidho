@@ -646,7 +646,12 @@ async function piModels(rows: Row[], wireFn: WireFn): Promise<Model[]> {
 			maxTokens: f.maxTokens ?? k?.maxTokens ?? 16_384,
 			compat: k?.compat,
 		};
-		if (m.owned_by === "grok" && !grokTakesEffort(m)) {
+		if (m.owned_by === "codex") {
+			// pi's openai-responses defaults supportsStrictMode to false (unlike
+			// openai-codex-responses), omitting strict in additional_tools where
+			// the Codex backend then enforces strict mode implicitly.
+			model.compat = { ...(k?.compat && typeof k.compat === "object" ? k.compat : {}), supportsStrictMode: true };
+		} else if (m.owned_by === "grok" && !grokTakesEffort(m)) {
 			model.compat = { ...(k?.compat && typeof k.compat === "object" ? k.compat : {}), supportsReasoningEffort: false };
 		}
 		return [model];
