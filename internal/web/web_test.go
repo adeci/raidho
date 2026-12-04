@@ -2279,3 +2279,59 @@ func TestTimezoneResponses(t *testing.T) {
 		t.Fatalf("overview now=%v abbr=%q, want %v / EST", ovNow.Now, ovNow.TZAbbr, winter)
 	}
 }
+
+func TestKeyColorAndDenyRulesAPI(t *testing.T) {
+	e := newEnv(t)
+	if w := e.do(call{method: "POST", path: "/api/admin/keys/k1/color", body: `{"color":"#d8734f"}`}); w.Code != 401 {
+		t.Fatalf("unauth color: %d", w.Code)
+	}
+	w := e.admin("POST", "/api/admin/keys", `{"name":"pal","color":"#D8734F","allow":["*","!local/qwen3"]}`)
+	if w.Code != 201 {
+		t.Fatalf("create key: %d %s", w.Code, w.Body)
+	}
+	created := decode[CreateKeyResponse](t, w)
+	if created.Key.Color != "#d8734f" || fmt.Sprint(created.Key.Allow) != "[* !local/qwen3]" {
+		t.Fatalf("created = %+v", created.Key)
+	}
+
+	// Denied model gets 404.
+	if w := e.do(call{
+		method: "POST", path: "/v1/chat/completions",
+		body:   `{"model":"local/qwen3","messages":[{"role":"user","content":"hi"}]}`,
+		header: map[string]string{"Authorization": "Bearer " + created.Secret},
+	}); w.Code != 404 {
+		t.Fatalf("denied model got %d %s, want 404", w.Code, w.Body)
+	}
+
+	// Update color + validation.
+	if w := e.admin("POST", "/api/admin/keys/pal/color", `{"color":"not-a-color"}`); w.Code != 400 {
+		t.Fatalf("bad color got %d", w.Code)
+	}
+	if w := e.admin("POST", "/api/admin/keys/missing/color", `{"color":"#55a394"}`); w.Code != 404 {
+		t.Fatalf("missing color got %d", w.Code)
+	}
+	w = e.admin("POST", "/api/admin/keys/pal/color", `{"color":"#5a9"}`)
+	if w.Code != 200 || decode[AdminKeyResponse](t, w).Key.Color != "#55aa99" {
+		t.Fatalf("set color got %d %s", w.Code, w.Body)
+	}
+	// Public /api/keys exposes the custom color.
+	kw := e.do(call{method: "GET", path: "/api/keys"})
+	keysResp := decode[KeysResponse](t, kw)
+	found := false
+	for _, k := range keysResp.Keys {
+		if k.Name == "pal" {
+			found = true
+			if k.Color != "#55aa99" {
+				t.Fatalf("public /api/keys color = %q, want #55aa99", k.Color)
+			}
+		}
+	}
+	if !found {
+		t.Fatal("key pal missing from /api/keys")
+	}
+	// Reset to auto.
+	w = e.admin("POST", "/api/admin/keys/pal/color", `{"color":""}`)
+	if w.Code != 200 || decode[AdminKeyResponse](t, w).Key.Color != "" {
+		t.Fatalf("reset color got %d %s", w.Code, w.Body)
+	}
+}

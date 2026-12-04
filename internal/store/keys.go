@@ -18,6 +18,7 @@ type Key struct {
 	Allow     []string
 	Capture   bool
 	Scrub     string
+	Color     string
 }
 
 func (s *Store) InsertKey(ctx context.Context, k Key) (int64, error) {
@@ -30,8 +31,8 @@ func (s *Store) InsertKey(ctx context.Context, k Key) (int64, error) {
 		scrub = "off"
 	}
 	res, err := s.db.ExecContext(ctx,
-		`INSERT INTO keys (name, hash, created_at, inflight_cap, allow, capture, scrub) VALUES (?, ?, ?, ?, ?, ?, ?)`,
-		k.Name, k.Hash, ms(k.CreatedAt), k.Cap, strings.Join(k.Allow, ","), capture, scrub)
+		`INSERT INTO keys (name, hash, created_at, inflight_cap, allow, capture, scrub, color) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+		k.Name, k.Hash, ms(k.CreatedAt), k.Cap, strings.Join(k.Allow, ","), capture, scrub, k.Color)
 	if isUnique(err) {
 		return 0, fmt.Errorf("key %q: %w", k.Name, ErrExists)
 	}
@@ -70,9 +71,14 @@ func (s *Store) SetKeyScrub(ctx context.Context, name, mode string) error {
 		`UPDATE keys SET scrub = ? WHERE name = ? AND revoked_at IS NULL`, mode, name)
 }
 
+func (s *Store) SetKeyColor(ctx context.Context, name, color string) error {
+	return s.update(ctx, "set key color",
+		`UPDATE keys SET color = ? WHERE name = ? AND revoked_at IS NULL`, color, name)
+}
+
 func (s *Store) Keys(ctx context.Context) ([]Key, error) {
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT id, name, hash, created_at, revoked_at, inflight_cap, allow, capture, scrub FROM keys ORDER BY id`)
+		`SELECT id, name, hash, created_at, revoked_at, inflight_cap, allow, capture, scrub, color FROM keys ORDER BY id`)
 	if err != nil {
 		return nil, fmt.Errorf("list keys: %w", err)
 	}
@@ -84,7 +90,7 @@ func (s *Store) Keys(ctx context.Context) ([]Key, error) {
 		var revoked sql.NullInt64
 		var allow string
 		var capture int
-		if err := rows.Scan(&k.ID, &k.Name, &k.Hash, &created, &revoked, &k.Cap, &allow, &capture, &k.Scrub); err != nil {
+		if err := rows.Scan(&k.ID, &k.Name, &k.Hash, &created, &revoked, &k.Cap, &allow, &capture, &k.Scrub, &k.Color); err != nil {
 			return nil, fmt.Errorf("list keys: %w", err)
 		}
 		k.CreatedAt, k.RevokedAt, k.Allow, k.Capture = fromMS(created), nullMS(revoked), strings.Split(allow, ","), capture != 0

@@ -152,6 +152,18 @@ func TestParseAllow(t *testing.T) {
 		{[]string{"claude", "*"}, "[*]"},
 		{[]string{"*/*"}, "[*]"},
 		{[]string{"lab/meta/llama-3"}, "[lab/meta/llama-3]"},
+		{[]string{"!grok"}, "[* !grok/*]"},
+		{[]string{"!grok", "!claude/claude-fable-*"}, "[* !grok/* !claude/claude-fable-*]"},
+		{[]string{"claude", "!claude/claude-fable-*"}, "[claude/* !claude/claude-fable-*]"},
+		{[]string{"*", "!claude", "claude/claude-haiku-5-5"}, "[* !claude/* claude/claude-haiku-5-5]"},
+		{[]string{"!*"}, "[!*]"},
+		{[]string{"*", "!*"}, "[!*]"},
+		{[]string{"!*", "*"}, "[*]"},
+		{[]string{"!*", "claude"}, "[claude/*]"},
+		{[]string{"claude", "!claude/claude-fable-*", "claude"}, "[claude/* !claude/claude-fable-* claude/*]"},
+		{[]string{"!"}, "error"},
+		{[]string{"!!claude"}, "error"},
+		{[]string{"!claude/"}, "error"},
 		{[]string{"claude/"}, "error"},
 		{[]string{"/opus"}, "error"},
 		{[]string{"claude opus"}, "error"},
@@ -192,6 +204,37 @@ func TestAllows(t *testing.T) {
 	}
 	if (Key{}).Allows("claude", "claude-opus-5") {
 		t.Error("a key without rules allows a model")
+	}
+	if (Key{Allow: []string{DenyAll}}).Allows("claude", "claude-opus-5") {
+		t.Error("!* allows a model")
+	}
+
+	// Deny rules (ordered last-match-wins).
+	denyProvider := Key{Allow: []string{"*", "!grok/*", "!claude/claude-fable-*"}}
+	for _, c := range []struct {
+		u, m string
+		want bool
+	}{
+		{"claude", "claude-opus-5-5", true},
+		{"claude", "claude-fable-5-2", false},
+		{"codex", "gpt-6.1-sol", true},
+		{"grok", "grok-4.7", false},
+	} {
+		if got := denyProvider.Allows(c.u, c.m); got != c.want {
+			t.Errorf("denyProvider.Allows(%s, %s) = %v, want %v", c.u, c.m, got, c.want)
+		}
+	}
+
+	// Provider whitelist with model blacklist.
+	claudeNoFable := Key{Allow: []string{"claude/*", "!claude/claude-fable-*"}}
+	if !claudeNoFable.Allows("claude", "claude-opus-5-5") || claudeNoFable.Allows("claude", "claude-fable-5-2") || claudeNoFable.Allows("codex", "gpt-6.1-sol") {
+		t.Errorf("claudeNoFable unexpected results")
+	}
+
+	// Allow all except claude, except claude-haiku-5-5.
+	reAllow := Key{Allow: []string{"*", "!claude/*", "claude/claude-haiku-5-5"}}
+	if !reAllow.Allows("codex", "gpt-6.1-sol") || reAllow.Allows("claude", "claude-opus-5-5") || !reAllow.Allows("claude", "claude-haiku-5-5") {
+		t.Errorf("reAllow unexpected results")
 	}
 }
 
@@ -352,5 +395,60 @@ func TestScrubModeAndJSONRedaction(t *testing.T) {
 	}
 	if err := k.SetScrub(ctx, "nobody", "off"); err == nil {
 		t.Error("SetScrub on unknown key succeeded")
+	}
+}
+
+func TestKeyColor(t *testing.T) {
+	for _, c := range []struct {
+		in   string
+		want string
+		bad  bool
+	}{
+		{"", "", false},
+		{"auto", "", false},
+		{" AUTO ", "", false},
+		{"#D8734F", "#d8734f", false},
+		{"#abc", "#aabbcc", false},
+		{"red", "", true},
+		{"#12345", "", true},
+		{"123456", "", true},
+		{"#gggggg", "", true},
+	} {
+		got, err := ParseColor(c.in)
+		if (err != nil) != c.bad || got != c.want {
+			t.Errorf("ParseColor(%q) = (%q, %v), want (%q, bad=%v)", c.in, got, err, c.want, c.bad)
+		}
+	}
+
+	ctx := context.Background()
+	k, _ := newKeys(t)
+	secret, key, err := k.Create(ctx, "colored", 0, nil, false, "", "#D8734F")
+	if err != nil || key.Color != "#d8734f" {
+		t.Fatalf("created = %+v, %v", key, err)
+	}
+	raw, err := json.Marshal(key)
+	if err != nil || !strings.Contains(string(raw), `"color":"#d8734f"`) {
+		t.Fatalf("public JSON should include color: %s (%v)", raw, err)
+	}
+	if snap, ok := k.lookup(secret); !ok || snap.Color != "#d8734f" {
+		t.Fatalf("lookup = %+v, %v", snap, ok)
+	}
+	if err := k.SetColor(ctx, "colored", "#5a9"); err != nil {
+		t.Fatal(err)
+	}
+	if list, err := k.List(ctx); err != nil || len(list) != 1 || list[0].Color != "#55aa99" {
+		t.Fatalf("list = %+v, %v", list, err)
+	}
+	if err := k.SetColor(ctx, "colored", "auto"); err != nil {
+		t.Fatal(err)
+	}
+	if list, err := k.List(ctx); err != nil || list[0].Color != "" {
+		t.Fatalf("reset color = %+v, %v", list, err)
+	}
+	if err := k.SetColor(ctx, "colored", "bogus"); err == nil {
+		t.Error("invalid color accepted")
+	}
+	if err := k.SetColor(ctx, "missing", "#112233"); err == nil {
+		t.Error("SetColor on unknown key succeeded")
 	}
 }

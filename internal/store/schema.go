@@ -111,4 +111,7 @@ ALTER TABLE attempts ADD COLUMN scrub_hits INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE attempts ADD COLUMN scrub_rules TEXT;
 CREATE INDEX attempts_scrubbed ON attempts(ts) WHERE scrub_hits > 0;
 `,
+	`
+ALTER TABLE keys ADD COLUMN color TEXT NOT NULL DEFAULT '';
+`,
 }

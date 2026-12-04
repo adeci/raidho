@@ -16,15 +16,20 @@ import (
 	"github.com/adeci/raidho/internal/web"
 )
 
-const allowHelp = `RULES is a comma-separated list of UPSTREAM or UPSTREAM/MODEL, with MODEL
-the id the upstream lists and * as a wildcard: claude allows every claude
-model, claude/claude-opus-* only Opus, unlid/glm-* unlid's GLM models, and *
-every model. The key's /v1/models lists only what it allows, and any other
-model gets 404 model_not_found.`
+const allowHelp = `RULES is a comma-separated list of [!]UPSTREAM or [!]UPSTREAM/MODEL, with
+MODEL the id the upstream lists and * as a wildcard. Rules are evaluated in
+order (last match wins): claude allows every claude model, claude/claude-opus-*
+only Opus, !grok denies grok (starting with a specific ! rule implicitly begins
+with *), claude,!claude/claude-fable-* allows Claude except Fable, * allows
+every model, and !* denies every model. The key's /v1/models lists only what it
+allows, and any other model gets 404 model_not_found.`
 
 func allowText(allow []string) string {
 	if len(allow) == 1 && allow[0] == keys.AllowAll {
 		return "all"
+	}
+	if len(allow) == 1 && allow[0] == keys.DenyAll {
+		return "none"
 	}
 	return strings.Join(allow, ",")
 }
@@ -59,7 +64,7 @@ Columns:
 }, {
 	path:    "keys create",
 	args:    []string{"NAME"},
-	flags:   "[--cap N] [--allow RULES] [--capture] [--scrub off|redact|block]",
+	flags:   "[--cap N] [--allow RULES] [--capture] [--scrub off|redact|block] [--color #RRGGBB]",
 	summary: "create a client key and print it once",
 	help: `Creates a client key called NAME and prints it on stdout, alone, so that
 KEY=$(raidho keys create ci) works; the explanation goes to stderr.
@@ -73,6 +78,7 @@ send it as "Authorization: Bearer <key>" or "x-api-key: <key>".
 		fs.StringVar(&o.allow, "allow", "", "the models it may use: comma-separated `RULES` (default all)")
 		fs.BoolVar(&o.capture, "capture", false, "enable admin-only payload capture for this key (default off)")
 		fs.StringVar(&o.scrub, "scrub", "", "secret scrubbing `MODE`: off, redact, or block (default off)")
+		fs.StringVar(&o.color, "color", "", "dashboard series `COLOR` as #RRGGBB (default auto)")
 	},
 	run: func(c *call) error {
 		scrubMode := ""
@@ -83,6 +89,10 @@ send it as "Authorization: Bearer <key>" or "x-api-key: <key>".
 			}
 			scrubMode = string(m)
 		}
+		color, err := keys.ParseColor(c.o.color)
+		if err != nil {
+			return usageError(err.Error())
+		}
 		var res web.CreateKeyResponse
 		req := web.CreateKeyRequest{
 			Name:    c.args[0],
@@ -90,6 +100,7 @@ send it as "Authorization: Bearer <key>" or "x-api-key: <key>".
 			Allow:   strings.Split(c.o.allow, ","),
 			Capture: c.o.capture,
 			Scrub:   scrubMode,
+			Color:   color,
 		}
 		raw, err := c.api.call(c.ctx, "POST", "/api/admin/keys", req, &res)
 		if err != nil || c.o.json {
@@ -182,6 +193,21 @@ their request-start setting.`,
 		}
 		raw, err := c.api.call(c.ctx, "POST", "/api/admin/keys/"+url.PathEscape(c.args[0])+"/scrub", web.ScrubRequest{Scrub: string(mode)}, nil)
 		return c.done(raw, err, fmt.Sprintf("key %s: scrub %s", c.args[0], mode))
+	},
+}, {
+	path:    "keys color",
+	args:    []string{"NAME", "COLOR"},
+	summary: "set a key's dashboard color (#RRGGBB or auto)",
+	help:    "Sets the dashboard dot and graph color for the active key called NAME, or resets to automatic palette with 'auto'.",
+	admin:   true,
+	run: func(c *call) error {
+		color, err := keys.ParseColor(c.args[1])
+		if err != nil {
+			return usageError(err.Error())
+		}
+		raw, err := c.api.call(c.ctx, "POST", "/api/admin/keys/"+url.PathEscape(c.args[0])+"/color", web.ColorRequest{Color: color}, nil)
+		label := cmp.Or(color, "auto")
+		return c.done(raw, err, fmt.Sprintf("key %s: color %s", c.args[0], label))
 	},
 }}
 

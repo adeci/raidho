@@ -352,9 +352,12 @@ func TestMigrateV4Scrub(t *testing.T) {
 	if err := st.SetKeyScrub(ctx, "legacy", "block"); err != nil {
 		t.Fatal(err)
 	}
+	if err := st.SetKeyColor(ctx, "legacy", "#c9a25e"); err != nil {
+		t.Fatal(err)
+	}
 	list, err = st.Keys(ctx)
-	if err != nil || len(list) != 2 || list[0].Scrub != "block" || list[1].Scrub != "redact" {
-		t.Fatalf("keys after SetKeyScrub = %+v, %v", list, err)
+	if err != nil || len(list) != 2 || list[0].Scrub != "block" || list[0].Color != "#c9a25e" || list[1].Scrub != "redact" || list[1].Color != "" {
+		t.Fatalf("keys after SetKeyScrub/Color = %+v, %v", list, err)
 	}
 
 	if err := st.RevokeKey(ctx, "legacy", now); err != nil {
@@ -363,7 +366,13 @@ func TestMigrateV4Scrub(t *testing.T) {
 	if err := st.SetKeyScrub(ctx, "legacy", "off"); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("SetKeyScrub on revoked = %v, want ErrNotFound", err)
 	}
+	if err := st.SetKeyColor(ctx, "legacy", "#112233"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("SetKeyColor on revoked = %v, want ErrNotFound", err)
+	}
 	if err := st.SetKeyScrub(ctx, "missing", "redact"); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("SetKeyScrub on missing = %v, want ErrNotFound", err)
+	}
+	if err := st.SetKeyColor(ctx, "missing", "#112233"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("SetKeyColor on missing = %v, want ErrNotFound", err)
 	}
 }

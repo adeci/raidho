@@ -609,7 +609,9 @@ type UsageSeries struct {
 type UsageSeriesItem struct {
 	Key        string  `json:"key"`
 	Upstream   string  `json:"upstream,omitempty"`
+	Color      string  `json:"color,omitempty"`
 	RevokedAt  int64   `json:"revoked_at,omitempty"`
+	LastUsedAt int64   `json:"last_used_at,omitempty"`
 	Requests   int64   `json:"requests"`
 	Attempts   int64   `json:"attempts"`
 	Input      int64   `json:"input"`
@@ -627,6 +629,7 @@ type UsageSeriesItem struct {
 type FlameGroup struct {
 	Label      string      `json:"label"`
 	Upstream   string      `json:"upstream,omitempty"`
+	Color      string      `json:"color,omitempty"`
 	RevokedAt  int64       `json:"revoked_at,omitempty"`
 	Requests   int64       `json:"requests"`
 	Tokens     int64       `json:"tokens"`
@@ -708,6 +711,7 @@ func (l *Ledger) usageSeriesByKey(ctx context.Context, w bucketWindow, out *Usag
 	// The unary + keeps the planner on the ts index rather than scanning keys.
 	rows, err := l.db.QueryContext(ctx, `
 		SELECT a.key_id, COALESCE(`+keyNameExpr+`, '(none)'), COALESCE(k.revoked_at, 0),
+			COALESCE(k.color, ''), COALESCE(MAX(a.ts), 0),
 			COUNT(DISTINCT a.request_id), COUNT(*),
 			COALESCE(SUM(a.input), 0), COALESCE(SUM(a.cache_read), 0),
 			COALESCE(SUM(a.cache_write), 0) + COALESCE(SUM(a.cache_write_long), 0),
@@ -725,6 +729,7 @@ func (l *Ledger) usageSeriesByKey(ctx context.Context, w bucketWindow, out *Usag
 		var item UsageSeriesItem
 		if err := rows.Scan(
 			&keyID, &item.Key, &item.RevokedAt,
+			&item.Color, &item.LastUsedAt,
 			&item.Requests, &item.Attempts,
 			&item.Input, &item.CacheRead, &item.CacheWrite,
 			&item.Output, &item.CostMicros, &item.Unpriced,
@@ -740,6 +745,7 @@ func (l *Ledger) usageSeriesByKey(ctx context.Context, w bucketWindow, out *Usag
 		out.Items = append(out.Items, item)
 		out.Flame = append(out.Flame, FlameGroup{
 			Label:      item.Key,
+			Color:      item.Color,
 			RevokedAt:  item.RevokedAt,
 			Requests:   item.Requests,
 			Tokens:     item.Tokens,
@@ -836,7 +842,7 @@ func (l *Ledger) usageSeriesByModel(ctx context.Context, w bucketWindow, out *Us
 	n := len(w.times)
 
 	rows, err := l.db.QueryContext(ctx, `
-		SELECT a.model, MAX(a.upstream),
+		SELECT a.model, MAX(a.upstream), COALESCE(MAX(a.ts), 0),
 			COUNT(DISTINCT a.request_id), COUNT(*),
 			COALESCE(SUM(a.input), 0), COALESCE(SUM(a.cache_read), 0),
 			COALESCE(SUM(a.cache_write), 0) + COALESCE(SUM(a.cache_write_long), 0),
@@ -852,7 +858,7 @@ func (l *Ledger) usageSeriesByModel(ctx context.Context, w bucketWindow, out *Us
 	for rows.Next() {
 		var item UsageSeriesItem
 		if err := rows.Scan(
-			&item.Key, &item.Upstream,
+			&item.Key, &item.Upstream, &item.LastUsedAt,
 			&item.Requests, &item.Attempts,
 			&item.Input, &item.CacheRead, &item.CacheWrite,
 			&item.Output, &item.CostMicros, &item.Unpriced,

@@ -158,6 +158,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/admin/keys/{name}/allow", s.admin(s.allowKey))
 	mux.HandleFunc("POST /api/admin/keys/{name}/capture", s.admin(s.captureKey))
 	mux.HandleFunc("POST /api/admin/keys/{name}/scrub", s.admin(s.scrubKey))
+	mux.HandleFunc("POST /api/admin/keys/{name}/color", s.admin(s.colorKey))
 	mux.HandleFunc("GET /api/admin/scrub/stats", s.admin(s.scrubStats))
 	mux.HandleFunc("GET /api/admin/captures", s.admin(s.listCaptures))
 	mux.HandleFunc("GET /api/admin/captures/stats", s.admin(s.captureStats))
@@ -351,6 +352,9 @@ func writeError(w http.ResponseWriter, status int, message string) {
 // is the server's fault. Internal errors are logged server-side and never
 // returned raw to callers.
 func (s *Server) writeFailure(w http.ResponseWriter, r *http.Request, err error) {
+	if r.Context().Err() != nil {
+		return
+	}
 	switch {
 	case errors.Is(err, store.ErrNotFound), errors.Is(err, pool.ErrUnknownAccount), errors.Is(err, capture.ErrNotFound):
 		writeError(w, http.StatusNotFound, err.Error())

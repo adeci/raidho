@@ -1725,7 +1725,7 @@ func TestProbeExcludedFromAggregatesAndAuditableInAttempts(t *testing.T) {
 	defer st.Close()
 	now := time.Date(2026, 12, 4, 17, 0, 0, 0, time.UTC)
 	led := New(st.DB(), func() time.Time { return now })
-	keyID, err := st.InsertKey(ctx, store.Key{Name: "yelena", Hash: []byte("hash-probe"), CreatedAt: now, Cap: 16, Allow: []string{"*"}})
+	keyID, err := st.InsertKey(ctx, store.Key{Name: "yelena", Hash: []byte("hash-probe"), CreatedAt: now, Cap: 16, Allow: []string{"*"}, Color: "#d8734f"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1832,8 +1832,10 @@ func TestProbeExcludedFromAggregatesAndAuditableInAttempts(t *testing.T) {
 		t.Errorf("MemberTotals = %+v, err=%v", mem, err)
 	}
 	us, err := led.UsageSeries(ctx, "24h", "key")
-	if err != nil || len(us.Items) != 1 || us.Items[0].Requests != 1 {
-		t.Errorf("UsageSeries = %+v, err=%v", us.Items, err)
+	if err != nil || len(us.Items) != 1 || us.Items[0].Requests != 1 ||
+		us.Items[0].Color != "#d8734f" || us.Items[0].LastUsedAt != now.Add(-2*time.Minute).UnixMilli() ||
+		len(us.Flame) != 1 || us.Flame[0].Color != "#d8734f" {
+		t.Errorf("UsageSeries = %+v flame=%+v err=%v", us.Items, us.Flame, err)
 	}
 	hm, err := led.Heatmap(ctx, 7, Filter{})
 	if err != nil || len(hm.Cells) != 1 || hm.Cells[0].Requests != 1 {

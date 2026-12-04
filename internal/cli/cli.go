@@ -32,7 +32,7 @@ type opts struct {
 	limit, last, cap, days                            int
 	before                                            int64
 	maxGB                                             float64
-	alias, allow, scrub, scrubConfig, format          string
+	alias, allow, scrub, color, scrubConfig, format   string
 	baseURL, auth, formats, price                     string
 	admin, readKey, capture, raw, scrubbed            bool
 }

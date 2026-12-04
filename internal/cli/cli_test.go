@@ -137,6 +137,7 @@ var fixtures = map[string]any{
 	"POST /api/admin/keys/ci/allow":   nil,
 	"POST /api/admin/keys/ci/capture": web.AdminKeyResponse{Key: web.AdminKey{KeyInfo: web.KeyInfo{Key: keys.Key{Name: "ci", Cap: 16, Allow: []string{"*"}}}, Capture: true, Scrub: "off"}},
 	"POST /api/admin/keys/ci/scrub":   web.AdminKeyResponse{Key: web.AdminKey{KeyInfo: web.KeyInfo{Key: keys.Key{Name: "ci", Cap: 16, Allow: []string{"*"}}}, Scrub: "block"}},
+	"POST /api/admin/keys/ci/color":   web.AdminKeyResponse{Key: web.AdminKey{KeyInfo: web.KeyInfo{Key: keys.Key{Name: "ci", Cap: 16, Allow: []string{"*"}, Color: "#d8734f"}}}},
 	"GET /api/admin/captures": web.CapturesResponse{
 		NextBefore: 41,
 		Captures: []capture.Summary{
@@ -418,6 +419,28 @@ func TestCommands(t *testing.T) {
 		{
 			name: "keys scrub bad mode", args: []string{"keys", "scrub", "ci", "audit"}, token: "tok",
 			code: exitUsage, errOut: []string{"invalid scrub mode"},
+		},
+		{
+			name: "keys color", args: []string{"keys", "color", "ci", "#D8734F"}, token: "tok",
+			out: []string{"key ci: color #d8734f"}, calls: []string{"POST /api/admin/keys/ci/color"},
+			check: func(t *testing.T, reqs []seen) {
+				if reqs[0].body["color"] != "#d8734f" {
+					t.Errorf("body = %+v", reqs[0].body)
+				}
+			},
+		},
+		{
+			name: "keys color auto", args: []string{"keys", "color", "ci", "auto"}, token: "tok",
+			out: []string{"key ci: color auto"}, calls: []string{"POST /api/admin/keys/ci/color"},
+			check: func(t *testing.T, reqs []seen) {
+				if reqs[0].body["color"] != "" {
+					t.Errorf("body = %+v", reqs[0].body)
+				}
+			},
+		},
+		{
+			name: "keys color bad", args: []string{"keys", "color", "ci", "magenta"}, token: "tok",
+			code: exitUsage, errOut: []string{"want #RRGGBB"},
 		},
 		{
 			name: "requests with --scrubbed", args: []string{"requests", "--scrubbed"},

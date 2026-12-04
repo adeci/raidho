@@ -33,6 +33,7 @@ type Key struct {
 	Cap       int       `json:"inflight_cap"`
 	// Allow lists the models the key may use; see ParseAllow.
 	Allow    []string `json:"allow"`
+	Color    string   `json:"color,omitempty"`
 	InFlight int      `json:"in_flight"`
 	// Capture and Scrub are admin-only and never serialized in public key responses.
 	Capture bool   `json:"-"`
@@ -91,7 +92,7 @@ func CheckName(name string) error {
 
 // Create returns the key's secret. Only its SHA-256 is stored, so the secret
 // cannot be shown again. A zero capacity means defaultCap; empty scrubMode defaults to "off".
-func (k *Keys) Create(ctx context.Context, name string, capacity int, allow []string, capture bool, scrubMode string) (string, Key, error) {
+func (k *Keys) Create(ctx context.Context, name string, capacity int, allow []string, capture bool, scrubMode string, color ...string) (string, Key, error) {
 	if err := CheckName(name); err != nil {
 		return "", Key{}, err
 	}
@@ -112,13 +113,20 @@ func (k *Keys) Create(ctx context.Context, name string, capacity int, allow []st
 			return "", Key{}, err
 		}
 	}
+	var normColor string
+	if len(color) > 0 {
+		normColor, err = ParseColor(color[0])
+		if err != nil {
+			return "", Key{}, err
+		}
+	}
 	secret := prefix + hex.EncodeToString(randomBytes(32))
 	sum := sha256.Sum256([]byte(secret))
 
 	k.writeMu.Lock()
 	defer k.writeMu.Unlock()
 	createdAt := k.now()
-	row := store.Key{Name: name, Hash: sum[:], CreatedAt: createdAt, Cap: capacity, Allow: allow, Capture: capture, Scrub: string(mode)}
+	row := store.Key{Name: name, Hash: sum[:], CreatedAt: createdAt, Cap: capacity, Allow: allow, Capture: capture, Scrub: string(mode), Color: normColor}
 	id, err := k.store.InsertKey(ctx, row)
 	if err != nil {
 		return "", Key{}, err
@@ -127,7 +135,7 @@ func (k *Keys) Create(ctx context.Context, name string, capacity int, allow []st
 	k.mu.Lock()
 	k.byHash[sum] = row
 	k.mu.Unlock()
-	return secret, Key{ID: id, Name: name, CreatedAt: createdAt, Cap: capacity, Allow: slices.Clone(allow), Capture: capture, Scrub: string(mode)}, nil
+	return secret, Key{ID: id, Name: name, CreatedAt: createdAt, Cap: capacity, Allow: slices.Clone(allow), Color: normColor, Capture: capture, Scrub: string(mode)}, nil
 }
 
 func (k *Keys) Revoke(ctx context.Context, name string) error {
@@ -233,6 +241,28 @@ func (k *Keys) SetScrub(ctx context.Context, name, mode string) error {
 	return nil
 }
 
+func (k *Keys) SetColor(ctx context.Context, name, color string) error {
+	c, err := ParseColor(color)
+	if err != nil {
+		return err
+	}
+	k.writeMu.Lock()
+	defer k.writeMu.Unlock()
+	if err := k.store.SetKeyColor(ctx, name, c); err != nil {
+		return err
+	}
+	k.mu.Lock()
+	for sum, r := range k.byHash {
+		if r.Name == name {
+			r.Color = c
+			k.byHash[sum] = r
+			break
+		}
+	}
+	k.mu.Unlock()
+	return nil
+}
+
 // List includes revoked keys.
 func (k *Keys) List(ctx context.Context) ([]Key, error) {
 	rows, err := k.store.Keys(ctx)
@@ -245,7 +275,7 @@ func (k *Keys) List(ctx context.Context) ([]Key, error) {
 	for _, r := range rows {
 		out = append(out, Key{
 			ID: r.ID, Name: r.Name, CreatedAt: r.CreatedAt, RevokedAt: r.RevokedAt,
-			Cap: r.Cap, Allow: r.Allow, InFlight: k.inflight[r.ID], Capture: r.Capture,
+			Cap: r.Cap, Allow: r.Allow, Color: r.Color, InFlight: k.inflight[r.ID], Capture: r.Capture,
 			Scrub: cmp.Or(r.Scrub, string(scrub.Off)),
 		})
 	}
@@ -261,7 +291,7 @@ func (k *Keys) lookup(secret string) (Key, bool) {
 		return Key{}, false
 	}
 	return Key{
-		ID: r.ID, Name: r.Name, CreatedAt: r.CreatedAt, Cap: r.Cap, Allow: r.Allow,
+		ID: r.ID, Name: r.Name, CreatedAt: r.CreatedAt, Cap: r.Cap, Allow: r.Allow, Color: r.Color,
 		InFlight: k.inflight[r.ID], Capture: r.Capture, Scrub: cmp.Or(r.Scrub, string(scrub.Off)),
 	}, true
 }

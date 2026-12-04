@@ -93,6 +93,7 @@ type CreateKeyRequest struct {
 	Allow   []string `json:"allow,omitempty"`
 	Capture bool     `json:"capture,omitempty"`
 	Scrub   string   `json:"scrub,omitempty"`
+	Color   string   `json:"color,omitempty"`
 }
 
 type CreateKeyResponse struct {
@@ -124,12 +125,17 @@ func (s *Server) createKey(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	secret, key, err := s.Keys.Create(r.Context(), req.Name, req.Cap, req.Allow, req.Capture, req.Scrub)
+	color, err := keys.ParseColor(req.Color)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	secret, key, err := s.Keys.Create(r.Context(), req.Name, req.Cap, req.Allow, req.Capture, req.Scrub, color)
 	if err != nil {
 		s.writeFailure(w, r, err)
 		return
 	}
-	s.Log.Info("admin key created", "key", key.Name, "cap", key.Cap, "allow", key.Allow, "capture", key.Capture, "scrub", key.Scrub, "via", s.adminVia(r))
+	s.Log.Info("admin key created", "key", key.Name, "cap", key.Cap, "allow", key.Allow, "capture", key.Capture, "scrub", key.Scrub, "color", key.Color, "via", s.adminVia(r))
 	writeJSON(w, http.StatusCreated, CreateKeyResponse{
 		Key:    adminKey(KeyInfo{Key: key}),
 		Secret: secret,
@@ -243,6 +249,40 @@ func (s *Server) scrubKey(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.Log.Info("admin key scrub updated", "key", name, "scrub", string(mode), "via", s.adminVia(r))
+	list, err := s.keysInfo(r.Context(), s.Now())
+	if err != nil {
+		s.writeFailure(w, r, err)
+		return
+	}
+	for _, k := range list {
+		if k.Name == name && k.RevokedAt.IsZero() {
+			writeJSON(w, http.StatusOK, AdminKeyResponse{Key: adminKey(k)})
+			return
+		}
+	}
+	writeError(w, http.StatusNotFound, fmt.Sprintf("no active key %q", name))
+}
+
+type ColorRequest struct {
+	Color string `json:"color"`
+}
+
+func (s *Server) colorKey(w http.ResponseWriter, r *http.Request) {
+	var req ColorRequest
+	if !readJSON(w, r, &req) {
+		return
+	}
+	color, err := keys.ParseColor(req.Color)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	name := r.PathValue("name")
+	if err := s.Keys.SetColor(r.Context(), name, color); err != nil {
+		s.writeFailure(w, r, err)
+		return
+	}
+	s.Log.Info("admin key color updated", "key", name, "color", color, "via", s.adminVia(r))
 	list, err := s.keysInfo(r.Context(), s.Now())
 	if err != nil {
 		s.writeFailure(w, r, err)
