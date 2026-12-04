@@ -203,6 +203,7 @@ type Pool struct {
 	onRefreshQueue func()
 	jitter         func(time.Duration) time.Duration
 	paceDelay      time.Duration
+	retryDelay     time.Duration
 }
 
 // Wait waits for background state writes.
@@ -213,12 +214,13 @@ func (p *Pool) Wait() { p.writes.Wait() }
 func New(ctx context.Context, st *store.Store, m *metrics.Registry, log *slog.Logger, now func() time.Time, kinds ...upstream.OAuth) (*Pool, error) {
 	p := &Pool{
 		store: st, metrics: m, log: log, now: now,
-		quotaGate: make(chan struct{}, 1),
-		ups:       map[string]upstream.Upstream{},
-		members:   map[Key]*member{},
-		sessions:  map[sessionKey]binding{},
-		affinity:  map[affinity]binding{},
-		paceDelay: pollPace,
+		quotaGate:  make(chan struct{}, 1),
+		ups:        map[string]upstream.Upstream{},
+		members:    map[Key]*member{},
+		sessions:   map[sessionKey]binding{},
+		affinity:   map[affinity]binding{},
+		paceDelay:  pollPace,
+		retryDelay: pollRetryDelay,
 	}
 	for _, k := range kinds {
 		p.ups[k.Name()] = k

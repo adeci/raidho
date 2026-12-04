@@ -3,11 +3,16 @@ package pool
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"math/rand/v2"
+	"net"
+	"net/http"
 	"slices"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/adeci/raidho/internal/store"
@@ -15,11 +20,12 @@ import (
 )
 
 const (
-	pollEvery     = 5 * time.Minute
-	resetRetryMin = 2 * time.Minute
-	coolSettle    = 10 * time.Minute
-	pollTimeout   = time.Minute
-	pollPace      = 250 * time.Millisecond
+	pollEvery      = 5 * time.Minute
+	resetRetryMin  = 2 * time.Minute
+	coolSettle     = 10 * time.Minute
+	pollTimeout    = time.Minute
+	pollPace       = 250 * time.Millisecond
+	pollRetryDelay = 500 * time.Millisecond
 	// Cooling changes are written at once; quota snapshots seen on traffic
 	// at most this often.
 	quotaSaveEvery = time.Minute
@@ -419,10 +425,14 @@ func (p *Pool) unlockQuota() {
 }
 
 func (p *Pool) sleepPace(ctx context.Context) error {
-	if p.paceDelay <= 0 {
+	return sleepDelay(ctx, p.paceDelay)
+}
+
+func sleepDelay(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
 		return ctx.Err()
 	}
-	timer := time.NewTimer(p.paceDelay)
+	timer := time.NewTimer(d)
 	defer timer.Stop()
 	select {
 	case <-ctx.Done():
@@ -430,6 +440,22 @@ func (p *Pool) sleepPace(ctx context.Context) error {
 	case <-timer.C:
 		return nil
 	}
+}
+
+func isQuotaTransportError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if _, isHTTP := errors.AsType[*upstream.HTTPStatusError](err); isHTTP {
+		return false
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	if ne, ok := errors.AsType[net.Error](err); ok && ne.Timeout() {
+		return true
+	}
+	return errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, syscall.ECONNRESET)
 }
 
 // PollQuotas polls due OAuth accounts (periodic jitter, missing/reset quota,
@@ -619,10 +645,11 @@ func (p *Pool) refreshQuotaLocked(ctx context.Context, k Key, allowDisabled bool
 	now := p.now()
 	p.mu.Lock()
 	m := p.members[k]
-	var status string
+	var status, tokenBefore string
 	var isOAuth bool
 	if m != nil {
 		status = m.status
+		tokenBefore = m.creds.AccessToken
 		_, isOAuth = m.up.(upstream.OAuth)
 		if isOAuth && statusUsable(status, allowDisabled) {
 			m.polled = now
@@ -640,11 +667,33 @@ func (p *Pool) refreshQuotaLocked(ctx context.Context, k Key, allowDisabled bool
 		return statusError(k, status)
 	}
 	kind := m.up.(upstream.OAuth)
+	fetchOnce := func(a upstream.Account) (*upstream.Quota, error) {
+		q, err := kind.FetchQuota(ctx, &a)
+		if err != nil && ctx.Err() == nil && isQuotaTransportError(err) {
+			if sleepDelay(ctx, p.retryDelay) == nil {
+				q, err = kind.FetchQuota(ctx, &a)
+			}
+		}
+		return q, err
+	}
+
 	acct, err := p.credentials(ctx, k, "", allowDisabled)
 	if err != nil {
 		return err
 	}
-	q, err := kind.FetchQuota(ctx, &acct)
+	q, err := fetchOnce(acct)
+	// On HTTP 401 (never 403) with a token that was not already refreshed on
+	// entry, force one OAuth refresh. If the token endpoint returns a final
+	// OAuthError, credentials() marks active accounts auth_error; if refresh
+	// succeeds but the usage endpoint still 401s, leave account health alone so
+	// an auxiliary usage outage cannot take down inference.
+	if se, isHTTP := errors.AsType[*upstream.HTTPStatusError](err); isHTTP && se.Status == http.StatusUnauthorized && acct.AccessToken != "" && acct.AccessToken == tokenBefore && ctx.Err() == nil {
+		refreshed, rerr := p.credentials(ctx, k, acct.AccessToken, allowDisabled)
+		if rerr != nil {
+			return fmt.Errorf("fetch quota of %s account %d: %w", k.Upstream, k.Account, rerr)
+		}
+		q, err = fetchOnce(refreshed)
+	}
 	if err != nil {
 		return fmt.Errorf("fetch quota of %s account %d: %w", k.Upstream, k.Account, err)
 	}

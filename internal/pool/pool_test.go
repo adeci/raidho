@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"log/slog"
 	"path/filepath"
 	"reflect"
@@ -1283,4 +1285,246 @@ func TestLegacyClaudeWindowNamesCanonicalizedOnLoadAndMerge(t *testing.T) {
 	if len(q2.Windows) != 3 || q2.Windows[2].Name != "7d_fable" || q2.Windows[2].Used != 0.75 {
 		t.Fatalf("merged Claude windows = %+v", q2.Windows)
 	}
+}
+
+type timeoutNetErr struct{ msg string }
+
+func (e timeoutNetErr) Error() string   { return e.msg }
+func (e timeoutNetErr) Timeout() bool   { return true }
+func (e timeoutNetErr) Temporary() bool { return true }
+
+func TestQuotaPoll401RefreshAndTransportRetry(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("401 forces refresh and retries once", func(t *testing.T) {
+		e := newEnv(t, 1)
+		e.pool.retryDelay = 0
+		polls := 0
+		e.kind.OnFetchQuota = func(acct *upstream.Account) (*upstream.Quota, error) {
+			polls++
+			if acct.AccessToken == "at" {
+				return nil, fmt.Errorf("codex usage: %w", upstream.StatusError(401, "invalid_token"))
+			}
+			return &upstream.Quota{
+				ObservedAt: e.clock.Now(),
+				Windows:    []upstream.Window{{Name: "5h", Used: 0.35, Shared: true}},
+			}, nil
+		}
+		e.pool.PollQuotas(ctx)
+		if polls != 2 || e.kind.Refreshes() != 1 {
+			t.Fatalf("polls=%d refreshes=%d, want 2/1", polls, e.kind.Refreshes())
+		}
+		if s, _ := e.state(e.keys[0]); s != Healthy {
+			t.Fatalf("state = %s, want healthy", s)
+		}
+		q := e.pool.Views()[0].Quota
+		if q == nil || len(q.Windows) != 1 || q.Windows[0].Used != 0.35 {
+			t.Fatalf("quota = %+v, want 0.35", q)
+		}
+		stored, _ := e.store.Accounts(ctx)
+		if stored[0].AccessToken != "at+" {
+			t.Fatalf("stored access token = %q, want at+", stored[0].AccessToken)
+		}
+	})
+
+	t.Run("401 with revoked refresh token marks active account auth_error", func(t *testing.T) {
+		e := newEnv(t, 1)
+		e.pool.retryDelay = 0
+		a1 := e.keys[0]
+		e.pool.ObserveQuota(a1, &upstream.Quota{
+			ObservedAt: t0,
+			Windows:    []upstream.Window{{Name: "5h", Used: 0.25, Shared: true}},
+		}, true)
+		e.clock.Add(10 * time.Minute)
+		polls := 0
+		e.kind.OnFetchQuota = func(*upstream.Account) (*upstream.Quota, error) {
+			polls++
+			return nil, fmt.Errorf("codex usage: %w", upstream.StatusError(401, "token_revoked"))
+		}
+		e.kind.OnRefresh = func(upstream.Credentials) (upstream.Credentials, error) {
+			return upstream.Credentials{}, &upstream.OAuthError{Code: "refresh_token_revoked"}
+		}
+		e.pool.PollQuotas(ctx)
+		if polls != 1 || e.kind.Refreshes() != 1 {
+			t.Fatalf("polls=%d refreshes=%d, want 1/1", polls, e.kind.Refreshes())
+		}
+		if s, _ := e.state(a1); s != AuthError {
+			t.Fatalf("state = %s, want auth_error", s)
+		}
+		if q := e.pool.Views()[0].Quota; q == nil || len(q.Windows) != 1 || q.Windows[0].Used != 0.25 {
+			t.Fatalf("quota after auth_error = %+v, want preserved 0.25", q)
+		}
+		var text strings.Builder
+		e.reg.Write(&text, nil)
+		if !strings.Contains(text.String(), `raidho_refresh_failures_total{upstream="fake",error="refresh_token_revoked"} 1`) {
+			t.Fatalf("metrics lack refresh_token_revoked:\n%s", text.String())
+		}
+	})
+
+	t.Run("401 on disabled account admin refresh keeps disabled", func(t *testing.T) {
+		e := newEnv(t, 1)
+		e.pool.retryDelay = 0
+		a1 := e.keys[0]
+		if err := e.pool.Disable(a1); err != nil {
+			t.Fatal(err)
+		}
+		e.kind.OnFetchQuota = func(*upstream.Account) (*upstream.Quota, error) {
+			return nil, upstream.StatusError(401, "unauthorized")
+		}
+		e.kind.OnRefresh = func(upstream.Credentials) (upstream.Credentials, error) {
+			return upstream.Credentials{}, &upstream.OAuthError{Code: "invalid_grant"}
+		}
+		if err := e.pool.RefreshQuota(ctx, a1); err == nil {
+			t.Fatal("expected error from revoked disabled refresh")
+		}
+		if e.kind.Refreshes() != 1 {
+			t.Fatalf("refreshes = %d, want 1", e.kind.Refreshes())
+		}
+		if s, _ := e.state(a1); s != Disabled {
+			t.Fatalf("disabled account state changed to %s", s)
+		}
+	})
+
+	t.Run("401 after successful refresh does not mark auth_error", func(t *testing.T) {
+		e := newEnv(t, 1)
+		e.pool.retryDelay = 0
+		a1 := e.keys[0]
+		e.pool.ObserveQuota(a1, &upstream.Quota{
+			ObservedAt: t0,
+			Windows:    []upstream.Window{{Name: "5h", Used: 0.2, Shared: true}},
+		}, true)
+		e.clock.Add(10 * time.Minute)
+		polls := 0
+		e.kind.OnFetchQuota = func(*upstream.Account) (*upstream.Quota, error) {
+			polls++
+			return nil, upstream.StatusError(401, "usage_endpoint_broken")
+		}
+		e.pool.PollQuotas(ctx)
+		if polls != 2 || e.kind.Refreshes() != 1 {
+			t.Fatalf("polls=%d refreshes=%d, want 2/1", polls, e.kind.Refreshes())
+		}
+		if s, _ := e.state(a1); s != Healthy {
+			t.Fatalf("state = %s, want healthy (usage outage must not kill inference)", s)
+		}
+		if q := e.pool.Views()[0].Quota; q == nil || len(q.Windows) != 1 || q.Windows[0].Used != 0.2 {
+			t.Fatalf("quota = %+v, want preserved 0.2", q)
+		}
+	})
+
+	t.Run("401 after proactive entry refresh does not double-refresh", func(t *testing.T) {
+		e := newEnv(t, 1)
+		e.pool.retryDelay = 0
+		e.clock.Add(24*time.Hour - 2*time.Minute) // triggers entry refresh at -> at+
+		polls := 0
+		e.kind.OnFetchQuota = func(acct *upstream.Account) (*upstream.Quota, error) {
+			polls++
+			if acct.AccessToken != "at+" {
+				t.Errorf("expected refreshed token at+, got %q", acct.AccessToken)
+			}
+			return nil, upstream.StatusError(401, "still_unauthorized")
+		}
+		e.pool.PollQuotas(ctx)
+		if polls != 1 || e.kind.Refreshes() != 1 {
+			t.Fatalf("polls=%d refreshes=%d, want 1/1 (no double refresh)", polls, e.kind.Refreshes())
+		}
+		if s, _ := e.state(e.keys[0]); s != Healthy {
+			t.Fatalf("state = %s, want healthy", s)
+		}
+	})
+
+	t.Run("403 and 429 never refresh or retry", func(t *testing.T) {
+		for _, status := range []int{403, 429} {
+			e := newEnv(t, 1)
+			e.pool.retryDelay = 0
+			a1 := e.keys[0]
+			e.pool.ObserveQuota(a1, &upstream.Quota{
+				ObservedAt: t0,
+				Windows:    []upstream.Window{{Name: "5h", Used: 0.15, Shared: true}},
+			}, true)
+			e.clock.Add(10 * time.Minute)
+			polls := 0
+			e.kind.OnFetchQuota = func(*upstream.Account) (*upstream.Quota, error) {
+				polls++
+				return nil, upstream.StatusError(status, "blocked")
+			}
+			e.pool.PollQuotas(ctx)
+			if polls != 1 || e.kind.Refreshes() != 0 {
+				t.Fatalf("status %d: polls=%d refreshes=%d, want 1/0", status, polls, e.kind.Refreshes())
+			}
+			if s, _ := e.state(a1); s != Healthy {
+				t.Fatalf("status %d: state=%s, want healthy", status, s)
+			}
+			if q := e.pool.Views()[0].Quota; q == nil || len(q.Windows) != 1 || q.Windows[0].Used != 0.15 {
+				t.Fatalf("status %d: quota=%+v, want preserved 0.15", status, q)
+			}
+		}
+	})
+
+	t.Run("pre-response transport errors retry once", func(t *testing.T) {
+		e := newEnv(t, 1)
+		e.pool.retryDelay = 0
+		polls := 0
+		e.kind.OnFetchQuota = func(*upstream.Account) (*upstream.Quota, error) {
+			polls++
+			if polls == 1 {
+				return nil, fmt.Errorf("claude usage: %w", timeoutNetErr{"net/http: TLS handshake timeout"})
+			}
+			return &upstream.Quota{
+				ObservedAt: e.clock.Now(),
+				Windows:    []upstream.Window{{Name: "5h", Used: 0.42, Shared: true}},
+			}, nil
+		}
+		e.pool.PollQuotas(ctx)
+		if polls != 2 || e.kind.Refreshes() != 0 {
+			t.Fatalf("polls=%d refreshes=%d, want 2/0", polls, e.kind.Refreshes())
+		}
+		if q := e.pool.Views()[0].Quota; q == nil || len(q.Windows) != 1 || q.Windows[0].Used != 0.42 {
+			t.Fatalf("quota = %+v, want 0.42", q)
+		}
+
+		// Persistent EOF retries once and stops without changing state.
+		e.clock.Add(10 * time.Minute)
+		polls = 0
+		e.kind.OnFetchQuota = func(*upstream.Account) (*upstream.Quota, error) {
+			polls++
+			return nil, fmt.Errorf("codex usage: %w", io.ErrUnexpectedEOF)
+		}
+		e.pool.PollQuotas(ctx)
+		if polls != 2 {
+			t.Fatalf("persistent EOF polls = %d, want 2", polls)
+		}
+		if s, _ := e.state(e.keys[0]); s != Healthy {
+			t.Fatalf("state after EOF = %s, want healthy", s)
+		}
+		if q := e.pool.Views()[0].Quota; q == nil || q.Windows[0].Used != 0.42 {
+			t.Fatalf("quota after EOF = %+v, want preserved 0.42", q)
+		}
+
+		// context.DeadlineExceeded is not retried.
+		e.clock.Add(10 * time.Minute)
+		polls = 0
+		e.kind.OnFetchQuota = func(*upstream.Account) (*upstream.Quota, error) {
+			polls++
+			return nil, fmt.Errorf("codex usage: %w", context.DeadlineExceeded)
+		}
+		e.pool.PollQuotas(ctx)
+		if polls != 1 {
+			t.Fatalf("DeadlineExceeded polls = %d, want 1", polls)
+		}
+
+		// Canceled context suppresses transport retry immediately.
+		e.clock.Add(10 * time.Minute)
+		e.pool.retryDelay = time.Second
+		cctx, cancel := context.WithCancel(ctx)
+		polls = 0
+		e.kind.OnFetchQuota = func(*upstream.Account) (*upstream.Quota, error) {
+			polls++
+			cancel()
+			return nil, timeoutNetErr{"net/http: TLS handshake timeout"}
+		}
+		e.pool.PollQuotas(cctx)
+		if polls != 1 {
+			t.Fatalf("canceled transport retry polls = %d, want 1", polls)
+		}
+	})
 }

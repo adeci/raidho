@@ -50,10 +50,21 @@ func do(client *http.Client, req *http.Request, limit int64) (int, []byte, error
 	return resp.StatusCode, body, nil
 }
 
+// HTTPStatusError is returned by Get for non-2xx responses without carrying
+// the raw response body.
+type HTTPStatusError struct {
+	Status int
+	Code   string
+}
+
+func (e *HTTPStatusError) Error() string {
+	if e.Code == "" {
+		return fmt.Sprintf("status %d", e.Status)
+	}
+	return fmt.Sprintf("status %d %s", e.Status, e.Code)
+}
+
 // StatusError leaves the body out so it never reaches an error or a log.
 func StatusError(status int, code string) error {
-	if code == "" {
-		return fmt.Errorf("status %d", status)
-	}
-	return fmt.Errorf("status %d %s", status, code)
+	return &HTTPStatusError{Status: status, Code: code}
 }
