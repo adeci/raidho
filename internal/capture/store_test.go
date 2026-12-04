@@ -79,7 +79,7 @@ func TestOpenPermissionsAndPragmas(t *testing.T) {
 		}
 	}
 
-	var userVersion, autoVacuum, foreignKeys int
+	var userVersion, autoVacuum, foreignKeys, walAutocheckpoint int
 	var journalMode string
 	if err := st.db.QueryRowContext(ctx, "PRAGMA user_version").Scan(&userVersion); err != nil {
 		t.Fatal(err)
@@ -93,6 +93,9 @@ func TestOpenPermissionsAndPragmas(t *testing.T) {
 	if err := st.db.QueryRowContext(ctx, "PRAGMA journal_mode").Scan(&journalMode); err != nil {
 		t.Fatal(err)
 	}
+	if err := st.db.QueryRowContext(ctx, "PRAGMA wal_autocheckpoint").Scan(&walAutocheckpoint); err != nil {
+		t.Fatal(err)
+	}
 	if userVersion != len(migrations) {
 		t.Fatalf("user_version = %d, want %d", userVersion, len(migrations))
 	}
@@ -104,6 +107,9 @@ func TestOpenPermissionsAndPragmas(t *testing.T) {
 	}
 	if strings.ToLower(journalMode) != "wal" {
 		t.Fatalf("journal_mode = %q, want wal", journalMode)
+	}
+	if walAutocheckpoint != 4000 {
+		t.Fatalf("wal_autocheckpoint = %d, want 4000", walAutocheckpoint)
 	}
 
 	// Ensure FK child lookups use idx_captures_env.
@@ -919,5 +925,73 @@ func TestScrubMetadataAndV2Migration(t *testing.T) {
 	}
 	if rec.ScrubHits != 3 || !reflect.DeepEqual(rec.ScrubRules, map[string]int{"github_pat": 2, "aws_access_key": 1}) {
 		t.Fatalf("scrubbed record = %+v", rec.Summary)
+	}
+}
+
+func TestKnownBlobsSelfHealOnExternalDelete(t *testing.T) {
+	ctx := context.Background()
+	st, _ := openTestStore(t, Options{})
+
+	base := time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC)
+	sys := `{"type":"text","text":"stable system prompt for self-heal test"}`
+	turn1 := []byte(`{"model":"claude-opus-5-5","system":[` + sys + `],"messages":[{"role":"user","content":"turn-1"}]}`)
+	turn2 := []byte(`{"model":"claude-opus-5-5","system":[` + sys + `],"messages":[{"role":"user","content":"turn-1"},{"role":"assistant","content":"reply-1"}]}`)
+	turn3 := []byte(`{"model":"claude-opus-5-5","system":[` + sys + `],"messages":[{"role":"user","content":"turn-1"},{"role":"assistant","content":"reply-1"},{"role":"user","content":"turn-3"}]}`)
+
+	enqueue := func(id string, ts time.Time, body []byte) {
+		t.Helper()
+		if !st.Enqueue(Pending{
+			TS: ts, RequestID: id, Format: "messages", Status: 200, Outcome: "completed",
+			ReqBody: body, RespContentType: "application/json", RespBody: []byte(`{"id":"ok"}`),
+		}) {
+			t.Fatalf("Enqueue %s failed", id)
+		}
+		if err := st.Flush(ctx); err != nil {
+			t.Fatalf("Flush %s: %v", id, err)
+		}
+	}
+
+	// Populate knownBlobs via turn1 and turn2.
+	enqueue("req-t1", base, turn1)
+	enqueue("req-t2", base.Add(time.Second), turn2)
+
+	// Simulate an external deletion that bypasses Store.Prune, leaving knownBlobs
+	// and bodyCache stale.
+	if _, err := st.db.ExecContext(ctx, `DELETE FROM captures; DELETE FROM blobs;`); err != nil {
+		t.Fatalf("external wipe: %v", err)
+	}
+
+	// Turn 3 misses bodyCache but hits stale knownBlobs for sys/turn-1/reply-1.
+	// writeCapture must self-heal on CONSTRAINT_FOREIGNKEY and commit cleanly.
+	enqueue("req-t3", base.Add(2*time.Second), turn3)
+	recs, err := st.GetByRequestID(ctx, "req-t3", false)
+	if err != nil || len(recs) != 1 {
+		t.Fatalf("GetByRequestID(req-t3) = %d, %v", len(recs), err)
+	}
+	if !reflect.DeepEqual(decodeCanonical(t, recs[0].Request), decodeCanonical(t, turn3)) {
+		t.Fatal("req-t3 rehydration mismatch after knownBlobs self-heal")
+	}
+
+	// External wipe again, then replay exact turn3 (hits stale bodyCache -> falls
+	// through -> self-heals).
+	if _, err := st.db.ExecContext(ctx, `DELETE FROM captures; DELETE FROM blobs;`); err != nil {
+		t.Fatalf("second external wipe: %v", err)
+	}
+	enqueue("req-t3-replay", base.Add(3*time.Second), turn3)
+	replayed, err := st.GetByRequestID(ctx, "req-t3-replay", false)
+	if err != nil || len(replayed) != 1 {
+		t.Fatalf("GetByRequestID(req-t3-replay) = %d, %v", len(replayed), err)
+	}
+	if !reflect.DeepEqual(decodeCanonical(t, replayed[0].Request), decodeCanonical(t, turn3)) {
+		t.Fatal("req-t3-replay rehydration mismatch after bodyCache self-heal")
+	}
+
+	rows, err := st.db.QueryContext(ctx, "PRAGMA foreign_key_check")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	if rows.Next() {
+		t.Fatal("PRAGMA foreign_key_check reported foreign key violation")
 	}
 }

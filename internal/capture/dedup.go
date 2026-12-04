@@ -25,8 +25,9 @@ const (
 	blobKindInput        = "input"
 	blobKindAttachment   = "attachment"
 
-	maxRehydrateDepth = 512
-	bodyCacheCapacity = 32
+	maxRehydrateDepth  = 512
+	bodyCacheCapacity  = 32
+	knownBlobsCapacity = 16384
 )
 
 type BlobData struct {
@@ -114,22 +115,77 @@ func (c *bodyCache) clear() {
 	c.next = 0
 }
 
-type blobCollector struct {
-	byHash map[[32]byte]int
-	list   []blobRecord
+// blobHashCache is a bounded FIFO set of SHA-256 hashes already committed to
+// the blobs table, owned exclusively by writerLoop. Hits let dedupRequest skip
+// zstd compression and INSERT OR IGNORE round-trips for repeated history blocks.
+type blobHashCache struct {
+	ring  [knownBlobsCapacity][32]byte
+	set   map[[32]byte]struct{}
+	count int
+	next  int
 }
 
-func newBlobCollector() *blobCollector {
-	return &blobCollector{byHash: make(map[[32]byte]int)}
+func newBlobHashCache() *blobHashCache {
+	return &blobHashCache{set: make(map[[32]byte]struct{}, 256)}
+}
+
+func (c *blobHashCache) has(h [32]byte) bool {
+	if c == nil {
+		return false
+	}
+	_, ok := c.set[h]
+	return ok
+}
+
+func (c *blobHashCache) add(h [32]byte) {
+	if c == nil {
+		return
+	}
+	if _, exists := c.set[h]; exists {
+		return
+	}
+	if c.count == knownBlobsCapacity {
+		delete(c.set, c.ring[c.next])
+	} else {
+		c.count++
+	}
+	c.ring[c.next] = h
+	c.set[h] = struct{}{}
+	c.next = (c.next + 1) % knownBlobsCapacity
+}
+
+func (c *blobHashCache) clear() {
+	if c == nil {
+		return
+	}
+	clear(c.set)
+	c.count = 0
+	c.next = 0
+}
+
+type blobCollector struct {
+	known     *blobHashCache
+	byHash    map[[32]byte]int // hash -> index in list, or -1 if already in known
+	allHashes [][32]byte       // every unique hash referenced by this request
+	list      []blobRecord     // only blobs not in known
+}
+
+func newBlobCollector(known *blobHashCache) *blobCollector {
+	return &blobCollector{known: known, byHash: make(map[[32]byte]int)}
 }
 
 func (bc *blobCollector) add(kind, mediaType string, raw []byte) [32]byte {
 	hash := sha256.Sum256(raw)
 	if idx, exists := bc.byHash[hash]; exists {
 		// Preserve richer mediaType if a duplicate blob was previously added without one.
-		if bc.list[idx].mediaType == "" && mediaType != "" {
+		if idx >= 0 && bc.list[idx].mediaType == "" && mediaType != "" {
 			bc.list[idx].mediaType = mediaType
 		}
+		return hash
+	}
+	bc.allHashes = append(bc.allHashes, hash)
+	if bc.known != nil && bc.known.has(hash) {
+		bc.byHash[hash] = -1
 		return hash
 	}
 	stored, codec := compressBytes(raw)
@@ -148,15 +204,15 @@ func (bc *blobCollector) add(kind, mediaType string, raw []byte) [32]byte {
 }
 
 func (bc *blobCollector) hashes() [][32]byte {
-	out := make([][32]byte, len(bc.list))
-	for i, b := range bc.list {
-		out[i] = b.hash
-	}
-	return out
+	return bc.allHashes
 }
 
 func dedupRequest(raw []byte) (dedupResult, error) {
-	bc := newBlobCollector()
+	return dedupRequestWithKnown(raw, nil)
+}
+
+func dedupRequestWithKnown(raw []byte, known *blobHashCache) (dedupResult, error) {
+	bc := newBlobCollector(known)
 	obj, ok := decodeJSONObject(raw)
 	if !ok {
 		h := bc.add(blobKindRawRequest, "", raw)

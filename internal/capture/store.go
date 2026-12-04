@@ -62,6 +62,7 @@ type Store struct {
 
 	// Owned exclusively by writerLoop.
 	bodyCache    *bodyCache
+	knownBlobs   *blobHashCache
 	walChmodDone bool
 }
 
@@ -131,6 +132,7 @@ func Open(ctx context.Context, path string, opts Options) (*Store, error) {
 		wake:          make(chan struct{}, 1),
 		done:          make(chan struct{}),
 		bodyCache:     newBodyCache(),
+		knownBlobs:    newBlobHashCache(),
 	}
 	go s.writerLoop()
 	return s, nil
@@ -140,6 +142,7 @@ func buildDSN(path string, isMemory bool) string {
 	const pragmas = "_pragma=busy_timeout(10000)" +
 		"&_pragma=journal_mode(WAL)" +
 		"&_pragma=synchronous(NORMAL)" +
+		"&_pragma=wal_autocheckpoint(4000)" +
 		"&_pragma=foreign_keys(1)" +
 		"&_txlock=immediate"
 	if isMemory {

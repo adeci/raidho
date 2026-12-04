@@ -263,17 +263,37 @@ func (s *Store) writeCapture(p Pending) error {
 			return err
 		}
 		s.bodyCache.clear()
+		s.knownBlobs.clear()
 	}
 
-	dedup, err := dedupRequest(p.ReqBody)
+	dedup, err := dedupRequestWithKnown(p.ReqBody, s.knownBlobs)
 	if err != nil {
 		return fmt.Errorf("dedup request: %w", err)
 	}
-	if err := s.insertCaptureTx(ctx, tsMS, nowMS, p,
+	err = s.insertCaptureTx(ctx, tsMS, nowMS, p,
 		reqHdrBytes, reqHdrCodec, dedup.envelopeHash, reqRawBytes,
 		respHdrBytes, respHdrCodec, respData, respCodec, respRawBytes,
-		dedup.blobs, dedup.blobHashes); err != nil {
-		return err
+		dedup.blobs, dedup.blobHashes)
+	if err != nil {
+		// Self-heal if an external deletion invalidated a cached blob hash.
+		if !errors.Is(err, sqlite3.CONSTRAINT_FOREIGNKEY) || len(dedup.blobs) >= len(dedup.blobHashes) {
+			return err
+		}
+		s.knownBlobs.clear()
+		s.bodyCache.clear()
+		dedup, err = dedupRequestWithKnown(p.ReqBody, nil)
+		if err != nil {
+			return fmt.Errorf("dedup request: %w", err)
+		}
+		if err := s.insertCaptureTx(ctx, tsMS, nowMS, p,
+			reqHdrBytes, reqHdrCodec, dedup.envelopeHash, reqRawBytes,
+			respHdrBytes, respHdrCodec, respData, respCodec, respRawBytes,
+			dedup.blobs, dedup.blobHashes); err != nil {
+			return err
+		}
+	}
+	for _, b := range dedup.blobs {
+		s.knownBlobs.add(b.hash)
 	}
 	s.bodyCache.put(bodyHash, dedup.envelopeHash, dedup.blobHashes)
 	return nil
@@ -442,6 +462,7 @@ func (s *Store) execPrune(ctx context.Context, olderThan time.Time, maxBytes int
 			}
 			if n > 0 {
 				s.bodyCache.clear()
+				s.knownBlobs.clear()
 				s.invalidateStats()
 				out.CapturesDeleted += n
 			}
@@ -459,6 +480,7 @@ func (s *Store) execPrune(ctx context.Context, olderThan time.Time, maxBytes int
 	}
 	if gcN > 0 {
 		s.bodyCache.clear()
+		s.knownBlobs.clear()
 		s.invalidateStats()
 		out.BlobsDeleted += gcN
 	}
@@ -493,6 +515,7 @@ func (s *Store) execPrune(ctx context.Context, olderThan time.Time, maxBytes int
 				break
 			}
 			s.bodyCache.clear()
+			s.knownBlobs.clear()
 			s.invalidateStats()
 			out.CapturesDeleted += n
 
@@ -500,6 +523,9 @@ func (s *Store) execPrune(ctx context.Context, olderThan time.Time, maxBytes int
 			if err != nil {
 				out.BytesAfter, _ = liveDBBytes(ctx, s.db)
 				return out, err
+			}
+			if bn > 0 {
+				s.knownBlobs.clear()
 			}
 			out.BlobsDeleted += bn
 		}

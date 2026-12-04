@@ -353,3 +353,126 @@ func TestDedupEdgeCases(t *testing.T) {
 		t.Fatal("deeply nested JSON round-trip mismatch")
 	}
 }
+
+func TestKnownBlobCacheAndDedupWithKnown(t *testing.T) {
+	c := newBlobHashCache()
+	makeHash := func(i int) [32]byte {
+		var h [32]byte
+		h[0] = byte(i)
+		h[1] = byte(i >> 8)
+		h[2] = byte(i >> 16)
+		return h
+	}
+	h0 := makeHash(1)
+	if c.has(h0) {
+		t.Fatal("empty cache reported hit")
+	}
+	c.add(h0)
+	c.add(h0) // duplicate add must be a no-op
+	if !c.has(h0) || c.count != 1 {
+		t.Fatalf("after duplicate add: has=%v count=%d, want true/1", c.has(h0), c.count)
+	}
+
+	// Fill past capacity and verify FIFO eviction of oldest hashes.
+	for i := 2; i <= knownBlobsCapacity+3; i++ {
+		c.add(makeHash(i))
+	}
+	if c.count != knownBlobsCapacity {
+		t.Fatalf("count = %d, want %d", c.count, knownBlobsCapacity)
+	}
+	for i := 1; i <= 3; i++ {
+		if c.has(makeHash(i)) {
+			t.Fatalf("hash %d should have been evicted", i)
+		}
+	}
+	for i := 4; i <= knownBlobsCapacity+3; i++ {
+		if !c.has(makeHash(i)) {
+			t.Fatalf("hash %d should still be cached", i)
+		}
+	}
+	c.clear()
+	if c.count != 0 || c.next != 0 || c.has(makeHash(knownBlobsCapacity+3)) {
+		t.Fatalf("clear did not reset cache: count=%d next=%d", c.count, c.next)
+	}
+
+	// Multi-turn dedup with knownBlobs skips compressing repeated history blocks
+	// while retaining all hashes for capture_blobs FK references.
+	imgData := strings.Repeat("iVBORw0KGgoAAAANSUhEUg==", 20)
+	sys := map[string]any{"type": "text", "text": "You are an assistant."}
+	tool := map[string]any{"name": "Bash", "description": "Run commands"}
+	msg0 := map[string]any{
+		"role": "user",
+		"content": []any{
+			map[string]any{"type": "text", "text": "See image"},
+			map[string]any{"type": "image", "source": map[string]any{"type": "base64", "media_type": "image/png", "data": imgData}},
+		},
+	}
+	msg1 := map[string]any{"role": "assistant", "content": "Got it."}
+
+	turn1, err := marshalNoEscape(map[string]any{
+		"model":    "claude-opus-5-5",
+		"system":   []any{sys},
+		"tools":    []any{tool},
+		"messages": []any{msg0},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	turn2, err := marshalNoEscape(map[string]any{
+		"model":    "claude-opus-5-5",
+		"system":   []any{sys},
+		"tools":    []any{tool},
+		"messages": []any{msg0, msg1},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	known := newBlobHashCache()
+	res1, err := dedupRequestWithKnown(turn1, known)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res1.blobs) != len(res1.blobHashes) {
+		t.Fatalf("turn1 blobs=%d hashes=%d, want equal", len(res1.blobs), len(res1.blobHashes))
+	}
+	blobStore := make(map[[32]byte]BlobData, len(res1.blobs)+2)
+	for _, b := range res1.blobs {
+		known.add(b.hash)
+		dec, err := decompressBytes(b.data, b.codec)
+		if err != nil {
+			t.Fatal(err)
+		}
+		blobStore[b.hash] = BlobData{Kind: b.kind, Data: dec}
+	}
+
+	res2, err := dedupRequestWithKnown(turn2, known)
+	if err != nil {
+		t.Fatal(err)
+	}
+	full2, err := dedupRequest(turn2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res2.blobHashes) != len(full2.blobHashes) {
+		t.Fatalf("turn2 blobHashes=%d, want %d (must keep all FK refs)", len(res2.blobHashes), len(full2.blobHashes))
+	}
+	if len(res2.blobs) != 2 { // only msg1 + new envelope
+		t.Fatalf("turn2 new blobs=%d, want 2 (msg1 + envelope)", len(res2.blobs))
+	}
+	for _, b := range res2.blobs {
+		dec, err := decompressBytes(b.data, b.codec)
+		if err != nil {
+			t.Fatal(err)
+		}
+		blobStore[b.hash] = BlobData{Kind: b.kind, Data: dec}
+	}
+	env2 := blobStore[res2.envelopeHash]
+	rehydrated, err := RehydrateRequest(env2.Kind, env2.Data, blobStore)
+	if err != nil {
+		t.Fatalf("RehydrateRequest(turn2): %v", err)
+	}
+	if !reflect.DeepEqual(decodeCanonical(t, rehydrated), decodeCanonical(t, turn2)) {
+		t.Fatal("turn2 rehydration mismatch with knownBlobs cache")
+	}
+}
