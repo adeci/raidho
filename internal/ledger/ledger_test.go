@@ -3,6 +3,7 @@ package ledger
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -1712,5 +1713,142 @@ func TestAttemptsAndKeysLastUsedPreserveLocation(t *testing.T) {
 	}
 	if abbr, off := lastUsed[keyID].Zone(); abbr != "EST" || off != -5*3600 {
 		t.Fatalf("lastUsed zone = %s (%d), want EST (-18000)", abbr, off)
+	}
+}
+
+func TestProbeExcludedFromAggregatesAndAuditableInAttempts(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, filepath.Join(t.TempDir(), "router.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	now := time.Date(2026, 12, 4, 17, 0, 0, 0, time.UTC)
+	led := New(st.DB(), func() time.Time { return now })
+	keyID, err := st.InsertKey(ctx, store.Key{Name: "yelena", Hash: []byte("hash-probe"), CreatedAt: now, Cap: 16, Allow: []string{"*"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	acctID, err := st.InsertAccount(ctx, store.Account{Kind: "claude", Alias: "claude-1"}, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Real completed request + three local health probes.
+	cost := int64(500)
+	if err := led.Insert(ctx, Row{
+		RequestID: "real-1", TS: now.Add(-2 * time.Minute), KeyID: keyID,
+		Route: upstream.RouteMessages, Upstream: "claude", AccountID: acctID,
+		Model: "claude-opus-5-5", Status: 200, Outcome: usage.Completed,
+		Tokens: tokens(100, 0, 0, 20), CostMicros: &cost,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 3 {
+		if err := led.Insert(ctx, Row{
+			RequestID: fmt.Sprintf("probe-%d", i), TS: now.Add(-time.Duration(i+1) * time.Minute),
+			KeyID: keyID, Route: upstream.RouteMessages, Model: "claude-haiku-5-5",
+			Status: 200, Outcome: Probe,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Auditable in Attempts.
+	attempts, err := led.Attempts(ctx, Filter{Since: now.Add(-time.Hour), Key: "yelena"}, 0, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(attempts) != 4 {
+		t.Fatalf("Attempts len = %d, want 4", len(attempts))
+	}
+	probes := 0
+	for _, a := range attempts {
+		if a.Outcome == Probe {
+			probes++
+			if a.Upstream != "" || a.Account != "" || a.Status != 200 || a.CostMicros != nil {
+				t.Errorf("probe row = %+v", a)
+			}
+		}
+	}
+	if probes != 3 {
+		t.Fatalf("probe rows = %d, want 3", probes)
+	}
+
+	// Excluded from Overview (fixed buckets + daily buckets + headline + last60s + quarters).
+	for _, span := range []string{"1h", "30d"} {
+		ov, err := led.OverviewSpan(ctx, span)
+		if err != nil {
+			t.Fatalf("OverviewSpan(%s): %v", span, err)
+		}
+		if ov.Today.Requests != 1 || ov.Today.Attempts != 1 || ov.Today.Failed != 0 || ov.Today.Unpriced != 0 {
+			t.Errorf("span=%s today = %+v, want 1 req/1 att/0 failed/0 unpriced", span, ov.Today)
+		}
+		if ov.TodayEvents != (Events{}) {
+			t.Errorf("span=%s today_events = %+v, want zero", span, ov.TodayEvents)
+		}
+		if ov.Month.Requests != 1 || ov.Month.Attempts != 1 {
+			t.Errorf("span=%s month = %+v, want 1 req/1 att", span, ov.Month)
+		}
+		if ov.Last60s.Requests != 0 || ov.Last60s.Attempts != 0 {
+			t.Errorf("span=%s last_60s = %+v, want zero", span, ov.Last60s)
+		}
+		var totalAtt, totalRej, totalFail int64
+		for _, b := range ov.Activity.Buckets {
+			for _, n := range b.Attempts {
+				totalAtt += n
+			}
+			totalRej += b.Rejected
+			totalFail += b.Failed
+			if b.Events != (Events{}) {
+				t.Errorf("span=%s bucket events = %+v, want zero", span, b.Events)
+			}
+		}
+		if totalAtt != 1 || totalRej != 0 || totalFail != 0 {
+			t.Errorf("span=%s activity att=%d rej=%d fail=%d, want 1/0/0", span, totalAtt, totalRej, totalFail)
+		}
+	}
+
+	// Excluded from Usage (all groupings), ModelTotals, KeyTotals, MemberTotals, UsageSeries, Heatmap.
+	for _, by := range []string{"key", "model", "account", "day"} {
+		groups, total, err := led.Usage(ctx, Filter{Since: now.Add(-time.Hour)}, by)
+		if err != nil {
+			t.Fatalf("Usage(%s): %v", by, err)
+		}
+		if len(groups) != 1 || total.Requests != 1 || total.Attempts != 1 || total.Failed != 0 {
+			t.Errorf("Usage(%s) groups=%+v total=%+v", by, groups, total)
+		}
+	}
+	mt, err := led.ModelTotals(ctx, now.Add(-time.Hour))
+	if err != nil || len(mt) != 1 || mt[0].Label != "claude-opus-5-5" {
+		t.Errorf("ModelTotals = %+v, err=%v", mt, err)
+	}
+	kt, err := led.KeyTotals(ctx, now.Add(-time.Hour))
+	if err != nil || kt[keyID].Requests != 1 || kt[keyID].Attempts != 1 {
+		t.Errorf("KeyTotals = %+v, err=%v", kt, err)
+	}
+	mem, err := led.MemberTotals(ctx, now.Add(-time.Hour))
+	if err != nil || len(mem) != 1 || mem[0].Attempts != 1 {
+		t.Errorf("MemberTotals = %+v, err=%v", mem, err)
+	}
+	us, err := led.UsageSeries(ctx, "24h", "key")
+	if err != nil || len(us.Items) != 1 || us.Items[0].Requests != 1 {
+		t.Errorf("UsageSeries = %+v, err=%v", us.Items, err)
+	}
+	hm, err := led.Heatmap(ctx, 7, Filter{})
+	if err != nil || len(hm.Cells) != 1 || hm.Cells[0].Requests != 1 {
+		t.Errorf("Heatmap = %+v, err=%v", hm.Cells, err)
+	}
+	lu, err := led.KeysLastUsed(ctx)
+	if err != nil || !lu[keyID].Equal(now.Add(-2*time.Minute)) {
+		t.Errorf("KeysLastUsed = %v, err=%v; want %v (real request, not later probe)", lu[keyID], err, now.Add(-2*time.Minute))
+	}
+
+	// Never treated as unpriced by Reprice.
+	n, err := led.Reprice(ctx, func(string, string, upstream.Route, string, usage.Tokens) *int64 {
+		return new(int64(999))
+	})
+	if err != nil || n != 0 {
+		t.Errorf("Reprice = %d, %v; want 0, nil", n, err)
 	}
 }

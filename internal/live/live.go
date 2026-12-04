@@ -103,8 +103,8 @@ func (f *Feed) Output(id int64, ttft time.Duration) {
 	f.publish(Event{Type: "output", Entry: e})
 }
 
-// An entry with ID 0 is a router rejection: it gets an id and goes straight
-// to the finished list.
+// An entry with ID 0 is a local router response (rejection or health probe):
+// it gets an id and goes straight to the finished list.
 func (f *Feed) End(e Entry) {
 	f.mu.Lock()
 	defer f.mu.Unlock()

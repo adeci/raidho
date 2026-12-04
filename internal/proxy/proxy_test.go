@@ -27,6 +27,7 @@ import (
 	"github.com/adeci/raidho/internal/prices"
 	"github.com/adeci/raidho/internal/store"
 	"github.com/adeci/raidho/internal/upstream"
+	"github.com/adeci/raidho/internal/upstream/claude"
 	"github.com/adeci/raidho/internal/upstream/static"
 	"github.com/adeci/raidho/internal/upstream/upstreamtest"
 	"github.com/adeci/raidho/internal/usage"
@@ -1297,3 +1298,235 @@ type flushErrWriter struct {
 }
 
 func (w *flushErrWriter) FlushError() error { return w.err }
+
+func TestGatewayHealthProbe(t *testing.T) {
+	newGatedEnv := func(t *testing.T) *env {
+		t.Helper()
+		e := newEnv(t, 1)
+		e.kind.Gate = claude.New(upstream.Env{Drift: e.reg.Drift}, "", "").Admit
+		return e
+	}
+
+	t.Run("exact probe answered locally", func(t *testing.T) {
+		cases := []struct {
+			name string
+			path string
+			body string
+		}{
+			{
+				name: "string content",
+				path: "/v1/messages",
+				body: `{"model":"claude-x","max_tokens":1,"messages":[{"role":"user","content":"."}]}`,
+			},
+			{
+				name: "content block",
+				path: "/v1/messages",
+				body: `{"model":"claude-x","max_tokens":1,"messages":[{"role":"user","content":[{"type":"text","text":"."}]}]}`,
+			},
+			{
+				name: "messages alias path",
+				path: "/messages",
+				body: `{"messages":[{"content":".","role":"user"}],"max_tokens":1,"model":"claude-x"}`,
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				e := newGatedEnv(t)
+				resp := e.post(t, tc.path, tc.body,
+					"User-Agent", "Claude/18.19841.1 Electron/35.0.0",
+					"Anthropic-Version", "2023-06-01")
+				raw := read(t, resp)
+				if resp.StatusCode != http.StatusOK {
+					t.Fatalf("status = %d body = %s", resp.StatusCode, raw)
+				}
+				if ct := resp.Header.Get("Content-Type"); !strings.HasPrefix(ct, "application/json") {
+					t.Errorf("Content-Type = %q", ct)
+				}
+				reqID := resp.Header.Get("X-Raidho-Request-Id")
+				if reqID == "" {
+					t.Fatal("missing X-Raidho-Request-Id")
+				}
+				var got map[string]any
+				if err := json.Unmarshal([]byte(raw), &got); err != nil {
+					t.Fatalf("decode probe reply: %v (%s)", err, raw)
+				}
+				if got["id"] != "msg_raidho_probe_"+reqID || got["type"] != "message" ||
+					got["role"] != "assistant" || got["model"] != "claude-x" ||
+					got["stop_reason"] != "max_tokens" || got["stop_sequence"] != nil {
+					t.Errorf("unexpected probe reply: %s", raw)
+				}
+				blocks, _ := got["content"].([]any)
+				if len(blocks) != 1 {
+					t.Fatalf("content = %#v", got["content"])
+				}
+				blk, _ := blocks[0].(map[string]any)
+				if blk["type"] != "text" || blk["text"] != "." {
+					t.Errorf("content[0] = %#v", blk)
+				}
+				u, _ := got["usage"].(map[string]any)
+				if u["input_tokens"] != float64(0) || u["output_tokens"] != float64(0) {
+					t.Errorf("usage = %#v", u)
+				}
+				if len(e.seen) != 0 {
+					t.Fatalf("upstream saw %d requests, want 0", len(e.seen))
+				}
+				list, err := e.ledger.Attempts(context.Background(), ledger.Filter{}, 0, 10)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if len(list) != 1 {
+					t.Fatalf("ledger rows = %d, want 1", len(list))
+				}
+				row := list[0]
+				if row.RequestID != reqID || row.Upstream != "" || row.Account != "" || row.AccountID != nil ||
+					row.Model != "claude-x" || row.Status != 200 || row.Outcome != ledger.Probe ||
+					row.ErrorCode != "" || usage.Val(row.Input) != 0 || usage.Val(row.Output) != 0 ||
+					row.CostMicros != nil {
+					t.Errorf("ledger row = %+v", row)
+				}
+				if _, recent := e.live.Snapshot(); len(recent) != 1 || recent[0].Outcome != ledger.Probe || recent[0].Status != 200 {
+					t.Errorf("live recent = %+v", recent)
+				}
+				if peak, _ := e.live.Peak(); peak != 0 {
+					t.Errorf("live peak = %d, want 0 for local probe", peak)
+				}
+				if !e.metric(t, `raidho_attempts_total{upstream="",outcome="probe"} 1`) {
+					t.Error("probe attempt metric not recorded")
+				}
+				if !e.metric(t, `raidho_drift_total{signal="claude_gate_rejected_cli"} 0`) {
+					t.Error("unexpected claude_gate_rejected_cli drift increment")
+				}
+			})
+		}
+	})
+
+	t.Run("model outside key rules still 404s", func(t *testing.T) {
+		e := newGatedEnv(t)
+		secret, _, err := e.keys.Create(context.Background(), "restricted", 0, []string{"codex"}, false, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		req, _ := http.NewRequest(http.MethodPost, e.router.URL+"/v1/messages",
+			strings.NewReader(`{"model":"claude-x","max_tokens":1,"messages":[{"role":"user","content":"."}]}`))
+		req.Header.Set("X-Api-Key", secret)
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		body := read(t, resp)
+		if resp.StatusCode != http.StatusNotFound || !strings.Contains(body, "not_found_error") {
+			t.Fatalf("got %d %s", resp.StatusCode, body)
+		}
+		if rows := e.rows(t); !slices.Equal(rows, []string{"404 rejected model_not_allowed"}) || len(e.seen) != 0 {
+			t.Errorf("rows = %q, upstream calls = %d", rows, len(e.seen))
+		}
+	})
+
+	t.Run("unknown model still 404s", func(t *testing.T) {
+		e := newGatedEnv(t)
+		resp := e.post(t, "/v1/messages",
+			`{"model":"claude-unknown","max_tokens":1,"messages":[{"role":"user","content":"."}]}`)
+		body := read(t, resp)
+		if resp.StatusCode != http.StatusNotFound || !strings.Contains(body, "not_found_error") {
+			t.Fatalf("got %d %s", resp.StatusCode, body)
+		}
+		if rows := e.rows(t); !slices.Equal(rows, []string{"404 rejected model_not_found"}) || len(e.seen) != 0 {
+			t.Errorf("rows = %q, upstream calls = %d", rows, len(e.seen))
+		}
+	})
+
+	t.Run("near misses still hit the gate", func(t *testing.T) {
+		cases := []struct {
+			name string
+			body string
+		}{
+			{"max_tokens 2", `{"model":"claude-x","max_tokens":2,"messages":[{"role":"user","content":"."}]}`},
+			{"max_tokens 0", `{"model":"claude-x","max_tokens":0,"messages":[{"role":"user","content":"."}]}`},
+			{"max_tokens float", `{"model":"claude-x","max_tokens":1.0,"messages":[{"role":"user","content":"."}]}`},
+			{"max_tokens string", `{"model":"claude-x","max_tokens":"1","messages":[{"role":"user","content":"."}]}`},
+			{"content hi", `{"model":"claude-x","max_tokens":1,"messages":[{"role":"user","content":"hi"}]}`},
+			{"content empty", `{"model":"claude-x","max_tokens":1,"messages":[{"role":"user","content":""}]}`},
+			{"two messages", `{"model":"claude-x","max_tokens":1,"messages":[{"role":"user","content":"."},{"role":"user","content":"."}]}`},
+			{"assistant role", `{"model":"claude-x","max_tokens":1,"messages":[{"role":"assistant","content":"."}]}`},
+			{"extra system", `{"model":"claude-x","max_tokens":1,"system":"hi","messages":[{"role":"user","content":"."}]}`},
+			{"extra tools", `{"model":"claude-x","max_tokens":1,"tools":[],"messages":[{"role":"user","content":"."}]}`},
+			{"stream true", `{"model":"claude-x","max_tokens":1,"stream":true,"messages":[{"role":"user","content":"."}]}`},
+			{"stream false", `{"model":"claude-x","max_tokens":1,"stream":false,"messages":[{"role":"user","content":"."}]}`},
+			{"extra unknown key", `{"model":"claude-x","max_tokens":1,"messages":[{"role":"user","content":"."}],"temperature":0}`},
+			{"extra message key", `{"model":"claude-x","max_tokens":1,"messages":[{"role":"user","content":".","x":1}]}`},
+			{"extra content block key", `{"model":"claude-x","max_tokens":1,"messages":[{"role":"user","content":[{"type":"text","text":".","cache_control":{}}]}]}`},
+			{"two content blocks", `{"model":"claude-x","max_tokens":1,"messages":[{"role":"user","content":[{"type":"text","text":"."},{"type":"text","text":"."}]}]}`},
+			{"duplicate top key", `{"model":"claude-x","max_tokens":1,"max_tokens":1,"messages":[{"role":"user","content":"."}]}`},
+			{"wrong key case", `{"model":"claude-x","Max_Tokens":1,"messages":[{"role":"user","content":"."}]}`},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				e := newGatedEnv(t)
+				resp := e.post(t, "/v1/messages", tc.body, "User-Agent", "Claude/18.19841.1")
+				body := read(t, resp)
+				if resp.StatusCode != http.StatusForbidden || !strings.Contains(body, "permission_error") {
+					t.Fatalf("got %d %s, want 403 permission_error", resp.StatusCode, body)
+				}
+				if rows := e.rows(t); !slices.Equal(rows, []string{"403 rejected client_not_allowed"}) || len(e.seen) != 0 {
+					t.Errorf("rows = %q, upstream calls = %d", rows, len(e.seen))
+				}
+			})
+		}
+	})
+
+	t.Run("real Claude Code request forwarded even with probe-like body", func(t *testing.T) {
+		e := newGatedEnv(t)
+		body := `{"model":"claude-x","max_tokens":1,"system":"You are Claude Code, Anthropic's official CLI for Claude.","messages":[{"role":"user","content":"."}]}`
+		resp := e.post(t, "/v1/messages", body,
+			"User-Agent", "claude-cli/2.1.334 (external, cli)",
+			"X-App", "cli")
+		read(t, resp)
+		if resp.StatusCode != http.StatusOK || len(e.seen) != 1 {
+			t.Fatalf("got %d, upstream calls = %d", resp.StatusCode, len(e.seen))
+		}
+		if rows := e.rows(t); !slices.Equal(rows, []string{"a1 200 completed"}) {
+			t.Errorf("rows = %q", rows)
+		}
+	})
+
+	t.Run("ungated upstream forwards bare probe body untouched", func(t *testing.T) {
+		e := newEnv(t, 0)
+		e.addStatic(t)
+		e.setHandler(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			io.WriteString(w, `{"id":"msg_up","type":"message","role":"assistant","model":"gpt-6-sol","content":[{"type":"text","text":"ok"}],"stop_reason":"max_tokens","usage":{"input_tokens":1,"output_tokens":1}}`)
+		})
+		resp := e.post(t, "/v1/messages", `{"model":"local/gpt-6-sol","max_tokens":1,"messages":[{"role":"user","content":"."}]}`)
+		body := read(t, resp)
+		if resp.StatusCode != http.StatusOK || len(e.seen) != 1 || !strings.Contains(body, `"id":"msg_up"`) {
+			t.Fatalf("got %d calls=%d body=%s", resp.StatusCode, len(e.seen), body)
+		}
+	})
+
+	t.Run("count_tokens with probe body unchanged", func(t *testing.T) {
+		e := newGatedEnv(t)
+		probeBody := `{"model":"claude-x","max_tokens":1,"messages":[{"role":"user","content":"."}]}`
+		resp := e.post(t, "/v1/messages/count_tokens", probeBody, "User-Agent", "Claude/18.19841.1")
+		body := read(t, resp)
+		if resp.StatusCode != http.StatusForbidden || !strings.Contains(body, "permission_error") {
+			t.Fatalf("non-cli count_tokens got %d %s, want 403", resp.StatusCode, body)
+		}
+		if rows := e.rows(t); !slices.Equal(rows, []string{"403 rejected client_not_allowed"}) || len(e.seen) != 0 {
+			t.Errorf("rows = %q, upstream calls = %d", rows, len(e.seen))
+		}
+
+		e.setHandler(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			io.WriteString(w, `{"input_tokens":5}`)
+		})
+		resp2 := e.post(t, "/v1/messages/count_tokens", probeBody,
+			"User-Agent", "claude-cli/2.1.334 (external, cli)",
+			"X-App", "cli")
+		read(t, resp2)
+		if resp2.StatusCode != http.StatusOK || len(e.seen) != 1 {
+			t.Fatalf("cli count_tokens got %d, upstream calls = %d", resp2.StatusCode, len(e.seen))
+		}
+	})
+}

@@ -49,6 +49,7 @@ Put a TLS reverse proxy in front of it for other machines, then open `/admin` to
 | Client | Setup |
 |---|---|
 | claude-code | `ANTHROPIC_BASE_URL=https://raidho.example.com ANTHROPIC_AUTH_TOKEN=raidho_… claude`; `CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY=1` fills `/model` from the key's models |
+| Claude Desktop | Third-party / gateway mode with base URL `https://raidho.example.com` and key `raidho_…`; chats run on the Claude Code engine and pass the Claude gate, while Desktop's health probe is answered locally |
 | codex | a `model_providers.raidho` with `base_url = "https://raidho.example.com/v1"`, `env_key = "RAIDHO_KEY"`, `wire_api = "responses"` |
 | pi, omp | link [`clients/pi/raidho.ts`](clients/pi/raidho.ts) into `~/.pi/agent/extensions/` or `~/.omp/agent/extensions/`, and put the URL in `~/.config/raidho/url` and a key in `~/.config/raidho/key`; the key's models appear under `raidho` (Codex, Grok, static) and `raidho-claude` (OAuth Claude) |
 | OpenAI-compatible | `https://raidho.example.com/v1` with key `raidho_…` |

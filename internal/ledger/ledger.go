@@ -13,8 +13,13 @@ import (
 	"github.com/adeci/raidho/internal/usage"
 )
 
-// Rejected is the outcome when the router answers a request itself.
-const Rejected = "rejected"
+// Rejected is the outcome when the router refuses a request itself.
+// Probe is the outcome when the router answers a gateway health probe locally
+// without forwarding upstream.
+const (
+	Rejected = "rejected"
+	Probe    = "probe"
+)
 
 // Row is one upstream attempt or one router rejection.
 type Row struct {

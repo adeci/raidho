@@ -99,12 +99,12 @@ Columns:
   KEY       client key name
   MODEL     model as the client called it
   ACCOUNT   upstream › account alias that served the attempt; router for
-            rejections no account served
+            rejections and health probes no account served
   STICKY    how the account was chosen: bound (the session's account),
             key (the key's last account on this upstream) or new
   STATUS    HTTP status and outcome (completed, failed, incomplete,
-            truncated, client_closed, upstream_error, rejected), with the
-            error code when there is one
+            truncated, client_closed, upstream_error, rejected, probe), with
+            the error code when there is one
   TTFT      time to the first output token
   DURATION  time until the attempt ended
   INPUT     input tokens at the base rate

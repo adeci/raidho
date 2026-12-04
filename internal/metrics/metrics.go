@@ -22,7 +22,7 @@ const (
 )
 
 var help = map[string]string{
-	Attempts:        "Upstream attempts and router rejections, by upstream and outcome.",
+	Attempts:        "Upstream attempts and local router responses, by upstream and outcome.",
 	Tokens:          "Tokens by upstream and class (input, cache_read, cache_write, cache_write_long, output).",
 	CostMicros:      "API-equivalent cost in micro-USD, by upstream.",
 	Drift:           "Observations that suggest an upstream protocol changed, by signal.",

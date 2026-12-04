@@ -40,7 +40,8 @@ func (t *Totals) dest() []any {
 
 // SQL fragments over attempts aliased a.
 const (
-	failedCond = `a.outcome IN ('failed', 'truncated', 'upstream_error', 'rejected')`
+	nonProbeCond = `a.outcome != 'probe'`
+	failedCond   = `a.outcome IN ('failed', 'truncated', 'upstream_error', 'rejected')`
 	// unpricedCond must match the attempts_unpriced partial index.
 	unpricedCond = `a.cost_micros IS NULL AND (a.input IS NOT NULL OR a.output IS NOT NULL)`
 	// tokensSum sums the disjoint token classes; output already includes reasoning.
@@ -138,7 +139,7 @@ func StartOfMonth(t time.Time) time.Time {
 func (l *Ledger) totals(ctx context.Context, f Filter) (Totals, error) {
 	where, args := f.where()
 	var t Totals
-	if err := l.db.QueryRowContext(ctx, `SELECT `+totalsCols+` FROM attempts a`+where, args...).Scan(t.dest()...); err != nil {
+	if err := l.db.QueryRowContext(ctx, `SELECT `+totalsCols+` FROM attempts a`+where+` AND `+nonProbeCond, args...).Scan(t.dest()...); err != nil {
 		return Totals{}, fmt.Errorf("totals: %w", err)
 	}
 	return t, nil
@@ -176,7 +177,7 @@ func (l *Ledger) Headline(ctx context.Context) (Headline, error) {
 	var today Totals
 	var events Events
 	where, args := Filter{Since: day, Until: day.AddDate(0, 0, 1)}.where()
-	if err := l.db.QueryRowContext(ctx, `SELECT `+totalsCols+`, `+eventCols+` FROM attempts a`+where, args...).
+	if err := l.db.QueryRowContext(ctx, `SELECT `+totalsCols+`, `+eventCols+` FROM attempts a`+where+` AND `+nonProbeCond, args...).
 		Scan(append(today.dest(), events.dest()...)...); err != nil {
 		return Headline{}, fmt.Errorf("today: %w", err)
 	}
@@ -358,7 +359,7 @@ func (l *Ledger) fixedBuckets(ctx context.Context, w bucketWindow) ([]Minute, er
 	}
 	rows, err := l.db.QueryContext(ctx, `
 		SELECT (a.ts - ?) / ?, a.upstream, COUNT(*), COALESCE(SUM(`+failedCond+`), 0), `+tokensSum+`, COALESCE(SUM(a.cost_micros), 0), `+eventCols+`
-		FROM attempts a WHERE a.ts >= ? AND a.ts < ? GROUP BY 1, 2`,
+		FROM attempts a WHERE a.ts >= ? AND a.ts < ? AND `+nonProbeCond+` GROUP BY 1, 2`,
 		w.start.UnixMilli(), w.bucketMS, w.start.UnixMilli(), w.end.UnixMilli())
 	if err != nil {
 		return nil, fmt.Errorf("activity buckets: %w", err)
@@ -393,7 +394,7 @@ func (l *Ledger) dayBuckets(ctx context.Context, w bucketWindow) ([]Minute, erro
 	}
 	rows, err := l.db.QueryContext(ctx, `
 		SELECT `+expr+`, a.upstream, COUNT(*), COALESCE(SUM(`+failedCond+`), 0), `+tokensSum+`, COALESCE(SUM(a.cost_micros), 0), `+eventCols+`
-		FROM attempts a WHERE a.ts >= ? AND a.ts < ? GROUP BY 1, 2`,
+		FROM attempts a WHERE a.ts >= ? AND a.ts < ? AND `+nonProbeCond+` GROUP BY 1, 2`,
 		w.start.UnixMilli(), w.end.UnixMilli())
 	if err != nil {
 		return nil, fmt.Errorf("activity daily buckets: %w", err)
@@ -519,7 +520,7 @@ func (l *Ledger) usageGroups(ctx context.Context, f Filter, by string) ([]Group,
 	if by == "day" {
 		sort = `ORDER BY 1`
 	}
-	rows, err := l.db.QueryContext(ctx, `SELECT `+label+`, `+totalsCols+` FROM attempts a`+join+where+` GROUP BY `+order+` `+sort, args...)
+	rows, err := l.db.QueryContext(ctx, `SELECT `+label+`, `+totalsCols+` FROM attempts a`+join+where+` AND `+nonProbeCond+` GROUP BY `+order+` `+sort, args...)
 	if err != nil {
 		return nil, fmt.Errorf("usage by %s: %w", by, err)
 	}
@@ -548,7 +549,7 @@ func (l *Ledger) dayExpr(ctx context.Context, f Filter) (expr string, ok bool, e
 	} else {
 		where, args := f.where()
 		var lo, hi sql.NullInt64
-		if err := l.db.QueryRowContext(ctx, `SELECT MIN(a.ts), MAX(a.ts) FROM attempts a`+where, args...).Scan(&lo, &hi); err != nil {
+		if err := l.db.QueryRowContext(ctx, `SELECT MIN(a.ts), MAX(a.ts) FROM attempts a`+where+` AND `+nonProbeCond, args...).Scan(&lo, &hi); err != nil {
 			return "", false, fmt.Errorf("usage by day range: %w", err)
 		}
 		if !lo.Valid {
@@ -1166,7 +1167,7 @@ func (l *Ledger) KeyTotals(ctx context.Context, since time.Time) (map[int64]Tota
 	// of scanning a key's whole history through the key index.
 	rows, err := l.db.QueryContext(ctx, `
 		SELECT a.key_id, `+totalsCols+` FROM attempts a
-		WHERE a.ts >= ? AND a.key_id IS NOT NULL GROUP BY +a.key_id`, since.UnixMilli())
+		WHERE a.ts >= ? AND a.key_id IS NOT NULL AND `+nonProbeCond+` GROUP BY +a.key_id`, since.UnixMilli())
 	if err != nil {
 		return nil, fmt.Errorf("totals per key: %w", err)
 	}
@@ -1186,7 +1187,7 @@ func (l *Ledger) KeyTotals(ctx context.Context, since time.Time) (map[int64]Tota
 func (l *Ledger) KeysLastUsed(ctx context.Context) (map[int64]time.Time, error) {
 	// One index lookup per key, not a scan of the ledger.
 	rows, err := l.db.QueryContext(ctx,
-		`SELECT k.id, (SELECT MAX(a.ts) FROM attempts a WHERE a.key_id = k.id) FROM keys k`)
+		`SELECT k.id, (SELECT MAX(a.ts) FROM attempts a WHERE a.key_id = k.id AND `+nonProbeCond+`) FROM keys k`)
 	if err != nil {
 		return nil, fmt.Errorf("keys last used: %w", err)
 	}

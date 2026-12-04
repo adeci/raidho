@@ -169,6 +169,10 @@ func (p *Proxy) handler(route upstream.Route, path string) http.Handler {
 			return
 		}
 		if err := u.Admit(rq.upstreamRequest(target.Model)); err != nil {
+			if isGatewayHealthProbe(rq) {
+				p.answerProbe(w, rq)
+				return
+			}
 			p.reject(w, rq, http.StatusForbidden, codeGate, err.Error())
 			return
 		}

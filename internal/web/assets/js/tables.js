@@ -375,7 +375,7 @@ export function usageTable(groups, total, by, onPick) {
     groups.length ? h("tfoot", row(total, true)) : null);
 }
 
-const OUTCOME_CLASS = { completed: "ok", client_closed: "dim", incomplete: "cool", truncated: "cool" };
+const OUTCOME_CLASS = { completed: "ok", client_closed: "dim", probe: "dim", incomplete: "cool", truncated: "cool" };
 
 export function scrubBadge(hits, blocked = false) {
   const n = Number(hits) || 0;

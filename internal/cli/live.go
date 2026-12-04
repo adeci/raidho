@@ -31,7 +31,7 @@ Fields of a line:
   key       client key name
   client    the client's User-Agent product, e.g. claude-cli/2.1.3
   model     model as the client called it
-  account   upstream › account alias; router for rejections
+  account   upstream › account alias; router for rejections and health probes
   sticky    bound (the session's account), key (the key's last account) or
             new (least busy)
 Ended attempts add the HTTP status and outcome (and error code), prompt

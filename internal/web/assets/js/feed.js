@@ -12,7 +12,7 @@ const RECONCILE_STALE_MS = 15_000;
 const RETRY_BASE_MS = 1000;
 const RETRY_MAX_MS = 15_000;
 const STALE_GRACE_MS = 3000;
-const OUTCOME_CLASS = { completed: "ok", client_closed: "dim", incomplete: "warn", truncated: "warn" };
+const OUTCOME_CLASS = { completed: "ok", client_closed: "dim", probe: "dim", incomplete: "warn", truncated: "warn" };
 
 function activeSig(map) {
   if (!map.size) return "";
@@ -38,7 +38,7 @@ function state(a) {
 const detailLines = a => [
   `${stamp(a.ts)}, request ${a.request_id}`,
   `${a.route}${a.stream ? ", streamed" : ""}${a.client ? " from " + a.client : ""}`,
-  a.upstream ? `${a.upstream}${a.account && a.account !== a.upstream ? " account " + a.account : ""}${a.sticky ? ", " + a.sticky : ""}` : "refused by the router",
+  a.upstream ? `${a.upstream}${a.account && a.account !== a.upstream ? " account " + a.account : ""}${a.sticky ? ", " + a.sticky : ""}` : (a.outcome === "probe" ? "answered locally (health probe)" : "refused by the router"),
   a.ttft_ms != null ? `ttft ${dur(a.ttft_ms)}${!a.in_flight && a.duration_ms != null ? " · duration " + dur(a.duration_ms) : ""}` : null,
   a.in_flight ? null : `status ${a.status || "none"}, ${a.outcome}${a.error_code ? ", " + a.error_code : ""}`,
   a.scrub_hits > 0 ? `scrubbed: ${plural(a.scrub_hits, "secret")} (${a.scrub_action === "block" || a.error_code === "secret_blocked" ? "blocked" : "redacted"})` : null,

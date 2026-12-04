@@ -77,6 +77,8 @@ Each kind implements `Models`, `Admit` (the gate below), `Prepare` (inject the c
 
 **Claude gate.** A request reaches a claude account only when `User-Agent` starts with `claude-cli/`, `x-app` starts with `cli`, and `system` has a block starting with `x-anthropic-billing-header:` or a Claude Code / Agent SDK identity line. `count_tokens` checks headers only. `anthropic-beta` is not checked. Others get 403 before any account is touched. The rule is a table test over requests recorded from the current Claude Code release: main turn, subagent, compaction, title, WebFetch, count_tokens.
 
+**Gateway health probe.** Claude Desktop in third-party ("gateway") mode runs its chats through the Claude Code engine (which passes the gate), but periodically probes `POST /v1/messages` itself without Claude Code headers or `system` using the exact JSON body `{"model":"<id>","max_tokens":1,"messages":[{"role":"user","content":"."}]}` (also accepting `content` as `[{"type":"text","text":"."}]`). When a `POST /v1/messages` request is refused by a gate after key and model checks succeed and matches that exact shape with no extra or duplicate keys, raidho answers locally with HTTP 200 and a minimal Messages object (`id: "msg_raidho_probe_<request-id>"`, `content: [{"type":"text","text":"."}]`, `stop_reason: "max_tokens"`, zero usage) without touching any upstream account. It records one ledger row with `upstream=""`, `status=200`, `outcome=probe` (visible in `requests` and the live feed, excluded from traffic, usage, failure and rejection aggregates) and skips capture and scrubbing.
+
 **Credentials.**
 - Refresh on use within 5 min of expiry, single-flight per account. The rotated refresh token is committed (`synchronous=FULL`) before the new access token is used. The refresh grant sends no `scope`.
 - Only a final OAuth error from the token endpoint sets `auth_error`: Claude's and Grok's `invalid_grant` (other OAuth errors count as drift), and for Codex the errors the Codex CLI treats as final. Network errors, 429 and 5xx change nothing; the request fails over.
@@ -122,11 +124,11 @@ Each kind implements `Models`, `Admit` (the gate below), `Prepare` (inject the c
 
 ## Ledger
 
-One row per upstream attempt, plus one per request the router refuses after the key check (key cap, bad or oversized body, unknown model, model outside the key's rules, gate 403, pool saturated, no account, no upstream answered):
+One row per upstream attempt, plus one per request the router refuses after the key check (key cap, bad or oversized body, unknown model, model outside the key's rules, gate 403, pool saturated, no account, no upstream answered) and one per locally answered gateway health probe (`outcome=probe`, excluded from traffic, usage, failure and rejection aggregates):
 
 ```
 id, request_id, ts, key_id, session, route, upstream, account_id, model,
-status, outcome (completed|failed|incomplete|truncated|client_closed|upstream_error|rejected),
+status, outcome (completed|failed|incomplete|truncated|client_closed|upstream_error|rejected|probe),
 error_code, tier, duration_ms, ttft_ms, sticky (bound|key|new),
 input, cache_read, cache_write, cache_write_long, output, reasoning, cost_micros,
 scrub_hits, scrub_rules
@@ -202,6 +204,7 @@ raidho scrub [test [--config FILE] [--format auto|text|json] [FILE|-] | rules [-
 | Harness | Claude pool | Codex pool | Grok pool | static |
 |---|---|---|---|---|
 | Claude Code | `ANTHROPIC_BASE_URL=https://raidho.example.com`, `ANTHROPIC_AUTH_TOKEN=<key>`; run from a `CLAUDE_CONFIG_DIR` that never ran `/login`. `CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY=1` fills `/model` from `/v1/models` at each start, keeping ids that contain `claude` | — | — | Messages upstreams |
+| Claude Desktop (third-party / gateway mode) | Base URL `https://raidho.example.com` and key `raidho_…`; chats run on the Claude Code engine and pass the gate, while Desktop's gateway health probe is answered locally | — | — | Messages upstreams |
 | codex | — | `model_providers.raidho` with `base_url=https://raidho.example.com/v1`, `env_key`, `wire_api="responses"`; its model list stays its own | untested | Responses upstreams |
 | pi, omp | the `raidho-claude` provider of `clients/pi/raidho.ts` | the `raidho` provider | the same | the same |
 | opencode | — | `@ai-sdk/openai` (raidho strips `max_output_tokens`) | untested | any format |
