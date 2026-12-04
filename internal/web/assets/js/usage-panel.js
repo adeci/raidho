@@ -1,5 +1,5 @@
 import { $, h, s, fill, glyph } from "./dom.js";
-import { int, tok, money, pct, stamp } from "./fmt.js";
+import { int, tok, money, pct, stamp, ago } from "./fmt.js";
 import { elOf } from "./tables.js";
 import { palette, elementShade, bucketLabel, axisTicks, renderAxisTicks, spanDir, formatMetric } from "./chart.js";
 import { renderSplineChart, showTooltip, hideTooltip } from "./spline.js";
@@ -26,6 +26,10 @@ const SERIES_PALETTE = [
   "var(--s7)",
   "var(--s8)",
 ];
+const SWATCH_SLOT = new Map([
+  ["#c9a25e", 0], ["#55a394", 1], ["#9384d6", 2], ["#d8734f", 3],
+  ["#84a973", 4], ["#6aa6d6", 5], ["#d47490", 6], ["#b57fb0", 7],
+]);
 const OTHER_COLOR = "var(--s-other)";
 const TOP_N = 6;
 
@@ -748,9 +752,11 @@ export class UsagePanel {
   colorMap(sorted) {
     const by = this.data?.by || this.by;
     const reg = this.colorRegistry[by] || this.colorRegistry.key;
+    const custom = new Map();
     const activeOrder = [];
     const seenBatch = new Set();
     for (const it of sorted) {
+      if (by === "key" && it.color) custom.set(it.key, it.color);
       if (!seenBatch.has(it.key)) {
         seenBatch.add(it.key);
         activeOrder.push(it.key);
@@ -758,6 +764,7 @@ export class UsagePanel {
     }
     if (by === "key" && Array.isArray(this.data?.flame)) {
       for (const g of this.data.flame) {
+        if (g.color && !custom.has(g.label)) custom.set(g.label, g.color);
         if (!seenBatch.has(g.label)) {
           seenBatch.add(g.label);
           activeOrder.push(g.label);
@@ -765,9 +772,14 @@ export class UsagePanel {
       }
     }
     const activeCounts = new Array(SERIES_PALETTE.length).fill(0);
+    for (const hex of custom.values()) {
+      const slot = SWATCH_SLOT.get(hex.toLowerCase());
+      if (slot !== undefined) activeCounts[slot]++;
+    }
     const unseen = [];
     let dirty = false;
     for (const name of activeOrder) {
+      if (custom.has(name)) continue;
       if (reg.slots.has(name)) {
         const slot = reg.slots.get(name);
         activeCounts[slot]++;
@@ -811,7 +823,10 @@ export class UsagePanel {
       dirty = true;
     }
     if (dirty) saveColorRegistry(this.colorRegistry);
-    return reg.map;
+    if (!custom.size) return reg.map;
+    const out = new Map(reg.map);
+    for (const [name, hex] of custom) out.set(name, hex);
+    return out;
   }
 
   foldKey(zoomKey) {
@@ -1778,9 +1793,12 @@ export class UsagePanel {
 
   patchTableRow(rec, it, maxVal, color, by, span, metric, plan) {
     rec.item = it;
-    const nameTitle = it.revoked_at
-      ? `${it.key} · revoked ${stamp(it.revoked_at)}`
-      : it.upstream ? `${it.key} (${it.upstream})` : it.key;
+    const seenStamp = it.last_used_at ? stamp(it.last_used_at) : "";
+    const nameParts = [it.key];
+    if (it.upstream) nameParts[0] = `${it.key} (${it.upstream})`;
+    if (it.revoked_at) nameParts.push(`revoked ${stamp(it.revoked_at)}`);
+    if (seenStamp) nameParts.push(`last seen ${seenStamp}`);
+    const nameTitle = nameParts.join(" · ");
     if (rec.nameCell && rec.nameCell.title !== nameTitle) rec.nameCell.title = nameTitle;
     const focused = this.isItemFocused(it, plan);
     const dimmed = !!this.focus && !focused;
@@ -1796,6 +1814,11 @@ export class UsagePanel {
     if (rec.drillHref !== drillHref) {
       rec.drillA.setAttribute("href", drillHref);
       rec.drillHref = drillHref;
+    }
+    if (rec.seenTd) {
+      const seenTxt = it.last_used_at ? ago(it.last_used_at) : "—";
+      if (rec.seenTd.textContent !== seenTxt) rec.seenTd.textContent = seenTxt;
+      if (rec.seenTd.title !== seenStamp) rec.seenTd.title = seenStamp;
     }
     applyBar(rec.reqTd, it.requests, maxVal, color, metric === "req");
     morphNumber(rec.reqTd, int(it.requests), it.requests, { duration: 220 });
@@ -1857,6 +1880,7 @@ export class UsagePanel {
     const costTh = h("th.n.u-col-cost", { class: metric === "$" ? "is-active" : null }, "cost");
     const head = h("thead", h("tr",
       h("th.u-col-name", by === "model" ? "model" : "key"),
+      h("th.n.u-col-seen", { title: "last request in this window" }, "last seen"),
       reqTh,
       tokTh,
       h("th.n.u-col-cache", { title: "share of prompt tokens read from cache" }, "cache"),
@@ -1887,12 +1911,13 @@ export class UsagePanel {
             it.revoked_at ? h("span.tag.revoked", "revoked") : null,
             drillA));
 
+        const seenTd = h("td.n.dim.u-col-seen");
         const reqTd = h("td.n.u-col-req.u-bar-cell");
         const tokTd = h("td.n.u-col-tok.u-bar-cell");
         const cacheTd = h("td.n.dim.u-col-cache");
         const costTd = h("td.n.u-col-cost.u-bar-cell");
 
-        const rec = { tr: null, item: it, nameCell, swatch, color, drillA, drillHref, reqTd, tokTd, cacheTd, costTd };
+        const rec = { tr: null, item: it, nameCell, swatch, color, drillA, drillHref, seenTd, reqTd, tokTd, cacheTd, costTd };
         const tr = h("tr", {
           class: it.revoked_at ? "click gone" : "click",
           role: "button",
@@ -1906,13 +1931,13 @@ export class UsagePanel {
               this.toggleItem(rec.item);
             }
           },
-        }, nameCell, reqTd, tokTd, cacheTd, costTd);
+        }, nameCell, seenTd, reqTd, tokTd, cacheTd, costTd);
         rec.tr = tr;
         this.patchTableRow(rec, it, maxVal, color, by, span, metric, plan);
         rowMap.set(it.key, rec);
         return tr;
       })
-      : [h("tr", h("td.empty", { colspan: 5 }, this.data ? `No usage in the last ${span}.` : "Loading…"))];
+      : [h("tr", h("td.empty", { colspan: 6 }, this.data ? `No usage in the last ${span}.` : "Loading…"))];
 
     fill(this.tableEl, h("table.usage-table", head, h("tbody", bodyRows)));
     this.tableEl.scrollTop = prevTop;

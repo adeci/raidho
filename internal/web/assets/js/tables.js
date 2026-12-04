@@ -170,7 +170,11 @@ export function checkedCell(a) {
   return h("td.n.ac-checked", { class: stale ? "warn" : "dim", title: lines.join("\n") || null }, `updated ${ago(obsAt)}`);
 }
 
-export const keyCell = k => h("td.m.k-name", k.name, k.revoked_at ? h("div.sub", "revoked " + stamp(k.revoked_at)) : null);
+export const keyCell = k => h("td.m.k-name",
+  h("div.k-name-wrap",
+    k.color ? h("i.k-dot", { style: { background: k.color }, title: `color ${k.color}` }) : null,
+    h("span.k-label", k.name)),
+  k.revoked_at ? h("div.sub", "revoked " + stamp(k.revoked_at)) : null);
 
 export const emptyRow = (cols, text) => h("tr", h("td.empty", { colspan: cols }, text));
 
@@ -320,7 +324,11 @@ export function overviewModels(models, { all = false, emptyText = "No models." }
       : emptyRow(head.length, emptyText)));
 }
 
-export const allowText = allow => (!allow?.length || (allow.length === 1 && allow[0] === "*") ? "all" : allow.join(", "));
+export const allowText = allow => {
+  if (!allow?.length || (allow.length === 1 && allow[0] === "*")) return "all";
+  if (allow.length === 1 && allow[0] === "!*") return "none";
+  return allow.join(", ");
+};
 
 // keyLabels matches the ledger's keyNameExpr: a revoked key whose name is
 // shared with another key carries its row id so usage filters stay unambiguous.
@@ -337,7 +345,7 @@ export function revokedDrawer(count, content, { open = false, onToggle } = {}) {
 }
 
 function keysHead() {
-  return h("thead", h("tr", h("th", "key"), h("th", "models"), h("th.n", "live / cap"), h("th", "created"), h("th", "last used"),
+  return h("thead", h("tr", h("th", "key"), h("th", "models"), h("th.n", "live / cap"), h("th", "created"), h("th", "last seen"),
     h("th.n", "req today"), h("th.n", "today"), h("th.n", "req month"), h("th.n", "month")));
 }
 
@@ -347,7 +355,7 @@ function keysRows(list) {
     return h("tr", { class: k.revoked_at ? "gone" : null },
       keyCell(k), h("td.m.dim.allow-col.k-allow", { title: allow }, allow),
       h("td.n.k-cap", `${int(k.in_flight)} / ${int(k.inflight_cap)}`), h("td.m.dim.k-created", stamp(k.created_at)),
-      h("td.m.dim.k-used", ago(k.last_used_at)),
+      h("td.m.dim.k-used", { title: k.last_used_at ? stamp(k.last_used_at) : "never used" }, ago(k.last_used_at)),
       h("td.n.k-treq", int(k.today.requests)), costCell(k.today, "k-tcost"),
       h("td.n.k-mreq", int(k.month.requests)), costCell(k.month, "k-mcost"));
   });

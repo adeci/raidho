@@ -3,10 +3,10 @@ import { get, post } from "./api.js";
 import { int, plural, stamp, ago } from "./fmt.js";
 import { allowText, costCell, keyCell, revokedDrawer, emptyRow } from "./tables.js";
 import { morphNumber, morphReset } from "./morph.js";
+import { openAllowPicker, summarizeAllow, hasOpenAllowPicker } from "./allow-picker.js";
+import { openColorPicker, hasOpenColorPicker } from "./color-picker.js";
 
 const path = name => `/api/admin/keys/${encodeURIComponent(name)}`;
-// No rules, or "all", allow every model.
-const rules = v => (v.trim().toLowerCase() === "all" ? [] : v.split(","));
 const SCRUB_MODES = ["off", "redact", "block"];
 
 function fmtBytes(n) {
@@ -312,7 +312,82 @@ let revokedOpen = false;
 let scrubRulesOpen = false;
 let lastKeys = null;
 let lastStats = null;
+let lastModels = [];
 let lastAct = null;
+let createAllowRules = ["*"];
+let createColor = "";
+
+function updateCreateAllowBtn() {
+  const btn = $("#create-allow-btn");
+  if (!btn) return;
+  const sum = summarizeAllow(createAllowRules, lastModels);
+  btn.title = sum.title;
+  fill(btn, h("span.picker-val", { class: sum.cls || null }, sum.text), h("span.caret", { "aria-hidden": "true" }, "▾"));
+}
+
+function updateCreateColorBtn() {
+  const btn = $("#create-color-btn");
+  if (!btn) return;
+  btn.title = createColor ? `Dashboard color ${createColor} — click to change` : "Dashboard color: auto — click to pick";
+  fill(btn,
+    h("i.k-dot", { class: createColor ? null : "is-auto", style: createColor ? { background: createColor } : null }),
+    h("span", { class: createColor ? "m" : "dim" }, createColor || "auto"));
+}
+
+function activeKeyCell(k, statusEl, act) {
+  const btn = h("button.key-color-btn", {
+    type: "button",
+    title: k.color ? `Dashboard color ${k.color} — click to change` : "Dashboard color: auto — click to set",
+    "aria-label": `Set dashboard color for ${k.name}`,
+    onclick: () => {
+      openColorPicker({
+        anchor: btn,
+        keyName: k.name,
+        value: k.color || "",
+        onSelect: async next => {
+          const res = await act(statusEl, () => post(path(k.name) + "/color", { color: next }),
+            next ? `Color of ${k.name} set to ${next}.` : `Color of ${k.name} reset to auto.`);
+          return res !== null;
+        },
+      });
+    },
+  }, h("i.k-dot", { class: k.color ? null : "is-auto", style: k.color ? { background: k.color } : null }));
+  return h("td.m.k-name", h("div.k-name-wrap", btn, h("span.k-label", k.name)));
+}
+
+function allowCell(k, statusEl, act) {
+  const sum = summarizeAllow(k.allow, lastModels);
+  const open = anchor => {
+    openAllowPicker({
+      anchor,
+      title: `Models · ${k.name}`,
+      rules: k.allow,
+      models: lastModels,
+      saveLabel: "Save",
+      onSave: async nextRules => {
+        const res = await act(statusEl, () => post(path(k.name) + "/allow", { allow: nextRules }),
+          `Models of ${k.name} set.`);
+        return res !== null;
+      },
+    });
+  };
+  const valBtn = h("button.allow-summary", {
+    type: "button",
+    class: sum.cls || null,
+    title: sum.title,
+    onclick: e => open(e.currentTarget),
+  }, sum.text);
+  const editBtn = h("button.btn.small", {
+    type: "button",
+    "aria-label": `Edit models for ${k.name}`,
+    onclick: e => open(e.currentTarget),
+  }, "edit");
+  return h("td.m.allow-edit.ak-models", h("div.allow-cell", valBtn, editBtn));
+}
+
+function hasActiveEditor() {
+  return !!$("#key-table form") || hasOpenAllowPicker() || hasOpenColorPicker();
+}
 
 function renderKeysTable(res, act) {
   if (!res) return;
@@ -321,21 +396,20 @@ function renderKeysTable(res, act) {
   const active = list.filter(k => !k.revoked_at);
   const revoked = list.filter(k => k.revoked_at);
   const main = h("table.admin-keys",
-    h("thead", h("tr", h("th", "key"), h("th", "models"), h("th", "in-flight cap"), h("th", "capture"), h("th", "scrub"), h("th.n", "live"), h("th", "created"),
-      h("th", "last used"), h("th.n", "req today"), h("th.n", "today"), h("th.n", "month"), h("th"))),
+    h("thead", h("tr", h("th", "key"), h("th", "models"), h("th.n", "in-flight cap"), h("th", "capture"), h("th", "scrub"), h("th.n", "live"), h("th", "created"),
+      h("th", "last seen"), h("th.n", "req today"), h("th.n", "today"), h("th.n", "month"), h("th"))),
     h("tbody", active.length ? active.map(k => {
-      const allow = allowText(k.allow);
       const today = k.today || {};
       const month = k.month || {};
       return h("tr",
-        keyCell(k),
-        h("td.m.allow-edit.ak-models", editable(allow, { placeholder: "all", "aria-label": `models of ${k.name}` },
-          v => act(el, () => post(path(k.name) + "/allow", { allow: rules(v) }), `Models of ${k.name} set.`))),
-        h("td.m.ak-cap", editable(String(k.inflight_cap), { type: "number", min: 1, max: 1024, "aria-label": `in-flight cap of ${k.name}` },
+        activeKeyCell(k, el, act),
+        allowCell(k, el, act),
+        h("td.m.cap-edit.ak-cap", editable(String(k.inflight_cap), { type: "number", min: 1, max: 1024, "aria-label": `in-flight cap of ${k.name}` },
           v => act(el, () => post(path(k.name) + "/cap", { inflight_cap: Number(v) }), `Cap set to ${v}.`))),
         h("td.ak-capture", captureToggle(k, el, act)),
         h("td.ak-scrub", scrubSelect(k, el, act)),
-        h("td.n.ak-live", int(k.in_flight)), h("td.m.dim.ak-created", stamp(k.created_at)), h("td.m.dim.ak-used", ago(k.last_used_at)),
+        h("td.n.ak-live", int(k.in_flight)), h("td.m.dim.ak-created", stamp(k.created_at)),
+        h("td.m.dim.ak-used", { title: k.last_used_at ? stamp(k.last_used_at) : "never used" }, ago(k.last_used_at)),
         h("td.n.ak-treq", k.today ? int(today.requests) : "—"), costCell(today, "ak-tcost"), costCell(month, "ak-mcost"),
         h("td.ak-act", h("div.actions", h("button.btn.small.danger", { type: "button", onclick: () => {
           if (confirm(`Revoke ${k.name}?`)) act(el, () => post(path(k.name) + "/revoke"), `Revoked ${k.name}.`);
@@ -343,15 +417,16 @@ function renderKeysTable(res, act) {
     }) : emptyRow(12, revoked.length ? "No active keys." : "No keys.")));
   const drawer = revoked.length ? revokedDrawer(revoked.length, h("table.admin-keys.admin-keys-revoked",
     h("thead", h("tr", h("th", "key"), h("th", "models"), h("th.n", "in-flight cap"), h("th", "capture"), h("th", "scrub"), h("th.n", "live"), h("th", "created"),
-      h("th", "last used"), h("th.n", "req today"), h("th.n", "today"), h("th.n", "month"))),
+      h("th", "last seen"), h("th.n", "req today"), h("th.n", "today"), h("th.n", "month"))),
     h("tbody", revoked.map(k => {
-      const allow = allowText(k.allow);
+      const sum = summarizeAllow(k.allow, lastModels);
       const today = k.today || {};
       const month = k.month || {};
       return h("tr.gone",
-        keyCell(k), h("td.m.dim.allow-col.ak-models", { title: allow }, allow),
+        keyCell(k), h("td.m.dim.allow-col.ak-models", { title: sum.title }, sum.text),
         h("td.n.ak-cap", int(k.inflight_cap)), h("td.dim.ak-capture", "—"), h("td.dim.ak-scrub", "—"), h("td.n.ak-live", int(k.in_flight)),
-        h("td.m.dim.ak-created", stamp(k.created_at)), h("td.m.dim.ak-used", ago(k.last_used_at)),
+        h("td.m.dim.ak-created", stamp(k.created_at)),
+        h("td.m.dim.ak-used", { title: k.last_used_at ? stamp(k.last_used_at) : "never used" }, ago(k.last_used_at)),
         h("td.n.ak-treq", k.today ? int(today.requests) : "—"), costCell(today, "ak-tcost"), costCell(month, "ak-mcost"));
     }))), { open: revokedOpen, onToggle: open => { revokedOpen = open; } }) : null;
   fill($("#key-table"), main, drawer);
@@ -360,42 +435,77 @@ function renderKeysTable(res, act) {
 export const keysView = {
   redrawTimes(ctx) {
     if (lastStats) renderCaptureStats(lastStats);
-    if (!$("#key-table form")) renderKeysTable(lastKeys, ctx?.act || lastAct);
+    if (!hasActiveEditor()) renderKeysTable(lastKeys, ctx?.act || lastAct);
   },
   async load({ act }, signal, force = false) {
     lastAct = act;
     const el = $("#key-status");
     if (!wired) {
       wired = true;
+      $("#create-allow-btn")?.addEventListener("click", e => {
+        openAllowPicker({
+          anchor: e.currentTarget,
+          title: "New key models",
+          rules: createAllowRules,
+          models: lastModels,
+          saveLabel: "Apply",
+          onSave: nextRules => {
+            createAllowRules = nextRules;
+            updateCreateAllowBtn();
+            return true;
+          },
+        });
+      });
+      $("#create-color-btn")?.addEventListener("click", e => {
+        openColorPicker({
+          anchor: e.currentTarget,
+          keyName: $("#key-form")?.name?.value?.trim() || "new key",
+          value: createColor,
+          onSelect: next => {
+            createColor = next;
+            updateCreateColorBtn();
+            return true;
+          },
+        });
+      });
       $("#key-form").addEventListener("submit", async e => {
         e.preventDefault();
         const f = e.target;
         const body = {
           name: f.name.value.trim(),
-          allow: rules(f.allow.value),
+          allow: createAllowRules,
           inflight_cap: Number(f.cap.value) || 0,
           scrub: f.scrub?.value || "off",
         };
         if (f.capture?.checked) body.capture = true;
+        if (createColor) body.color = createColor;
         const res = await act(el, () => post("/api/admin/keys", body));
         if (res) {
           fill($("#key-created"), created(res));
           f.name.value = "";
-          f.allow.value = "";
+          createAllowRules = ["*"];
+          createColor = "";
+          updateCreateAllowBtn();
+          updateCreateColorBtn();
           if (f.capture) f.capture.checked = false;
           if (f.scrub) f.scrub.value = "off";
         }
       });
+      updateCreateAllowBtn();
+      updateCreateColorBtn();
     }
-    if (!force && $("#key-table form")) return null;
-    const [res, stats, scrubStats] = await Promise.all([
+    if (!force && hasActiveEditor()) return null;
+    const [res, stats, scrubStats, modelsRes] = await Promise.all([
       get("/api/admin/keys", { signal }),
       get("/api/admin/captures/stats", { signal }).catch(() => null),
       get("/api/admin/scrub/stats", { signal }).catch(() => null),
+      get("/api/models", { signal }).catch(() => null),
     ]);
     if (signal?.aborted) return null;
     lastKeys = res;
     lastStats = stats;
+    if (Array.isArray(modelsRes?.models)) lastModels = modelsRes.models;
+    updateCreateAllowBtn();
     renderCaptureStats(stats);
     renderScrubStats(scrubStats);
     renderKeysTable(res, act);
