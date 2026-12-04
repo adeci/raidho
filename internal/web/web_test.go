@@ -680,6 +680,13 @@ func TestAssetsSecurityAndCaching(t *testing.T) {
 	if w304.Code != http.StatusNotModified {
 		t.Errorf("If-None-Match %s: got %d, want 304", etag, w304.Code)
 	}
+	wAPI := e.do(call{method: "GET", path: "/api/overview"})
+	if got, want := wAPI.Header().Get("X-Raidho-Assets"), strings.Trim(etag, `"`); got != want {
+		t.Errorf("/api/overview X-Raidho-Assets = %q, want %q", got, want)
+	}
+	if got := e.do(call{method: "GET", path: "/healthz"}).Header().Get("X-Raidho-Assets"); got != "" {
+		t.Errorf("/healthz unexpectedly set X-Raidho-Assets = %q", got)
+	}
 }
 
 func TestRequestsExactLimitNextBefore(t *testing.T) {

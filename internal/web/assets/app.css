@@ -407,6 +407,7 @@ td:has(> .el) > .sub { padding-left: 18px; }
 .dim { color: var(--muted); }
 .cost { color: var(--cost); }
 .ok { color: var(--ok); }
+.probe { color: color-mix(in srgb, var(--ok) 68%, var(--muted)); }
 .cool { color: var(--warn); }
 .bad { color: var(--bad); }
 .off { color: var(--muted); }

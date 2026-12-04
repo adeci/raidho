@@ -383,7 +383,7 @@ export function usageTable(groups, total, by, onPick) {
     groups.length ? h("tfoot", row(total, true)) : null);
 }
 
-const OUTCOME_CLASS = { completed: "ok", client_closed: "dim", probe: "dim", incomplete: "cool", truncated: "cool" };
+const OUTCOME_CLASS = { completed: "ok", client_closed: "dim", probe: "probe", incomplete: "cool", truncated: "cool" };
 
 export function scrubBadge(hits, blocked = false) {
   const n = Number(hits) || 0;
@@ -397,7 +397,8 @@ export function scrubBadge(hits, blocked = false) {
 
 function outcome(r) {
   const cls = r.status >= 400 ? "bad" : OUTCOME_CLASS[r.outcome] || "bad";
-  return h("span", { class: cls, title: r.error_code || null }, `${r.status || "—"} ${r.outcome}${r.error_code ? " · " + r.error_code : ""}`);
+  const tip = r.error_code || (r.outcome === "probe" ? "answered locally (health probe)" : null);
+  return h("span", { class: cls, title: tip }, `${r.status || "—"} ${r.outcome}${r.error_code ? " · " + r.error_code : ""}`);
 }
 
 export function requestsTable(rows) {
@@ -411,13 +412,14 @@ export function requestsTable(rows) {
       const scrubNote = r.scrub_hits > 0 ? ` · ${plural(r.scrub_hits, "secret")} ${blocked ? "blocked" : "scrubbed"}` : "";
       const statusTitle = `${r.status || "—"} ${r.outcome}${r.error_code ? " · " + r.error_code : ""}${r.tier && r.tier !== "standard" ? " · " + r.tier : ""}${scrubNote}`;
       const acc = r.upstream ? r.upstream + (r.account && r.account !== r.upstream ? " › " + r.account : "") : "router";
+      const accTip = r.upstream ? acc : (r.outcome === "probe" ? "answered locally (health probe)" : "refused by the router");
       const hasTok = r.input != null || r.output != null;
       const pTok = prompt(r);
       return h("tr", { "data-q": r.request_id },
         h("td.m.dim.req-ts", { title: stamp(r.ts) }, hms(r.ts)), h("td.m.dim.opt.req-id", { title: r.request_id }, r.request_id.slice(0, 8)),
         h("td.m.req-key", { title: r.key || null }, r.key || "—"), h("td.dim.opt.req-route", r.route),
         h("td.m.req-model", { title: r.model || null }, r.model ? [r.upstream ? glyph(elOf(r.upstream)) : s("svg", { class: "el", "aria-hidden": "true" }), r.model] : "—"),
-        h("td.dim.req-acc", { title: acc }, acc), h("td.dim.opt.req-sticky", r.sticky || "—"),
+        h("td.dim.req-acc", { title: accTip }, acc), h("td.dim.opt.req-sticky", r.sticky || "—"),
         h("td.req-status", { title: statusTitle }, outcome(r), r.tier && r.tier !== "standard" ? h("span.dim", " · " + r.tier) : null, scrubBadge(r.scrub_hits, blocked)),
         h("td.n.dim.req-ttft", { class: r.ttft_ms == null ? "req-none" : null }, dur(r.ttft_ms)),
         h("td.n.dim.req-dur", dur(r.duration_ms)),

@@ -12,7 +12,7 @@ const RECONCILE_STALE_MS = 15_000;
 const RETRY_BASE_MS = 1000;
 const RETRY_MAX_MS = 15_000;
 const STALE_GRACE_MS = 3000;
-const OUTCOME_CLASS = { completed: "ok", client_closed: "dim", probe: "dim", incomplete: "warn", truncated: "warn" };
+const OUTCOME_CLASS = { completed: "ok", client_closed: "dim", probe: "probe", incomplete: "warn", truncated: "warn" };
 
 function activeSig(map) {
   if (!map.size) return "";
@@ -31,7 +31,8 @@ function state(a) {
     return h("span.f-state.run", { class: out ? "out" : null }, h("span.f-state-txt", out ? "streaming" : "waiting"), badge);
   }
   const failed = a.status >= 400;
-  const text = [failed ? a.status : null, a.error_code || (a.outcome || "ended").replaceAll("_", " ")].filter(Boolean).join(" ");
+  const label = !failed && a.outcome === "probe" ? "probe ok" : (a.error_code || (a.outcome || "ended").replaceAll("_", " "));
+  const text = [failed ? a.status : null, label].filter(Boolean).join(" ");
   return h("span.f-state", { class: failed ? "bad" : OUTCOME_CLASS[a.outcome] || "bad" }, h("span.f-state-txt", text), badge);
 }
 
@@ -59,7 +60,7 @@ function cells(a) {
     h("div.r-meta",
       h("span.dim.f-ts", hms(a.ts)),
       h("span.f-key", { title: a.key }, a.key || "—"),
-      h("span.f-acc", { class: a.upstream ? "x" : "x dim", title: a.account || a.upstream || null }, a.account || a.upstream || "router"),
+      h("span.f-acc", { class: a.upstream ? "x" : "x dim", title: a.account || a.upstream || (a.outcome === "probe" ? "answered locally (health probe)" : "refused by the router") }, a.account || a.upstream || "router"),
       h("span.num.dim.x.f-ttft", a.ttft_ms != null ? dur(a.ttft_ms) : ""),
       h("span.num.f-dur-m", done ? dur(a.duration_ms) : ""),
       h("span.num.x.f-in", counted ? tok(prompt(a)) : ""),

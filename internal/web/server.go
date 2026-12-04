@@ -131,9 +131,11 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /healthz", s.healthz)
 	mux.HandleFunc("GET /metrics", s.metricsText)
 	static, _ := fs.Sub(assets, "assets")
+	etag := assetsETag(static)
+	assetsTag := strings.Trim(etag, `"`)
 	mux.HandleFunc("GET /{$}", s.page(static, "index.html"))
 	mux.HandleFunc("GET /admin", s.page(static, "admin.html"))
-	mux.Handle("GET /assets/", s.serveAssets(static))
+	mux.Handle("GET /assets/", s.serveAssets(static, etag))
 
 	mux.HandleFunc("GET /api/overview", s.overview)
 	mux.HandleFunc("GET /api/accounts", s.accounts)
@@ -184,7 +186,13 @@ func (s *Server) Handler() http.Handler {
 	cop.SetDenyHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusForbidden, "cross-origin request rejected")
 	}))
-	h := cop.Handler(mux)
+	tagged := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/api/") {
+			w.Header().Set("X-Raidho-Assets", assetsTag)
+		}
+		mux.ServeHTTP(w, r)
+	})
+	h := cop.Handler(tagged)
 	if s.Hostname == "" {
 		return h
 	}
@@ -246,8 +254,7 @@ func (s *Server) page(static fs.FS, name string) http.HandlerFunc {
 	}
 }
 
-func (s *Server) serveAssets(static fs.FS) http.Handler {
-	etag := assetsETag(static)
+func (s *Server) serveAssets(static fs.FS, etag string) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		name := strings.TrimPrefix(r.URL.Path, "/assets/")
 		if name == "" || strings.HasSuffix(name, "/") ||

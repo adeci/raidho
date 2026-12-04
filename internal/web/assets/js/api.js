@@ -9,11 +9,26 @@ class APIError extends Error {
 
 export const conn = { at: 0, error: "" };
 const listeners = new Set();
+const assetListeners = new Set();
+let seenAssets = "";
 export const onConn = fn => listeners.add(fn);
+export const onAssetsChange = fn => assetListeners.add(fn);
 function mark(error) {
   if (!error) conn.at = Date.now();
   conn.error = error;
   for (const fn of listeners) fn(conn);
+}
+function trackAssets(res) {
+  const tag = res?.headers?.get?.("x-raidho-assets") || "";
+  if (!tag) return;
+  if (!seenAssets) {
+    seenAssets = tag;
+    return;
+  }
+  if (tag !== seenAssets) {
+    seenAssets = tag;
+    for (const fn of assetListeners) fn(tag);
+  }
 }
 
 async function call(method, path, body, opts) {
@@ -32,6 +47,7 @@ async function call(method, path, body, opts) {
     throw new APIError(0, "server unreachable");
   }
   const text = await res.text();
+  trackAssets(res);
   let data = null;
   try { data = text ? JSON.parse(text) : null; } catch { data = null; }
   if (!res.ok) {

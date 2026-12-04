@@ -43,7 +43,7 @@ export function elementShade(el, idx = 0) {
 const EVENTS = [
   ["overloaded", "var(--bad)", "529, 503, capacity errors"],
   ["quota", "var(--warn)", "429, usage limit"],
-  ["policy", "var(--accent)", "refusals, content filters"],
+  ["policy", "var(--accent)", "refusals, content filters, client gate"],
   ["saturated", "var(--info)", "every account cooling"],
 ];
 

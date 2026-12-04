@@ -1,5 +1,5 @@
 import { $, h, fill, tick, showView, element, initClockToggle, syncClockToggle } from "./dom.js";
-import { get, post, query, conn, onConn } from "./api.js";
+import { get, post, query, conn, onConn, onAssetsChange } from "./api.js";
 import { setServerTime, onTimeFormatChange, ago, span } from "./fmt.js";
 import { activitySpan, initActivitySpan, initActivityMetric, initUsagePanel, usageSeriesParams, renderOverview, redrawOverviewTimes, renderUsageSeries, renderSide, setInFlight, setFeedLive, setLiveTotals } from "./overview.js";
 import { accountsTable, modelsTable, keysTable, keyLabels, learn, elOf, formatQuotaRefresh } from "./tables.js";
@@ -233,6 +233,31 @@ function connState() {
   if (el.title !== tip) el.title = tip;
 }
 
+const RELOAD_GUARD_KEY = "raidho-asset-reload-at";
+const RELOAD_GUARD_MS = 30_000;
+let pendingAssetReload = false;
+
+function maybeReloadForAssets() {
+  if (!pendingAssetReload || document.hidden) return;
+  if (document.activeElement?.closest?.("input, textarea, select")) return;
+  const t = Date.now();
+  try {
+    const prev = Number(sessionStorage.getItem(RELOAD_GUARD_KEY)) || 0;
+    if (prev && t - prev < RELOAD_GUARD_MS) return;
+    sessionStorage.setItem(RELOAD_GUARD_KEY, String(t));
+  } catch {}
+  pendingAssetReload = false;
+  location.reload();
+}
+
+onAssetsChange(() => {
+  pendingAssetReload = true;
+  maybeReloadForAssets();
+});
+document.addEventListener("focusout", () => {
+  if (pendingAssetReload) setTimeout(maybeReloadForAssets, 0);
+});
+
 onConn(connState);
 initClockToggle();
 onTimeFormatChange(() => {
@@ -296,6 +321,7 @@ document.addEventListener("visibilitychange", () => {
     clearTimeout(timer);
     timer = 0;
   } else {
+    maybeReloadForAssets();
     feed.ensureLive();
     refresh();
   }
