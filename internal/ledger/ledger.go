@@ -16,9 +16,12 @@ import (
 // Rejected is the outcome when the router refuses a request itself.
 // Probe is the outcome when the router answers a gateway health probe locally
 // without forwarding upstream.
+// ClientFallback is the error_code for an expected local refusal that triggers
+// a client's built-in fallback (e.g. Claude Desktop's direct title request).
 const (
-	Rejected = "rejected"
-	Probe    = "probe"
+	Rejected       = "rejected"
+	Probe          = "probe"
+	ClientFallback = "client_fallback"
 )
 
 // Row is one upstream attempt or one router rejection.

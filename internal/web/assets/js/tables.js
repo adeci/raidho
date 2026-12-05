@@ -396,8 +396,13 @@ export function scrubBadge(hits, blocked = false) {
 }
 
 function outcome(r) {
-  const cls = r.status >= 400 ? "bad" : OUTCOME_CLASS[r.outcome] || "bad";
-  const tip = r.error_code || (r.outcome === "probe" ? "answered locally (health probe)" : null);
+  const fallback = r.error_code === "client_fallback";
+  const cls = fallback ? "dim" : r.status >= 400 ? "bad" : OUTCOME_CLASS[r.outcome] || "bad";
+  const tip = r.outcome === "probe"
+    ? "answered locally (health probe)"
+    : fallback
+      ? "refused locally (client fallback)"
+      : r.error_code || null;
   return h("span", { class: cls, title: tip }, `${r.status || "—"} ${r.outcome}${r.error_code ? " · " + r.error_code : ""}`);
 }
 
@@ -412,7 +417,7 @@ export function requestsTable(rows) {
       const scrubNote = r.scrub_hits > 0 ? ` · ${plural(r.scrub_hits, "secret")} ${blocked ? "blocked" : "scrubbed"}` : "";
       const statusTitle = `${r.status || "—"} ${r.outcome}${r.error_code ? " · " + r.error_code : ""}${r.tier && r.tier !== "standard" ? " · " + r.tier : ""}${scrubNote}`;
       const acc = r.upstream ? r.upstream + (r.account && r.account !== r.upstream ? " › " + r.account : "") : "router";
-      const accTip = r.upstream ? acc : (r.outcome === "probe" ? "answered locally (health probe)" : "refused by the router");
+      const accTip = r.upstream ? acc : (r.outcome === "probe" ? "answered locally (health probe)" : r.error_code === "client_fallback" ? "refused locally (client fallback)" : "refused by the router");
       const hasTok = r.input != null || r.output != null;
       const pTok = prompt(r);
       return h("tr", { "data-q": r.request_id },

@@ -1530,3 +1530,195 @@ func TestGatewayHealthProbe(t *testing.T) {
 		}
 	})
 }
+
+func TestDesktopDirectTitleFallback(t *testing.T) {
+	const titleSys = "You write short session titles. Reply with only the tagged fields the prompt asks for."
+	newGatedEnv := func(t *testing.T) *env {
+		t.Helper()
+		e := newEnv(t, 1)
+		e.kind.Gate = claude.New(upstream.Env{Drift: e.reg.Drift}, "", "").Admit
+		return e
+	}
+
+	t.Run("exact title request refused as client_fallback", func(t *testing.T) {
+		cases := []struct {
+			name string
+			path string
+			body string
+		}{
+			{
+				name: "default max_tokens 2248",
+				path: "/v1/messages",
+				body: `{"model":"claude-x","max_tokens":2248,"system":"` + titleSys + `","messages":[{"role":"user","content":"Here is the session description: fix bug"}]}`,
+			},
+			{
+				name: "different max_tokens 1024",
+				path: "/v1/messages",
+				body: `{"model":"claude-x","max_tokens":1024,"system":"` + titleSys + `","messages":[{"role":"user","content":"hello"}]}`,
+			},
+			{
+				name: "messages alias and reordered keys",
+				path: "/messages",
+				body: `{"messages":[{"content":"hello","role":"user"}],"system":"` + titleSys + `","max_tokens":8192,"model":"claude-x"}`,
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				e := newGatedEnv(t)
+				resp := e.post(t, tc.path, tc.body,
+					"User-Agent", "Mozilla/5.0 Claude/18.35363.2 Electron/45.4.1",
+					"Anthropic-Version", "2023-06-01")
+				raw := read(t, resp)
+				if resp.StatusCode != http.StatusForbidden {
+					t.Fatalf("status = %d body = %s, want 403", resp.StatusCode, raw)
+				}
+				if got := resp.Header.Get("X-Should-Retry"); got != "false" {
+					t.Errorf("X-Should-Retry = %q, want false", got)
+				}
+				if !strings.Contains(raw, `"permission_error"`) || !strings.Contains(raw, "raidho: ") {
+					t.Errorf("unexpected error body: %s", raw)
+				}
+				if len(e.seen) != 0 {
+					t.Fatalf("upstream saw %d requests, want 0", len(e.seen))
+				}
+				list, err := e.ledger.Attempts(context.Background(), ledger.Filter{}, 0, 10)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if len(list) != 1 {
+					t.Fatalf("ledger rows = %d, want 1", len(list))
+				}
+				row := list[0]
+				if row.Upstream != "" || row.Account != "" || row.AccountID != nil ||
+					row.Model != "claude-x" || row.Status != http.StatusForbidden ||
+					row.Outcome != ledger.Rejected || row.ErrorCode != codeClientFallback ||
+					usage.Val(row.Input) != 0 || usage.Val(row.Output) != 0 || row.CostMicros != nil {
+					t.Errorf("ledger row = %+v", row)
+				}
+				if _, recent := e.live.Snapshot(); len(recent) != 1 || recent[0].Outcome != ledger.Rejected || recent[0].ErrorCode != codeClientFallback {
+					t.Errorf("live recent = %+v", recent)
+				}
+				if peak, _ := e.live.Peak(); peak != 0 {
+					t.Errorf("live peak = %d, want 0", peak)
+				}
+				ov, err := e.ledger.OverviewSpan(context.Background(), "1h")
+				if err != nil {
+					t.Fatal(err)
+				}
+				if ov.Today.Requests != 0 || ov.Today.Attempts != 0 || ov.Today.Failed != 0 || ov.TodayEvents != (ledger.Events{}) {
+					t.Errorf("overview counted client_fallback: today=%+v events=%+v", ov.Today, ov.TodayEvents)
+				}
+				if !e.metric(t, `raidho_client_fallbacks_total{kind="desktop_title"} 1`) {
+					t.Error("client fallback metric not recorded")
+				}
+				if !e.metric(t, `raidho_drift_total{signal="claude_gate_rejected_cli"} 0`) {
+					t.Error("unexpected claude_gate_rejected_cli drift increment")
+				}
+			})
+		}
+	})
+
+	t.Run("near misses still record client_not_allowed", func(t *testing.T) {
+		oversizedContent := strings.Repeat("a", maxDesktopTitleBody+1)
+		cases := []struct {
+			name string
+			body string
+		}{
+			{"different system", `{"model":"claude-x","max_tokens":2248,"system":"You write short session titles.","messages":[{"role":"user","content":"hello"}]}`},
+			{"system one char off", `{"model":"claude-x","max_tokens":2248,"system":"You write short session titles. Reply with only the tagged fields the prompt asks for!","messages":[{"role":"user","content":"hello"}]}`},
+			{"system as block array", `{"model":"claude-x","max_tokens":2248,"system":[{"type":"text","text":"` + titleSys + `"}],"messages":[{"role":"user","content":"hello"}]}`},
+			{"extra tools", `{"model":"claude-x","max_tokens":2248,"system":"` + titleSys + `","tools":[],"messages":[{"role":"user","content":"hello"}]}`},
+			{"extra stream", `{"model":"claude-x","max_tokens":2248,"system":"` + titleSys + `","stream":false,"messages":[{"role":"user","content":"hello"}]}`},
+			{"extra metadata", `{"model":"claude-x","max_tokens":2248,"system":"` + titleSys + `","metadata":{},"messages":[{"role":"user","content":"hello"}]}`},
+			{"duplicate system", `{"model":"claude-x","max_tokens":2248,"system":"` + titleSys + `","system":"` + titleSys + `","messages":[{"role":"user","content":"hello"}]}`},
+			{"two messages", `{"model":"claude-x","max_tokens":2248,"system":"` + titleSys + `","messages":[{"role":"user","content":"hi"},{"role":"user","content":"bye"}]}`},
+			{"assistant role", `{"model":"claude-x","max_tokens":2248,"system":"` + titleSys + `","messages":[{"role":"assistant","content":"hello"}]}`},
+			{"content as block array", `{"model":"claude-x","max_tokens":2248,"system":"` + titleSys + `","messages":[{"role":"user","content":[{"type":"text","text":"hello"}]}]}`},
+			{"empty content", `{"model":"claude-x","max_tokens":2248,"system":"` + titleSys + `","messages":[{"role":"user","content":""}]}`},
+			{"max_tokens above cap", `{"model":"claude-x","max_tokens":8193,"system":"` + titleSys + `","messages":[{"role":"user","content":"hello"}]}`},
+			{"max_tokens zero", `{"model":"claude-x","max_tokens":0,"system":"` + titleSys + `","messages":[{"role":"user","content":"hello"}]}`},
+			{"max_tokens negative", `{"model":"claude-x","max_tokens":-1,"system":"` + titleSys + `","messages":[{"role":"user","content":"hello"}]}`},
+			{"max_tokens float", `{"model":"claude-x","max_tokens":2248.0,"system":"` + titleSys + `","messages":[{"role":"user","content":"hello"}]}`},
+			{"max_tokens string", `{"model":"claude-x","max_tokens":"2248","system":"` + titleSys + `","messages":[{"role":"user","content":"hello"}]}`},
+			{"oversized body", `{"model":"claude-x","max_tokens":2248,"system":"` + titleSys + `","messages":[{"role":"user","content":"` + oversizedContent + `"}]}`},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				e := newGatedEnv(t)
+				resp := e.post(t, "/v1/messages", tc.body, "User-Agent", "Claude/18.35363.2")
+				body := read(t, resp)
+				if resp.StatusCode != http.StatusForbidden || !strings.Contains(body, "permission_error") {
+					t.Fatalf("got %d %s, want 403 permission_error", resp.StatusCode, body)
+				}
+				if rows := e.rows(t); !slices.Equal(rows, []string{"403 rejected client_not_allowed"}) || len(e.seen) != 0 {
+					t.Errorf("rows = %q, upstream calls = %d", rows, len(e.seen))
+				}
+			})
+		}
+	})
+
+	t.Run("real Claude Code title fallback passes gate and forwards", func(t *testing.T) {
+		e := newGatedEnv(t)
+		body := `{"model":"claude-x","max_tokens":2248,"system":[{"type":"text","text":"You are Claude Code, Anthropic's official CLI for Claude."},{"type":"text","text":"` + titleSys + `"}],"messages":[{"role":"user","content":"hello"}]}`
+		resp := e.post(t, "/v1/messages", body,
+			"User-Agent", "claude-cli/2.1.334 (external, cli)",
+			"X-App", "cli")
+		read(t, resp)
+		if resp.StatusCode != http.StatusOK || len(e.seen) != 1 {
+			t.Fatalf("got %d, upstream calls = %d", resp.StatusCode, len(e.seen))
+		}
+		if rows := e.rows(t); !slices.Equal(rows, []string{"a1 200 completed"}) {
+			t.Errorf("rows = %q", rows)
+		}
+	})
+
+	t.Run("health probe still answered locally without overlap", func(t *testing.T) {
+		e := newGatedEnv(t)
+		resp := e.post(t, "/v1/messages", `{"model":"claude-x","max_tokens":1,"messages":[{"role":"user","content":"."}]}`,
+			"User-Agent", "Claude/18.35363.2")
+		read(t, resp)
+		if resp.StatusCode != http.StatusOK || len(e.seen) != 0 {
+			t.Fatalf("got %d, upstream calls = %d", resp.StatusCode, len(e.seen))
+		}
+		if rows := e.rows(t); !slices.Equal(rows, []string{"200 probe"}) {
+			t.Errorf("rows = %q", rows)
+		}
+	})
+
+	t.Run("model outside key rules still 404s", func(t *testing.T) {
+		e := newGatedEnv(t)
+		secret, _, err := e.keys.Create(context.Background(), "restricted", 0, []string{"codex"}, false, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		req, _ := http.NewRequest(http.MethodPost, e.router.URL+"/v1/messages",
+			strings.NewReader(`{"model":"claude-x","max_tokens":2248,"system":"`+titleSys+`","messages":[{"role":"user","content":"hello"}]}`))
+		req.Header.Set("X-Api-Key", secret)
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		body := read(t, resp)
+		if resp.StatusCode != http.StatusNotFound || !strings.Contains(body, "not_found_error") {
+			t.Fatalf("got %d %s", resp.StatusCode, body)
+		}
+		if rows := e.rows(t); !slices.Equal(rows, []string{"404 rejected model_not_allowed"}) || len(e.seen) != 0 {
+			t.Errorf("rows = %q, upstream calls = %d", rows, len(e.seen))
+		}
+	})
+
+	t.Run("count_tokens with title body still hits gate", func(t *testing.T) {
+		e := newGatedEnv(t)
+		body := `{"model":"claude-x","max_tokens":2248,"system":"` + titleSys + `","messages":[{"role":"user","content":"hello"}]}`
+		resp := e.post(t, "/v1/messages/count_tokens", body, "User-Agent", "Claude/18.35363.2")
+		read(t, resp)
+		if resp.StatusCode != http.StatusForbidden {
+			t.Fatalf("status = %d, want 403", resp.StatusCode)
+		}
+		if rows := e.rows(t); !slices.Equal(rows, []string{"403 rejected client_not_allowed"}) {
+			t.Errorf("rows = %q", rows)
+		}
+	})
+}

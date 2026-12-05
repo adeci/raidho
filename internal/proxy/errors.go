@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/http"
 
+	"github.com/adeci/raidho/internal/ledger"
 	"github.com/adeci/raidho/internal/upstream"
 )
 
@@ -15,6 +16,7 @@ const (
 	codeUnknownModel    = "model_not_found"
 	codeModelNotAllowed = "model_not_allowed"
 	codeGate            = "client_not_allowed"
+	codeClientFallback  = ledger.ClientFallback
 	codeSaturated       = "pool_saturated"
 	codeNoAccount       = "no_account"
 	codeUnreachable     = "upstream_unreachable"

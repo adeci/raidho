@@ -173,6 +173,10 @@ func (p *Proxy) handler(route upstream.Route, path string) http.Handler {
 				p.answerProbe(w, rq)
 				return
 			}
+			if isDesktopDirectTitle(rq) {
+				p.refuseDesktopTitle(w, rq)
+				return
+			}
 			p.reject(w, rq, http.StatusForbidden, codeGate, err.Error())
 			return
 		}

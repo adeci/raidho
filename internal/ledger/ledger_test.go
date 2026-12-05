@@ -1854,3 +1854,128 @@ func TestProbeExcludedFromAggregatesAndAuditableInAttempts(t *testing.T) {
 		t.Errorf("Reprice = %d, %v; want 0, nil", n, err)
 	}
 }
+
+func TestClientFallbackExcludedFromAggregatesAndAuditableInAttempts(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, filepath.Join(t.TempDir(), "router.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	now := time.Date(2026, 12, 5, 0, 30, 0, 0, time.UTC)
+	led := New(st.DB(), func() time.Time { return now })
+	keyID, err := st.InsertKey(ctx, store.Key{Name: "ty", Hash: []byte("hash-fb"), CreatedAt: now, Cap: 16, Allow: []string{"*"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	acctID, err := st.InsertAccount(ctx, store.Account{Kind: "claude", Alias: "claude-1"}, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cost := int64(250)
+	if err := led.Insert(ctx, Row{
+		RequestID: "real-1", TS: now.Add(-3 * time.Minute), KeyID: keyID,
+		Route: upstream.RouteMessages, Upstream: "claude", AccountID: acctID,
+		Model: "claude-opus-5-5", Status: 200, Outcome: usage.Completed,
+		Tokens: tokens(100, 0, 0, 20), CostMicros: &cost,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 2 {
+		if err := led.Insert(ctx, Row{
+			RequestID: fmt.Sprintf("fallback-%d", i), TS: now.Add(-time.Duration(i+1) * time.Minute),
+			KeyID: keyID, Route: upstream.RouteMessages, Model: "claude-haiku-5-5",
+			Status: 403, Outcome: Rejected, ErrorCode: ClientFallback,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Auditable in Attempts.
+	attempts, err := led.Attempts(ctx, Filter{Since: now.Add(-time.Hour), Key: "ty"}, 0, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(attempts) != 3 {
+		t.Fatalf("Attempts len = %d, want 3", len(attempts))
+	}
+	fallbacks := 0
+	for _, a := range attempts {
+		if a.ErrorCode == ClientFallback {
+			fallbacks++
+			if a.Outcome != Rejected || a.Status != 403 || a.Upstream != "" || a.CostMicros != nil {
+				t.Errorf("fallback row = %+v", a)
+			}
+		}
+	}
+	if fallbacks != 2 {
+		t.Fatalf("fallback rows = %d, want 2", fallbacks)
+	}
+
+	// Excluded from Overview (fixed + daily buckets, headline, last_60s, policy, failed).
+	for _, span := range []string{"1h", "30d"} {
+		ov, err := led.OverviewSpan(ctx, span)
+		if err != nil {
+			t.Fatalf("OverviewSpan(%s): %v", span, err)
+		}
+		if ov.Today.Requests != 1 || ov.Today.Attempts != 1 || ov.Today.Failed != 0 || ov.TodayEvents != (Events{}) {
+			t.Errorf("span=%s today=%+v events=%+v, want 1 req/1 att/0 failed/zero events", span, ov.Today, ov.TodayEvents)
+		}
+		if ov.Month.Requests != 1 || ov.Month.Attempts != 1 || ov.Month.Failed != 0 {
+			t.Errorf("span=%s month=%+v", span, ov.Month)
+		}
+		if ov.Last60s.Requests != 0 || ov.Last60s.Attempts != 0 {
+			t.Errorf("span=%s last_60s=%+v, want zero", span, ov.Last60s)
+		}
+		var totalAtt, totalRej, totalFail int64
+		for _, b := range ov.Activity.Buckets {
+			for _, n := range b.Attempts {
+				totalAtt += n
+			}
+			totalRej += b.Rejected
+			totalFail += b.Failed
+			if b.Events != (Events{}) {
+				t.Errorf("span=%s bucket events=%+v, want zero", span, b.Events)
+			}
+		}
+		if totalAtt != 1 || totalRej != 0 || totalFail != 0 {
+			t.Errorf("span=%s activity att=%d rej=%d fail=%d, want 1/0/0", span, totalAtt, totalRej, totalFail)
+		}
+	}
+
+	// Excluded from Usage, KeyTotals, KeysLastUsed.
+	for _, by := range []string{"key", "model", "account", "day"} {
+		groups, total, err := led.Usage(ctx, Filter{Since: now.Add(-time.Hour)}, by)
+		if err != nil {
+			t.Fatalf("Usage(%s): %v", by, err)
+		}
+		if len(groups) != 1 || total.Requests != 1 || total.Attempts != 1 || total.Failed != 0 {
+			t.Errorf("Usage(%s) groups=%+v total=%+v", by, groups, total)
+		}
+	}
+	kt, err := led.KeyTotals(ctx, now.Add(-time.Hour))
+	if err != nil || kt[keyID].Requests != 1 || kt[keyID].Failed != 0 {
+		t.Errorf("KeyTotals = %+v, err=%v", kt, err)
+	}
+	lu, err := led.KeysLastUsed(ctx)
+	if err != nil || !lu[keyID].Equal(now.Add(-3*time.Minute)) {
+		t.Errorf("KeysLastUsed = %v, err=%v; want %v (real request, not later client_fallback)", lu[keyID], err, now.Add(-3*time.Minute))
+	}
+
+	// A real client_not_allowed rejection IS still counted in failed and policy.
+	if err := led.Insert(ctx, Row{
+		RequestID: "gate-1", TS: now.Add(-30 * time.Second), KeyID: keyID,
+		Route: upstream.RouteMessages, Model: "claude-haiku-5-5",
+		Status: 403, Outcome: Rejected, ErrorCode: "client_not_allowed",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	ov, err := led.OverviewSpan(ctx, "1h")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ov.Today.Failed != 1 || ov.TodayEvents.Policy != 1 {
+		t.Errorf("real gate refusal not counted: today=%+v events=%+v", ov.Today, ov.TodayEvents)
+	}
+}

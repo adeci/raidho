@@ -22,6 +22,12 @@ function activeSig(map) {
     .join(";");
 }
 
+function localNote(a) {
+  if (a.outcome === "probe") return "answered locally (health probe)";
+  if (a.error_code === "client_fallback") return "refused locally (client fallback)";
+  return "refused by the router";
+}
+
 // state is waiting or streaming while in flight, then the outcome, led by
 // the status when it is an error and replaced by the error code if any.
 function state(a) {
@@ -30,16 +36,22 @@ function state(a) {
     const out = a.ttft_ms != null;
     return h("span.f-state.run", { class: out ? "out" : null }, h("span.f-state-txt", out ? "streaming" : "waiting"), badge);
   }
-  const failed = a.status >= 400;
-  const label = !failed && a.outcome === "probe" ? "probe ok" : (a.error_code || (a.outcome || "ended").replaceAll("_", " "));
+  const fallback = a.error_code === "client_fallback";
+  const failed = a.status >= 400 && !fallback;
+  const label = fallback
+    ? "client fallback"
+    : !failed && a.outcome === "probe"
+      ? "probe ok"
+      : (a.error_code || (a.outcome || "ended").replaceAll("_", " "));
   const text = [failed ? a.status : null, label].filter(Boolean).join(" ");
-  return h("span.f-state", { class: failed ? "bad" : OUTCOME_CLASS[a.outcome] || "bad" }, h("span.f-state-txt", text), badge);
+  const cls = fallback ? "dim" : failed ? "bad" : OUTCOME_CLASS[a.outcome] || "bad";
+  return h("span.f-state", { class: cls }, h("span.f-state-txt", text), badge);
 }
 
 const detailLines = a => [
   `${stamp(a.ts)}, request ${a.request_id}`,
   `${a.route}${a.stream ? ", streamed" : ""}${a.client ? " from " + a.client : ""}`,
-  a.upstream ? `${a.upstream}${a.account && a.account !== a.upstream ? " account " + a.account : ""}${a.sticky ? ", " + a.sticky : ""}` : (a.outcome === "probe" ? "answered locally (health probe)" : "refused by the router"),
+  a.upstream ? `${a.upstream}${a.account && a.account !== a.upstream ? " account " + a.account : ""}${a.sticky ? ", " + a.sticky : ""}` : localNote(a),
   a.ttft_ms != null ? `ttft ${dur(a.ttft_ms)}${!a.in_flight && a.duration_ms != null ? " · duration " + dur(a.duration_ms) : ""}` : null,
   a.in_flight ? null : `status ${a.status || "none"}, ${a.outcome}${a.error_code ? ", " + a.error_code : ""}`,
   a.scrub_hits > 0 ? `scrubbed: ${plural(a.scrub_hits, "secret")} (${a.scrub_action === "block" || a.error_code === "secret_blocked" ? "blocked" : "redacted"})` : null,
@@ -60,7 +72,7 @@ function cells(a) {
     h("div.r-meta",
       h("span.dim.f-ts", hms(a.ts)),
       h("span.f-key", { title: a.key }, a.key || "—"),
-      h("span.f-acc", { class: a.upstream ? "x" : "x dim", title: a.account || a.upstream || (a.outcome === "probe" ? "answered locally (health probe)" : "refused by the router") }, a.account || a.upstream || "router"),
+      h("span.f-acc", { class: a.upstream ? "x" : "x dim", title: a.account || a.upstream || localNote(a) }, a.account || a.upstream || "router"),
       h("span.num.dim.x.f-ttft", a.ttft_ms != null ? dur(a.ttft_ms) : ""),
       h("span.num.f-dur-m", done ? dur(a.duration_ms) : ""),
       h("span.num.x.f-in", counted ? tok(prompt(a)) : ""),

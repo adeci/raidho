@@ -19,6 +19,7 @@ const (
 	CaptureDropped  = "raidho_capture_dropped_total"
 	ScrubRequests   = "raidho_scrub_requests_total"
 	ScrubRedactions = "raidho_scrub_redactions_total"
+	ClientFallbacks = "raidho_client_fallbacks_total"
 )
 
 var help = map[string]string{
@@ -30,6 +31,7 @@ var help = map[string]string{
 	CaptureDropped:  "Captured attempts dropped because the capture queue was full or closed.",
 	ScrubRequests:   "Requests inspected by the secret scrubber, by action (clean, redact, block, error).",
 	ScrubRedactions: "Secrets detected by the secret scrubber, by action (redact, block).",
+	ClientFallbacks: "Expected local refusals that trigger a built-in client fallback, by kind.",
 }
 
 // Known drift signals pre-registered at 0 so Prometheus increase() alerts fire
