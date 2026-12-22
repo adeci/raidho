@@ -6,6 +6,7 @@ const ACTIVE_EPS = 1e-7;
 const BAR_MIN_PX = 0.05;
 const MAX_UNION_KNOTS = 140;
 const NICE_STEPS = [1, 1.25, 1.5, 2, 2.5, 3, 4, 5, 6, 8, 10];
+const LOG_NICE_STEPS = [1, 2, 5, 10];
 const BX_C = 3 * 0.22;
 const BX_B = 3 * (0.36 - 0.22) - BX_C;
 const BX_A = 1 - BX_C - BX_B;
@@ -211,6 +212,66 @@ export function niceCeiling(peak, kind = "req") {
     }
   }
   return Math.ceil(target / 2) * 2;
+}
+
+function niceLogCeiling(peak, kind = "req") {
+  if (!Number.isFinite(peak) || peak <= 0) return 1;
+  if (kind === "cost") {
+    const target = (peak / 1e6) * 1.08;
+    const pow = 10 ** Math.floor(Math.log10(target));
+    const step = LOG_NICE_STEPS.find(st => st >= target / pow - 1e-12) || 10;
+    const micros = step * pow * 1e6;
+    return micros >= 1 ? Math.round(micros) : micros;
+  }
+  const target = Math.max(2, peak * 1.08);
+  const pow = 10 ** Math.floor(Math.log10(target));
+  const step = LOG_NICE_STEPS.find(st => st >= target / pow - 1e-12) || 10;
+  return Math.round(step * pow);
+}
+
+function logScaleSpec(peak, minPos, kind = "req") {
+  const scale = niceLogCeiling(peak, kind);
+  const kindMin = kind === "cost" ? 100 : 1;
+  const minBySpan = scale / 1e5;
+  const rawU = Math.max(kindMin, minBySpan, Math.min(minPos > 0 ? minPos * 0.25 : kindMin, scale / 100));
+  const u = Math.max(kindMin, 10 ** Math.floor(Math.log10(Math.max(kindMin, rawU))));
+  const logMax = Math.log10(1 + scale / u);
+  const toNorm = v => (v > 0 ? Math.min(1, Math.log10(1 + v / u) / logMax) : 0);
+
+  let midVal = 0;
+  let midNorm = 0;
+  let bestDist = Infinity;
+  const minExp = Math.floor(Math.log10(u));
+  const maxExp = Math.ceil(Math.log10(scale));
+  for (let exp = minExp; exp <= maxExp; exp++) {
+    const p10 = 10 ** exp;
+    if (p10 <= u * 1.01 || p10 >= scale * 0.99) continue;
+    const norm = toNorm(p10);
+    if (norm < 0.22 || norm > 0.78) continue;
+    const dist = Math.abs(norm - 0.5);
+    if (dist < bestDist) {
+      bestDist = dist;
+      midVal = p10;
+      midNorm = norm;
+    }
+  }
+  if (!midVal) {
+    for (let exp = minExp; exp <= maxExp; exp++) {
+      for (const mult of [1, 2, 5]) {
+        const cand = mult * (10 ** exp);
+        if (cand <= 0 || cand >= scale * 0.95) continue;
+        const norm = toNorm(cand);
+        if (norm < 0.22 || norm > 0.78) continue;
+        const dist = Math.abs(norm - 0.5);
+        if (dist < bestDist) {
+          bestDist = dist;
+          midVal = cand;
+          midNorm = norm;
+        }
+      }
+    }
+  }
+  return { scale, u, logMax, toNorm, midVal, midNorm };
 }
 
 function formatNiceTick(v, kind) {
@@ -688,7 +749,7 @@ function ensureController(wrap, svg) {
 function makeGrid(W, yPeak, yHalf, baseline) {
   return s("g", { class: "spline-grid" },
     s("line", { x1: 0, x2: W, y1: f2(yPeak), y2: f2(yPeak), style: { stroke: "var(--grid)" }, "stroke-dasharray": "2 3", "vector-effect": "non-scaling-stroke" }),
-    s("line", { x1: 0, x2: W, y1: f2(yHalf), y2: f2(yHalf), style: { stroke: "var(--grid)" }, "stroke-dasharray": "2 3", "vector-effect": "non-scaling-stroke" }),
+    yHalf != null ? s("line", { x1: 0, x2: W, y1: f2(yHalf), y2: f2(yHalf), style: { stroke: "var(--grid)" }, "stroke-dasharray": "2 3", "vector-effect": "non-scaling-stroke" }) : null,
     s("line", { x1: 0, x2: W, y1: f2(baseline), y2: f2(baseline), style: { stroke: "var(--rule)" }, "vector-effect": "non-scaling-stroke" }));
 }
 
@@ -710,7 +771,7 @@ function sameXs(a, b) {
   return true;
 }
 
-function buildModel(mode, n, W, H, padTop, baseline, plotH, xs, scale, peak, active) {
+function buildModel(mode, n, W, H, padTop, baseline, plotH, xs, scale, peak, active, logSpec = null) {
   const x0 = n > 1 ? xs[0] : n === 1 ? Math.max(0, xs[0] - 4) : 0;
   const x1 = n > 1 ? xs[n - 1] : n === 1 ? Math.min(W, xs[0] + 4) : W;
   const spanX = x1 - x0 || 1;
@@ -735,21 +796,23 @@ function buildModel(mode, n, W, H, padTop, baseline, plotH, xs, scale, peak, act
       };
     });
   } else {
-    series = [];
-    for (let i = active.length - 1; i >= 0; i--) {
-      const sr = active[i];
-      const normVals = sr.plotVals.map(v => Math.max(0, v / scale));
-      series.push({
+    // Draw largest series in back and smaller foreground curves in front so
+    // low-volume series keep crisp visible color above large area fills.
+    series = active.map(sr => {
+      const normVals = logSpec
+        ? sr.plotVals.map(v => Math.max(0, Math.min(1, v)))
+        : sr.plotVals.map(v => Math.max(0, v / scale));
+      return {
         key: sr.key,
         label: sr.label,
         color: sr.color,
         normVals,
         tangents: monotoneTangents(xs, normVals),
-        opacity: sr.focused ? 1 : sr.dimmed ? 0.12 : 0.56,
-        strokeOpacity: sr.focused ? 1 : sr.dimmed ? 0.18 : 0.88,
+        opacity: sr.focused ? 1 : sr.dimmed ? 0.12 : (logSpec ? 0.36 : 0.56),
+        strokeOpacity: sr.focused ? 1 : sr.dimmed ? 0.18 : 0.90,
         strokeWidth: sr.focused ? 2.1 : sr.dimmed ? 1.1 : 1.6,
-      });
-    }
+      };
+    });
   }
   return { kind: "spline", mode, n, W, H, padTop, baseline, plotH, xs, x0, x1, pGrid, scale, peak, series };
 }
@@ -1384,13 +1447,13 @@ function syncCtrlHover(ctrl, wrap, svg, prevN, n) {
   }
 }
 
-function updateYLabels(ctrl, showYLabels, topVal, yPeak, yHalf, H, formatLabel, duration, unitKey) {
+function updateYLabels(ctrl, showYLabels, topVal, midVal, yPeak, yHalf, H, formatLabel, duration, unitKey) {
   const unitChanged = unitKey != null && ctrl.lastUnitKey != null && ctrl.lastUnitKey !== unitKey;
   if (unitKey != null) ctrl.lastUnitKey = unitKey;
 
   if (showYLabels && topVal > 0) {
     const topLbl = formatLabel(topVal);
-    const midLbl = formatLabel(topVal / 2);
+    const midLbl = midVal > 0 ? formatLabel(midVal) : "";
     const topPos = `max(7px, ${((yPeak / H) * 100).toFixed(2)}%)`;
     const midPct = `${((yHalf / H) * 100).toFixed(2)}%`;
     const numOpts = { duration: Math.min(duration, 320), ...(unitChanged ? { dir: 1 } : null) };
@@ -1399,11 +1462,11 @@ function updateYLabels(ctrl, showYLabels, topVal, yPeak, yHalf, H, formatLabel, 
     ctrl.yTop.hidden = false;
     morphNumber(ctrl.yTop, topLbl, topVal, numOpts);
 
-    const showMid = midLbl !== topLbl && midLbl !== "0" && midLbl !== "$0";
+    const showMid = yHalf != null && midVal > 0 && midLbl !== topLbl && midLbl !== "0" && midLbl !== "$0";
     if (showMid) {
       if (ctrl.yMid.style.top !== midPct) ctrl.yMid.style.top = midPct;
       ctrl.yMid.hidden = false;
-      morphNumber(ctrl.yMid, midLbl, topVal / 2, numOpts);
+      morphNumber(ctrl.yMid, midLbl, midVal, numOpts);
     } else {
       ctrl.yMid.hidden = true;
       morphReset(ctrl.yMid);
@@ -1432,6 +1495,7 @@ export function renderSplineChart(svg, opts) {
     smooth = true,
     headroom = 1.12,
     niceScale = null,
+    yScale = "linear",
     duration = 360,
     unitKey = null,
     formatValue = v => String(v),
@@ -1450,39 +1514,56 @@ export function renderSplineChart(svg, opts) {
   svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
   svg.setAttribute("preserveAspectRatio", "none");
 
-  const active = series
-    .map(sr => {
-      const vals = Array.from({ length: n }, (_, i) => Math.max(0, Number(sr.values?.[i]) || 0));
-      return {
-        ...sr,
-        vals,
-        plotVals: smooth ? smoothSeries(vals, smooth) : vals,
-      };
-    })
+  const useLog = mode === "overlay" && yScale === "log";
+  const rawActive = series
+    .map(sr => ({
+      ...sr,
+      vals: Array.from({ length: n }, (_, i) => Math.max(0, Number(sr.values?.[i]) || 0)),
+    }))
     .filter(sr => sr.vals.some(v => v > 0));
 
   let peak = 0;
+  let minPos = Infinity;
   if (mode === "stacked") {
     for (let i = 0; i < n; i++) {
       let sum = 0;
-      for (const sr of active) sum += sr.vals[i];
+      for (const sr of rawActive) sum += sr.vals[i];
       if (sum > peak) peak = sum;
     }
   } else {
-    for (const sr of active) {
-      for (const v of sr.vals) if (v > peak) peak = v;
+    for (const sr of rawActive) {
+      for (const v of sr.vals) {
+        if (v > peak) peak = v;
+        if (v > 0 && v < minPos) minPos = v;
+      }
     }
   }
-  const scale = peak > 0 ? (niceScale ? niceCeiling(peak, niceScale) : peak * headroom) : 1;
-  const yLabelVal = peak > 0 ? (niceScale ? scale : peak) : 0;
-  const yPeak = peak > 0 ? (niceScale ? padTop : baseline - (peak / scale) * plotH) : padTop;
-  const yHalf = peak > 0 ? (niceScale ? padTop + plotH * 0.5 : baseline - ((peak * 0.5) / scale) * plotH) : baseline - plotH * 0.5;
+  const logSpec = useLog && peak > 0 ? logScaleSpec(peak, Number.isFinite(minPos) ? minPos : 0, niceScale || "req") : null;
+  const active = rawActive.map(sr => ({
+    ...sr,
+    plotVals: logSpec
+      ? (smooth ? smoothSeries(sr.vals.map(logSpec.toNorm), "narrow") : sr.vals.map(logSpec.toNorm))
+      : (smooth ? smoothSeries(sr.vals, smooth) : sr.vals),
+  }));
+
+  const scale = logSpec
+    ? logSpec.scale
+    : peak > 0 ? (niceScale ? niceCeiling(peak, niceScale) : peak * headroom) : 1;
+  const yLabelVal = peak > 0 ? (logSpec ? logSpec.scale : niceScale ? scale : peak) : 0;
+  const yMidVal = peak > 0 ? (logSpec ? logSpec.midVal : yLabelVal / 2) : 0;
+  const yPeak = peak > 0 ? (logSpec || niceScale ? padTop : baseline - (peak / scale) * plotH) : padTop;
+  const yHalf = peak > 0
+    ? (logSpec
+      ? (logSpec.midVal > 0 ? baseline - logSpec.midNorm * plotH : null)
+      : (niceScale ? padTop + plotH * 0.5 : baseline - ((peak * 0.5) / scale) * plotH))
+    : baseline - plotH * 0.5;
   const tickFmt = niceScale ? (v => formatNiceTick(v, niceScale)) : formatValue;
 
   const wrap = svg.parentElement;
   const ctrl = wrap ? ensureController(wrap, svg) : null;
   const prevN = ctrl?.state?.n ?? -1;
-  const dataSig = `${idPrefix}|${mode}|${n}|${W}|${H}|${padTop}|${baseline}|${scale}|${String(smooth)}|${active.map(sr => `${sr.key}:${sr.color}:${sr.vals.join(",")}`).join(";")}`;
+  const logSig = logSpec ? `log:${logSpec.u}` : "lin";
+  const dataSig = `${idPrefix}|${mode}|${logSig}|${n}|${W}|${H}|${padTop}|${baseline}|${scale}|${String(smooth)}|${active.map(sr => `${sr.key}:${sr.color}:${sr.vals.join(",")}`).join(";")}`;
   const focusSig = mode === "overlay" ? active.map(sr => (sr.focused ? "2" : sr.dimmed ? "1" : "0")).join("") : "";
 
   // Let an identical in-flight morph finish without restarting ease-out.
@@ -1495,7 +1576,7 @@ export function renderSplineChart(svg, opts) {
     };
     syncCtrlHover(ctrl, wrap, svg, prevN, n);
     if (ctrl.hoverIdx >= 0 && ctrl.dotByKey?.size) running.paint(running.lastE);
-    updateYLabels(ctrl, showYLabels, yLabelVal, yPeak, yHalf, H, tickFmt, duration, unitKey);
+    updateYLabels(ctrl, showYLabels, yLabelVal, yMidVal, yPeak, yHalf, H, tickFmt, duration, unitKey);
     return { peak, scale };
   }
 
@@ -1518,12 +1599,11 @@ export function renderSplineChart(svg, opts) {
       skippedRebuild = true;
       hoverSeries = [];
       const modelByKey = new Map((ctrl.lastModel?.series || []).map(sm => [sm.key, sm]));
-      for (let i = active.length - 1; i >= 0; i--) {
-        const sr = active[i];
+      for (const sr of active) {
         const rec = ctrl.overlayCache.byKey.get(sr.key);
         if (!rec) { skippedRebuild = false; hoverSeries = null; break; }
-        const areaOp = sr.focused ? 1 : sr.dimmed ? 0.12 : 0.56;
-        const strokeOp = sr.focused ? 1 : sr.dimmed ? 0.18 : 0.88;
+        const areaOp = sr.focused ? 1 : sr.dimmed ? 0.12 : (logSpec ? 0.36 : 0.56);
+        const strokeOp = sr.focused ? 1 : sr.dimmed ? 0.18 : 0.90;
         const strokeW = sr.focused ? 2.1 : sr.dimmed ? 1.1 : 1.6;
         if (rec.areaPath) rec.areaPath.style.opacity = String(areaOp);
         if (rec.strokePath) {
@@ -1550,14 +1630,14 @@ export function renderSplineChart(svg, opts) {
   }
 
   if (!skippedRebuild) {
-    const toModel = buildModel(mode, n, W, H, padTop, baseline, plotH, xs, scale, peak, active);
+    const toModel = buildModel(mode, n, W, H, padTop, baseline, plotH, xs, scale, peak, active, logSpec);
     const pre = computeCanonicalHover(toModel, active);
     hoverSeries = pre.hoverSeries;
 
     if (ctrl) {
       ctrl.state = {
         hoverMode: "crosshair", n, xs, W, H, padTop, baseline,
-        hoverSeries, formatValue, formatBucket, formatExtra, emptyHoverText, onHover,
+        hoverSeries: pre.hoverSeries, formatValue, formatBucket, formatExtra, emptyHoverText, onHover,
       };
       syncCtrlHover(ctrl, wrap, svg, prevN, n);
     }
@@ -1592,7 +1672,7 @@ export function renderSplineChart(svg, opts) {
   }
 
   if (ctrl) {
-    updateYLabels(ctrl, showYLabels, yLabelVal, yPeak, yHalf, H, tickFmt, duration, unitKey);
+    updateYLabels(ctrl, showYLabels, yLabelVal, yMidVal, yPeak, yHalf, H, tickFmt, duration, unitKey);
   }
 
   return { peak, scale };

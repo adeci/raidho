@@ -9,6 +9,7 @@ const BY_KEY = "raidho-usage-by";
 const METRIC_KEY = "raidho-usage-metric";
 const SPAN_KEY = "raidho-usage-span";
 const CUM_KEY = "raidho-usage-cum";
+const LOG_KEY = "raidho-usage-log";
 const COLORS_KEY = "raidho-usage-colors";
 const COLOR_LRU_CAP = 64;
 
@@ -414,6 +415,7 @@ export class UsagePanel {
     this.metric = loadChoice(METRIC_KEY, ["$", "tok", "req"], "$");
     this.span = loadChoice(SPAN_KEY, ["24h", "7d", "30d"], "7d");
     this.cumulative = loadChoice(CUM_KEY, ["0", "1"], "0") === "1";
+    this.logScale = loadChoice(LOG_KEY, ["0", "1"], "0") === "1";
     this.focus = null;
     this.zoom = null;
     this.data = null;
@@ -439,11 +441,18 @@ export class UsagePanel {
 
     // Build stable chart scaffolding once so hover listeners persist across polls.
     this.legendEl = h("div.usage-legend", { "aria-label": "Plotted series" });
-    this.cumBtn = h("button.u-cum", {
+    this.logBtn = h("button.u-ctrl.u-log", {
+      type: "button",
+      "aria-pressed": String(this.logScale),
+      onclick: () => this.toggleLogScale(),
+    }, "log");
+    this.cumBtn = h("button.u-ctrl.u-cum", {
       type: "button",
       "aria-pressed": String(this.cumulative),
       onclick: () => this.toggleCumulative(),
     }, "Σ");
+    this.chartCtrlsEl = h("div.u-chart-ctrls", this.logBtn, this.cumBtn);
+    this.syncLogBtn();
     this.syncCumBtn();
     this.svgEl = s("svg", { viewBox: "0 0 600 204", preserveAspectRatio: "none", role: "img", "aria-label": "Usage trend over time" });
     this.plotEl = h("div.usage-plot", this.svgEl);
@@ -512,6 +521,29 @@ export class UsagePanel {
 
   params() {
     return { span: this.span, by: this.by };
+  }
+
+  syncLogBtn() {
+    if (!this.logBtn) return;
+    const on = this.logScale;
+    this.logBtn.setAttribute("aria-pressed", String(on));
+    this.logBtn.classList.toggle("is-on", on);
+    const title = on
+      ? "Logarithmic Y scale — click for linear scale"
+      : "Switch to logarithmic Y scale to reveal low-volume series";
+    this.logBtn.title = title;
+    this.logBtn.setAttribute("aria-label", title);
+  }
+
+  toggleLogScale() {
+    this.logScale = !this.logScale;
+    saveChoice(LOG_KEY, this.logScale ? "1" : "0");
+    this.syncLogBtn();
+    if (!this.data) return;
+    const sorted = this.sortedItems();
+    const colors = this.colorMap(sorted);
+    const plan = this.lastPlan || this.computePlan();
+    this.renderChart(sorted, colors, 360, plan);
   }
 
   syncCumBtn() {
@@ -2017,7 +2049,7 @@ export class UsagePanel {
           btn.classList.toggle("is-dim", sr.dimmed);
           btn.setAttribute("aria-pressed", String(direct));
         }
-        if (this.cumBtn.parentNode !== this.legendEl) this.legendEl.append(this.cumBtn);
+        if (this.chartCtrlsEl.parentNode !== this.legendEl) this.legendEl.append(this.chartCtrlsEl);
       } else {
         const chips = new Map();
         const chipBtns = series.map(sr => {
@@ -2033,33 +2065,37 @@ export class UsagePanel {
           chips.set(sr.key, btn);
           return btn;
         });
-        fill(this.legendEl, chipBtns, this.cumBtn);
+        fill(this.legendEl, chipBtns, this.chartCtrlsEl);
         this.legendCache = { sig: legendSig, chips };
       }
     } else {
       this.legendCache = null;
-      fill(this.legendEl, h("span.dim", this.data ? `no ${by === "model" ? "model" : "key"} series` : "loading…"), this.cumBtn);
+      fill(this.legendEl, h("span.dim", this.data ? `no ${by === "model" ? "model" : "key"} series` : "loading…"), this.chartCtrlsEl);
     }
 
+    const focusedSeries = hasSpecificFocus ? series.filter(sr => sr.focused) : null;
+    const chartSeries = focusedSeries?.length ? focusedSeries : series;
+    const yScale = this.logScale ? "log" : "linear";
     const niceKind = metric === "$" ? "cost" : metric === "tok" ? "tok" : "req";
     renderSplineChart(this.svgEl, {
       idPrefix: "usg",
       mode: "overlay",
       count: buckets.length,
-      series,
+      series: chartSeries,
       W: 600,
       H: 204,
       padTop: 12,
       padBottom: 4,
       smooth: !cum,
       niceScale: niceKind,
+      yScale,
       duration,
-      unitKey: metric,
+      unitKey: `${metric}:${yScale}`,
       formatValue: fmt,
       formatBucket: idx => (cum ? `Σ through ${bucketLabel(buckets[idx], bucketMS)}` : bucketLabel(buckets[idx], bucketMS)),
       formatExtra: cum ? idx => {
         let delta = 0;
-        for (const sr of series) delta += Math.max(0, Number(sr.rawVals?.[idx]) || 0);
+        for (const sr of chartSeries) delta += Math.max(0, Number(sr.rawVals?.[idx]) || 0);
         return delta > 0
           ? [h("span.dim", "this bucket "), h("span", `+${fmt(delta)}`)]
           : h("span.dim", "no activity in this bucket");
@@ -2069,7 +2105,7 @@ export class UsagePanel {
     });
 
     const metricName = metric === "tok" ? "tokens" : metric === "req" ? "requests" : "cost";
-    this.svgEl.setAttribute("aria-label", `Usage ${cum ? "cumulative " : ""}${metricName} by ${by} over the last ${span}`);
+    this.svgEl.setAttribute("aria-label", `Usage ${cum ? "cumulative " : ""}${this.logScale ? "log-scale " : ""}${metricName} by ${by} over the last ${span}`);
     renderAxisTicks(this.axisEl, buckets.length ? axisTicks(span, buckets) : [], dir);
     if (this.data) {
       this.lastChartSpan = span;
