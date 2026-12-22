@@ -134,6 +134,23 @@ func TestStreamOutcomes(t *testing.T) {
 			outcome: Incomplete, code: "max_tokens",
 		},
 		{
+			name: "anthropic compaction stop", dialect: Anthropic,
+			body: "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"compaction\",\"content\":null}}\n\n" +
+				"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"compaction_delta\",\"content\":\"summary\"}}\n\n" +
+				"event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n" +
+				"event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"compaction\"},\"usage\":{\"output_tokens\":42}}\n\n" +
+				"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+			outcome: Completed, output: true,
+		},
+		{
+			name: "anthropic compaction block without delta sets output", dialect: Anthropic,
+			body: "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"compaction\",\"content\":\"summary\"}}\n\n" +
+				"event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n" +
+				"event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"compaction\"}}\n\n" +
+				"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+			outcome: Completed, output: true,
+		},
+		{
 			name: "anthropic refusal", dialect: Anthropic,
 			body:    "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"refusal\"}}\n\n",
 			outcome: Failed, code: "refusal",
@@ -381,6 +398,14 @@ func TestBodies(t *testing.T) {
 			want: Report{
 				Tokens:  Tokens{Input: new(int64(38)), CacheRead: new(int64(0)), CacheWrite: new(int64(100)), Output: new(int64(13))},
 				Outcome: Completed, Tier: "fast",
+			},
+		},
+		{
+			name: "anthropic compaction", dialect: Anthropic,
+			body: `{"id":"msg_cmp","type":"message","role":"assistant","content":[{"type":"compaction","content":"summary"}],"stop_reason":"compaction","usage":{"input_tokens":500,"output_tokens":42}}`,
+			want: Report{
+				Tokens:  Tokens{Input: new(int64(500)), Output: new(int64(42))},
+				Outcome: Completed,
 			},
 		},
 		{

@@ -56,8 +56,8 @@ func (t *Tap) anthropicEvent(name string, data []byte) {
 	case "error":
 		t.setTerminal(Failed, cmp.Or(objectCode(ev.Error), "error"))
 	case "content_block_start":
-		// A zero-arg tool_use block may emit no content_block_delta events.
-		if ev.ContentBlock.Type == "tool_use" || ev.ContentBlock.Type == "server_tool_use" {
+		// A zero-arg tool_use or compaction block may emit no content_block_delta events.
+		if ev.ContentBlock.Type == "tool_use" || ev.ContentBlock.Type == "server_tool_use" || ev.ContentBlock.Type == "compaction" {
 			t.sawOutput = true
 		}
 	case "content_block_delta":
@@ -67,7 +67,7 @@ func (t *Tap) anthropicEvent(name string, data []byte) {
 
 func (t *Tap) anthropicStop(reason string) {
 	switch reason {
-	case "", "end_turn", "stop_sequence", "tool_use", "pause_turn":
+	case "", "end_turn", "stop_sequence", "tool_use", "pause_turn", "compaction":
 	case "max_tokens":
 		t.setTerminal(Incomplete, "max_tokens")
 	case "refusal":

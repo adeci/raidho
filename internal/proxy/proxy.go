@@ -264,6 +264,7 @@ func (p *Proxy) serve(w http.ResponseWriter, r *http.Request, rq *request, targe
 				p.reject(w, rq, http.StatusTooManyRequests, codeSaturated,
 					fmt.Sprintf("every account that serves %s is cooling; retry in %d s", rq.model, wait))
 			default:
+				w.Header().Set("X-Should-Retry", "false")
 				p.reject(w, rq, http.StatusServiceUnavailable, codeNoAccount,
 					fmt.Sprintf("no account can serve %s", rq.model))
 			}

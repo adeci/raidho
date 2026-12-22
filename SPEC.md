@@ -104,7 +104,7 @@ Each kind implements `Models`, `Admit` (the gate below), `Prepare` (inject the c
 | network error, other 5xx | none | fail over |
 
 - Each account is tried at most once per request. When all tried accounts fail, the last upstream response is returned, or 502 when none answered.
-- When every eligible account is cooling: 429, `Retry-After` in integer seconds until the earliest reset. With no eligible account at all: 503.
+- When every eligible account is cooling: 429, `Retry-After` in integer seconds until the earliest reset. With no eligible account at all: 503 with `X-Should-Retry: false` (retrying cannot recover until an account is enrolled, enabled, or re-authenticated).
 - Streams are not held. A stream that ends with a capacity error before any output unbinds the session from that account and avoids the account for 2 min, so the client's own retry lands elsewhere.
 - Rate limits and quota readings move an account only between healthy and cooling and never touch disabled, `auth_error` or deleted accounts. They never shorten a cooldown, except that a poll showing headroom ends one. Enable clears disabled and `auth_error` and keeps a cooling deadline.
 

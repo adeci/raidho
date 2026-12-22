@@ -226,13 +226,17 @@ func jsonMap(m map[string]any, key string) map[string]any {
 }
 
 type anthropicBlockSlot struct {
-	block        map[string]any
-	textBuf      strings.Builder
-	thinkingBuf  strings.Builder
-	sigBuf       strings.Builder
-	inputJSONBuf strings.Builder
-	sawInputJSON bool
-	citations    []any
+	block                map[string]any
+	textBuf              strings.Builder
+	thinkingBuf          strings.Builder
+	sigBuf               strings.Builder
+	inputJSONBuf         strings.Builder
+	sawInputJSON         bool
+	compactionContentBuf strings.Builder
+	sawCompactionContent bool
+	encryptedContentBuf  strings.Builder
+	sawEncryptedContent  bool
+	citations            []any
 }
 
 func newAnthropicBlockSlot(cb map[string]any) *anthropicBlockSlot {
@@ -248,6 +252,16 @@ func newAnthropicBlockSlot(cb map[string]any) *anthropicBlockSlot {
 	}
 	if s, ok := cb["signature"].(string); ok && s != "" {
 		slot.sigBuf.WriteString(s)
+	}
+	if jsonString(cb, "type") == "compaction" {
+		if s, ok := cb["content"].(string); ok && s != "" {
+			slot.compactionContentBuf.WriteString(s)
+			slot.sawCompactionContent = true
+		}
+		if s, ok := cb["encrypted_content"].(string); ok && s != "" {
+			slot.encryptedContentBuf.WriteString(s)
+			slot.sawEncryptedContent = true
+		}
 	}
 	if cits, ok := cb["citations"].([]any); ok && len(cits) > 0 {
 		slot.citations = append([]any(nil), cits...)
@@ -265,6 +279,12 @@ func (s *anthropicBlockSlot) finalize() map[string]any {
 	}
 	if s.sigBuf.Len() > 0 {
 		s.block["signature"] = s.sigBuf.String()
+	}
+	if s.sawCompactionContent {
+		s.block["content"] = s.compactionContentBuf.String()
+	}
+	if s.sawEncryptedContent {
+		s.block["encrypted_content"] = s.encryptedContentBuf.String()
 	}
 	if len(s.citations) > 0 {
 		s.block["citations"] = s.citations
@@ -354,6 +374,18 @@ func assembleAnthropicSSE(events []sseEvent, raw []byte, truncated bool) json.Ra
 			case "citations_delta":
 				if cit, exists := delta["citation"]; exists && cit != nil {
 					slot.citations = append(slot.citations, cit)
+				}
+			case "compaction_delta":
+				if _, exists := slot.block["type"]; !exists {
+					slot.block["type"] = "compaction"
+				}
+				if s, ok := delta["content"].(string); ok {
+					slot.compactionContentBuf.WriteString(s)
+					slot.sawCompactionContent = true
+				}
+				if s, ok := delta["encrypted_content"].(string); ok {
+					slot.encryptedContentBuf.WriteString(s)
+					slot.sawEncryptedContent = true
 				}
 			}
 		case "content_block_stop":

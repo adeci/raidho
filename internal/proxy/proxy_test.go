@@ -616,8 +616,8 @@ func TestSaturatedFailsFast(t *testing.T) {
 	e.pool.Cool(e.accounts[1], t0.Add(10*time.Minute))
 	resp := e.post(t, "/v1/messages", message("claude-x"))
 	body := read(t, resp)
-	if resp.StatusCode != 429 || resp.Header.Get("Retry-After") != "91" {
-		t.Errorf("got %d Retry-After %q", resp.StatusCode, resp.Header.Get("Retry-After"))
+	if resp.StatusCode != 429 || resp.Header.Get("Retry-After") != "91" || resp.Header.Get("X-Should-Retry") != "" {
+		t.Errorf("got %d Retry-After %q X-Should-Retry %q", resp.StatusCode, resp.Header.Get("Retry-After"), resp.Header.Get("X-Should-Retry"))
 	}
 	var envelope struct {
 		Type  string `json:"type"`
@@ -633,6 +633,43 @@ func TestSaturatedFailsFast(t *testing.T) {
 	if rows := e.rows(t); !slices.Equal(rows, []string{"429 rejected pool_saturated"}) || len(e.seen) != 0 {
 		t.Errorf("rows = %q, upstream calls %d", rows, len(e.seen))
 	}
+}
+
+func TestNoAccountDisablesRetry(t *testing.T) {
+	t.Run("all auth_error", func(t *testing.T) {
+		e := newEnv(t, 1)
+		e.pool.MarkAuthError(e.accounts[0])
+		e.pool.Wait()
+		resp := e.post(t, "/v1/messages", message("claude-x"))
+		body := read(t, resp)
+		if resp.StatusCode != http.StatusServiceUnavailable {
+			t.Fatalf("status = %d, want 503 (%s)", resp.StatusCode, body)
+		}
+		if got := resp.Header.Get("X-Should-Retry"); got != "false" {
+			t.Errorf("X-Should-Retry = %q, want false", got)
+		}
+		if rows := e.rows(t); !slices.Equal(rows, []string{"503 rejected no_account"}) || len(e.seen) != 0 {
+			t.Errorf("rows = %q, upstream calls %d", rows, len(e.seen))
+		}
+	})
+
+	t.Run("all disabled", func(t *testing.T) {
+		e := newEnv(t, 1)
+		if err := e.pool.Disable(e.accounts[0]); err != nil {
+			t.Fatal(err)
+		}
+		resp := e.post(t, "/v1/messages", message("claude-x"))
+		body := read(t, resp)
+		if resp.StatusCode != http.StatusServiceUnavailable {
+			t.Fatalf("status = %d, want 503 (%s)", resp.StatusCode, body)
+		}
+		if got := resp.Header.Get("X-Should-Retry"); got != "false" {
+			t.Errorf("X-Should-Retry = %q, want false", got)
+		}
+		if rows := e.rows(t); !slices.Equal(rows, []string{"503 rejected no_account"}) || len(e.seen) != 0 {
+			t.Errorf("rows = %q, upstream calls %d", rows, len(e.seen))
+		}
+	})
 }
 
 func TestCapacityErrorBeforeOutputMovesTheSession(t *testing.T) {

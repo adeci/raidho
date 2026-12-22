@@ -83,6 +83,45 @@ func TestAssembleRealUsageFixtures(t *testing.T) {
 		}
 	})
 
+	t.Run("anthropic_compaction", func(t *testing.T) {
+		sse := strings.Join([]string{
+			"event: message_start",
+			`data: {"type":"message_start","message":{"id":"msg_cmp","type":"message","role":"assistant","content":[],"stop_reason":null,"usage":{"input_tokens":100,"output_tokens":1}}}`,
+			"",
+			"event: content_block_start",
+			`data: {"type":"content_block_start","index":0,"content_block":{"type":"compaction","content":null}}`,
+			"",
+			"event: content_block_delta",
+			`data: {"type":"content_block_delta","index":0,"delta":{"type":"compaction_delta","content":"Summary part 1. ","encrypted_content":"enc_1"}}`,
+			"",
+			"event: content_block_delta",
+			`data: {"type":"content_block_delta","index":0,"delta":{"type":"compaction_delta","content":"Part 2.","encrypted_content":"_2"}}`,
+			"",
+			"event: content_block_stop",
+			`data: {"type":"content_block_stop","index":0}`,
+			"",
+			"event: message_delta",
+			`data: {"type":"message_delta","delta":{"stop_reason":"compaction"},"usage":{"output_tokens":42}}`,
+			"",
+			"event: message_stop",
+			`data: {"type":"message_stop"}`,
+			"",
+		}, "\n")
+		out := AssembleResponse("messages", true, "text/event-stream", 200, []byte(sse), false)
+		m := decodeCanonical(t, out).(map[string]any)
+		if m["stop_reason"] != "compaction" {
+			t.Fatalf("stop_reason = %#v, want compaction", m["stop_reason"])
+		}
+		content := m["content"].([]any)
+		if len(content) != 1 {
+			t.Fatalf("len(content) = %d, want 1", len(content))
+		}
+		cb := content[0].(map[string]any)
+		if cb["type"] != "compaction" || cb["content"] != "Summary part 1. Part 2." || cb["encrypted_content"] != "enc_1_2" {
+			t.Fatalf("compaction block mismatch: %#v", cb)
+		}
+	})
+
 	t.Run("responses_stream_without_output_item_done_for_msg", func(t *testing.T) {
 		raw := readFixture("responses_stream.sse")
 		out := AssembleResponse("responses", true, "text/event-stream", 200, raw, false)
