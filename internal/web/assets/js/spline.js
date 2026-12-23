@@ -1455,7 +1455,7 @@ function updateYLabels(ctrl, showYLabels, topVal, midVal, yPeak, yHalf, H, forma
     const topLbl = formatLabel(topVal);
     const midLbl = midVal > 0 ? formatLabel(midVal) : "";
     const topPos = `max(7px, ${((yPeak / H) * 100).toFixed(2)}%)`;
-    const midPct = `${((yHalf / H) * 100).toFixed(2)}%`;
+    const midPct = yHalf != null ? `${((yHalf / H) * 100).toFixed(2)}%` : "";
     const numOpts = { duration: Math.min(duration, 320), ...(unitChanged ? { dir: 1 } : null) };
 
     if (ctrl.yTop.style.top !== topPos) ctrl.yTop.style.top = topPos;
@@ -2168,6 +2168,7 @@ export function renderBarChart(svg, opts) {
   const yLabelVal = peak > 0 ? (niceScale ? scale : peak) : 0;
   const yPeak = peak > 0 ? (niceScale ? padTop : baseline - (peak / scale) * plotH) : padTop;
   const yHalf = peak > 0 ? (niceScale ? padTop + plotH * 0.5 : baseline - ((peak * 0.5) / scale) * plotH) : baseline - plotH * 0.5;
+  const yMidVal = peak > 0 ? yLabelVal / 2 : 0;
   const tickFmt = niceScale ? (v => formatNiceTick(v, niceScale)) : formatValue;
 
   const hoverSeries = active.map(sr => ({
@@ -2193,7 +2194,7 @@ export function renderBarChart(svg, opts) {
   if (ctrl?.anim && ctrl.anim.kind === "bar" && ctrl.anim.dataSig === dataSig) {
     ctrl.state = nextState;
     syncCtrlHover(ctrl, wrap, svg, prevN, n);
-    updateYLabels(ctrl, showYLabels, yLabelVal, yPeak, yHalf, H, tickFmt, duration, unitKey);
+    updateYLabels(ctrl, showYLabels, yLabelVal, yMidVal, yPeak, yHalf, H, tickFmt, duration, unitKey);
     return { peak, scale };
   }
 
@@ -2211,7 +2212,7 @@ export function renderBarChart(svg, opts) {
   if (!wasAnimating && ctrl && ctrl.barCache?.sig === dataSig) {
     ctrl.state = nextState;
     syncCtrlHover(ctrl, wrap, svg, prevN, n);
-    updateYLabels(ctrl, showYLabels, yLabelVal, yPeak, yHalf, H, tickFmt, duration, unitKey);
+    updateYLabels(ctrl, showYLabels, yLabelVal, yMidVal, yPeak, yHalf, H, tickFmt, duration, unitKey);
     return { peak, scale };
   }
 
@@ -2243,7 +2244,7 @@ export function renderBarChart(svg, opts) {
   }
 
   if (ctrl) {
-    updateYLabels(ctrl, showYLabels, yLabelVal, yPeak, yHalf, H, tickFmt, duration, unitKey);
+    updateYLabels(ctrl, showYLabels, yLabelVal, yMidVal, yPeak, yHalf, H, tickFmt, duration, unitKey);
   }
 
   return { peak, scale };
