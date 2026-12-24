@@ -71,7 +71,7 @@ The API key is read from stdin when --auth is not none, so it never shows
 up in the process list or shell history:
   pass show groq | raidho upstreams add groq --base-url https://api.groq.com/openai \
     --formats chat --price-provider groq
-  raidho upstreams add leviathan --base-url http://leviathan:8080 --auth none \
+  raidho upstreams add gpu-box --base-url http://gpu-box:8080 --auth none \
     --price-provider free`,
 	admin: true,
 	setup: func(fs *flag.FlagSet, o *opts) {

@@ -979,7 +979,7 @@ func TestSeedLiveFeed(t *testing.T) {
 	defer st.Close()
 
 	keyID, err := st.InsertKey(ctx, store.Key{
-		Name: "alex", Hash: []byte("hash-1"), CreatedAt: time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC),
+		Name: "laptop", Hash: []byte("hash-1"), CreatedAt: time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC),
 		Cap: 16, Allow: []string{"*"},
 	})
 	if err != nil {
@@ -1015,14 +1015,14 @@ func TestSeedLiveFeed(t *testing.T) {
 	if len(active) != 0 || len(recent) != 2 {
 		t.Fatalf("active=%d recent=%d, want 0/2", len(active), len(recent))
 	}
-	if recent[0].RequestID != "r1" || recent[0].Key != "alex" || recent[0].ScrubHits != 2 || recent[0].ScrubAction != "redact" || recent[0].CostMicros == nil || *recent[0].CostMicros != cost {
+	if recent[0].RequestID != "r1" || recent[0].Key != "laptop" || recent[0].ScrubHits != 2 || recent[0].ScrubAction != "redact" || recent[0].CostMicros == nil || *recent[0].CostMicros != cost {
 		t.Errorf("recent[0] = %+v", recent[0])
 	}
 	if recent[1].RequestID != "r2" || recent[1].Outcome != ledger.Rejected || recent[1].ScrubHits != 1 || recent[1].ScrubAction != "block" {
 		t.Errorf("recent[1] = %+v", recent[1])
 	}
 
-	liveID := feed.Start(live.Entry{RequestID: "r3", Key: "alex", Model: "claude-opus-5-5"})
+	liveID := feed.Start(live.Entry{RequestID: "r3", Key: "laptop", Model: "claude-opus-5-5"})
 	if liveID <= recent[1].ID {
 		t.Errorf("liveID=%d <= seeded max ID=%d", liveID, recent[1].ID)
 	}

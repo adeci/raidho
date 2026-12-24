@@ -47,7 +47,7 @@ func TestOpenPermissionsAndPragmas(t *testing.T) {
 		TS:              time.Date(2026, 11, 26, 1, 0, 0, 0, time.UTC),
 		RequestID:       "req-perm",
 		KeyID:           1,
-		KeyName:         "alex",
+		KeyName:         "laptop",
 		Route:           "messages",
 		Format:          "messages",
 		Model:           "claude-opus-5-5",
@@ -257,7 +257,7 @@ func TestMultiTurnDedupAndRetrySharing(t *testing.T) {
 	baseTS := time.Date(2026, 11, 26, 2, 0, 0, 0, time.UTC)
 
 	st.Enqueue(Pending{
-		TS: baseTS, RequestID: "req-turn1", KeyID: 1, KeyName: "alex",
+		TS: baseTS, RequestID: "req-turn1", KeyID: 1, KeyName: "laptop",
 		Route: "messages", Format: "messages", Model: "claude-opus-5-5",
 		Upstream: "claude", Account: "acct-a", StickyKey: "sess-1", Stream: true,
 		Status: 429, Outcome: "failed", ErrorCode: "rate_limit_error", DurationMS: 120,
@@ -278,7 +278,7 @@ func TestMultiTurnDedupAndRetrySharing(t *testing.T) {
 
 	// Exact retry hits bodyCache.
 	st.Enqueue(Pending{
-		TS: baseTS.Add(time.Second), RequestID: "req-turn1", KeyID: 1, KeyName: "alex",
+		TS: baseTS.Add(time.Second), RequestID: "req-turn1", KeyID: 1, KeyName: "laptop",
 		Route: "messages", Format: "messages", Model: "claude-opus-5-5",
 		Upstream: "claude", Account: "acct-b", StickyKey: "sess-1", Stream: true,
 		Status: 200, Outcome: "completed", TTFTMS: 80, DurationMS: 450,
@@ -290,7 +290,7 @@ func TestMultiTurnDedupAndRetrySharing(t *testing.T) {
 
 	// Turn 2 shares system[1], tools, msg0, and attachment.
 	st.Enqueue(Pending{
-		TS: baseTS.Add(2 * time.Second), RequestID: "req-turn2", KeyID: 1, KeyName: "alex",
+		TS: baseTS.Add(2 * time.Second), RequestID: "req-turn2", KeyID: 1, KeyName: "laptop",
 		Route: "messages", Format: "messages", Model: "claude-opus-5-5",
 		Upstream: "claude", Account: "acct-b", StickyKey: "sess-1", Stream: true,
 		Status: 200, Outcome: "completed", TTFTMS: 75, DurationMS: 400,
@@ -446,7 +446,7 @@ func TestQueueSaturationAndLateEnqueueAfterClose(t *testing.T) {
 
 	small := Pending{
 		RequestID: "req-fits",
-		KeyName:   "alex",
+		KeyName:   "laptop",
 		Format:    "messages",
 		Model:     "claude-opus-5-5",
 		Status:    200,
@@ -484,7 +484,7 @@ func TestKeysetExportAndListFilters(t *testing.T) {
 	const total = 235 // > 2 export batches of 100
 	base := time.Date(2026, 11, 26, 3, 0, 0, 0, time.UTC)
 	for i := range total {
-		keyName := "alex"
+		keyName := "laptop"
 		if i%2 == 1 {
 			keyName = "bot"
 		}
@@ -527,7 +527,7 @@ func TestKeysetExportAndListFilters(t *testing.T) {
 	}
 
 	var filtered []Record
-	err = st.Export(ctx, Filter{Key: "alex", AfterID: exportedIDs[10], Limit: 25}, false, func(r Record) error {
+	err = st.Export(ctx, Filter{Key: "laptop", AfterID: exportedIDs[10], Limit: 25}, false, func(r Record) error {
 		filtered = append(filtered, r)
 		return nil
 	})
@@ -538,7 +538,7 @@ func TestKeysetExportAndListFilters(t *testing.T) {
 		t.Fatalf("filtered export len = %d, want 25", len(filtered))
 	}
 	for _, r := range filtered {
-		if r.KeyName != "alex" || r.ID <= exportedIDs[10] {
+		if r.KeyName != "laptop" || r.ID <= exportedIDs[10] {
 			t.Fatalf("unexpected filtered row: id=%d key=%s", r.ID, r.KeyName)
 		}
 	}
@@ -677,7 +677,7 @@ func TestConcurrentInsertPruneAndReadRace(t *testing.T) {
 					TS:              base.Add(time.Duration(i) * time.Second),
 					RequestID:       fmt.Sprintf("req-p%d-%d", producer, i),
 					KeyID:           1,
-					KeyName:         "alex",
+					KeyName:         "laptop",
 					Route:           "messages",
 					Format:          "messages",
 					Model:           "claude-opus-5-5",

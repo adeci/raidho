@@ -1725,7 +1725,7 @@ func TestProbeExcludedFromAggregatesAndAuditableInAttempts(t *testing.T) {
 	defer st.Close()
 	now := time.Date(2026, 12, 4, 17, 0, 0, 0, time.UTC)
 	led := New(st.DB(), func() time.Time { return now })
-	keyID, err := st.InsertKey(ctx, store.Key{Name: "yelena", Hash: []byte("hash-probe"), CreatedAt: now, Cap: 16, Allow: []string{"*"}, Color: "#d8734f"})
+	keyID, err := st.InsertKey(ctx, store.Key{Name: "desktop", Hash: []byte("hash-probe"), CreatedAt: now, Cap: 16, Allow: []string{"*"}, Color: "#d8734f"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1755,7 +1755,7 @@ func TestProbeExcludedFromAggregatesAndAuditableInAttempts(t *testing.T) {
 	}
 
 	// Auditable in Attempts.
-	attempts, err := led.Attempts(ctx, Filter{Since: now.Add(-time.Hour), Key: "yelena"}, 0, 10)
+	attempts, err := led.Attempts(ctx, Filter{Since: now.Add(-time.Hour), Key: "desktop"}, 0, 10)
 	if err != nil {
 		t.Fatal(err)
 	}
